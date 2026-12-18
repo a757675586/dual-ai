@@ -342,6 +342,24 @@ function parseSmartPaste(raw) {
   return Object.keys(out).length ? out : null;
 }
 
+function extractQuotas(provider) {
+  if (!provider || typeof provider !== "object") return [];
+  const raw =
+    provider.remaining_percent && typeof provider.remaining_percent === "object"
+      ? { map: provider.remaining_percent, isPercent: true }
+      : provider.quotas && typeof provider.quotas === "object"
+        ? { map: provider.quotas, isPercent: false }
+        : null;
+  if (!raw) return [];
+  return Object.entries(raw.map)
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => {
+      const pct = raw.isPercent ? v : v <= 1 ? v * 100 : v;
+      return [k, Math.max(0, Math.min(100, pct))];
+    });
+}
+
 function evalCubic(p0, p1, p2, p3, t) {
   const u = 1 - t;
   return {
@@ -411,6 +429,7 @@ export function mountDualAIGlassUI(bridge) {
     providerBanner: null,
     providerForm: null,
     confirmDeleteId: "",
+    busyAction: "",
     probeBusy: false,
     probeResult: null,
     pinned: true,
@@ -480,9 +499,15 @@ export function mountDualAIGlassUI(bridge) {
   root.appendChild(capsuleBar);
 
   // Top Bar
-  const topTitle = el("span", { class: "topbar-title" });
+  const topTitle = el("span", {
+    class: "topbar-title",
+    title: "回到路由视图",
+    onClick: () => {
+      if (state.view === "settings") toggleSettings(false);
+    },
+  });
   const liveDot = el("span", { class: "rt-livedot" });
-  const topSub = el("span", { class: "topbar-sub" });
+  const topSub = el("span", { class: "topbar-sub", ...(isDesktop ? { "data-tauri-drag-region": "" } : {}) });
   const returnLiveBtn = el("button", {
     class: "live-return-pill",
     type: "button",
@@ -501,7 +526,7 @@ export function mountDualAIGlassUI(bridge) {
   const settingsBtn = el("button", {
     class: "glass-btn ghost",
     type: "button",
-    onClick: () => toggleSettings(true),
+    onClick: () => toggleSettings(state.view !== "settings"),
   });
 
   const pinBtn = el(
@@ -552,19 +577,15 @@ export function mountDualAIGlassUI(bridge) {
   const winCtrls = el("div", { class: "win-ctrls" }, [pinBtn, nextScreenBtn, pillBtn, hideBtn]);
   pinBtn.classList.toggle("active", state.pinned);
 
-  const topbar = el(
-    "header",
-    { class: "topbar", ...(isDesktop ? { "data-tauri-drag-region": "" } : {}) },
-    [
-      el("div", { class: "topbar-left", ...(isDesktop ? { "data-tauri-drag-region": "" } : {}) }, [
-        topTitle,
-        liveDot,
-        topSub,
-        returnLiveBtn,
-      ]),
-      el("div", { class: "topbar-right" }, [themeBtn, settingsBtn, winCtrls]),
-    ]
-  );
+  const topbar = el("header", { class: "topbar" }, [
+    el("div", { class: "topbar-left" }, [
+      topTitle,
+      liveDot,
+      el("div", { class: "topbar-drag", ...(isDesktop ? { "data-tauri-drag-region": "" } : {}) }, [topSub]),
+      returnLiveBtn,
+    ]),
+    el("div", { class: "topbar-right" }, [themeBtn, settingsBtn, winCtrls]),
+  ]);
   refs.topTitle = topTitle;
   refs.liveDot = liveDot;
   refs.topSub = topSub;
@@ -1521,7 +1542,7 @@ export function mountDualAIGlassUI(bridge) {
       }
       const grid = el("div", { class: "roster-grid" });
       providers.forEach((p) => {
-        const quotas = p.quotas && typeof p.quotas === "object" ? Object.entries(p.quotas) : [];
+        const quotas = extractQuotas(p);
         const card = el("div", { class: "roster-card" }, [
           el("div", { class: "roster-card-top" }, [
             el("span", { class: "roster-name", text: p.display_name || p.provider_id }),
@@ -1531,28 +1552,27 @@ export function mountDualAIGlassUI(bridge) {
                 : null,
               el("span", {
                 class: "status-pill " + (p.available ? "ok" : "off"),
-                text: p.available ? "在线" : p.enabled === false ? "已停用" : "离线",
+                text: p.available ? (state.lang === "en-US" ? "Online" : "在线") : p.enabled === false ? (state.lang === "en-US" ? "Disabled" : "已停用") : state.lang === "en-US" ? "Offline" : "离线",
               }),
             ]),
           ]),
           el("div", {
             class: "roster-meta",
-            text: `Flagship: ${p.flagship || p.default_model || "-"} · ${(p.models || []).length} 模型`,
+            text: `Flagship: ${p.flagship || p.default_model || "-"} · ${Number(p.model_count || (p.models || []).length)} 模型`,
           }),
           quotas.length
             ? el(
                 "div",
                 { class: "quota-list" },
-                quotas.slice(0, 4).map(([k, v]) => {
-                  const pct = Math.max(0, Math.min(100, Number(v) * 100));
-                  return el("div", { class: "quota-row tabular" }, [
+                quotas.slice(0, 4).map(([k, pct]) =>
+                  el("div", { class: "quota-row tabular" }, [
                     el("span", { text: k }),
                     el("div", { class: "quota-track" }, [
                       el("div", { class: "quota-fill" + (pct < 20 ? " low" : ""), style: `width:${pct.toFixed(0)}%` }),
                     ]),
                     el("span", { style: "text-align:right;", text: `${pct.toFixed(0)}%` }),
-                  ]);
-                })
+                  ])
+                )
               )
             : null,
         ]);
@@ -1601,8 +1621,10 @@ export function mountDualAIGlassUI(bridge) {
   // ---- Settings View (Magpie Provider & Auth UX + Apple Liquid Glass) ----
   async function toggleSettings(open) {
     state.view = open ? "settings" : "route";
+    state.confirmDeleteId = "";
     rtCard.classList.toggle("is-hidden", state.view === "settings");
     settingsView.classList.toggle("open", state.view === "settings");
+    root.scrollTop = 0;
     renderTopbar();
     if (state.view === "settings") {
       state.providerForm = null;
@@ -1610,11 +1632,16 @@ export function mountDualAIGlassUI(bridge) {
       renderSettings();
       await ensureSettingsLoaded();
     } else {
+      renderRouteCard();
       requestAnimationFrame(() => redrawWires());
     }
   }
 
   async function ensureSettingsLoaded(forceRefresh = false) {
+    if (forceRefresh) {
+      state.busyAction = "refresh";
+      renderSettings();
+    }
     try {
       if (!state.presets.length && bridge.getPresets) {
         const pr = await bridge.getPresets();
@@ -1628,13 +1655,19 @@ export function mountDualAIGlassUI(bridge) {
         const st = await bridge.refreshStatus();
         if (st) applyStatusReport(st);
       }
+      if (forceRefresh) {
+        state.providerBanner = { ok: true, text: "已刷新所有渠道状态、余量与模型目录。" };
+      }
     } catch (err) {
       state.providerBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+    } finally {
+      if (state.busyAction === "refresh") state.busyAction = "";
     }
     if (state.view === "settings") renderSettings();
   }
 
   function startProviderForm(existing = null, preset = null) {
+    state.confirmDeleteId = "";
     state.probeResult = null;
     state.providerBanner = null;
     if (existing) {
@@ -1644,6 +1677,7 @@ export function mountDualAIGlassUI(bridge) {
         PROTO_OPTIONS[0];
       state.providerForm = {
         isEdit: true,
+        enabled: existing.enabled !== false,
         id: existing.provider_id || "",
         display_name: existing.display_name || existing.provider_id || "",
         protoKey: matchedProto.key,
@@ -1655,7 +1689,7 @@ export function mountDualAIGlassUI(bridge) {
         auth_mode: existing.key_source === "env" ? "env" : "vault",
         api_key: "",
         api_key_env: existing.api_key_env || "",
-        default_model: existing.default_model || existing.flagship || "",
+        default_model: existing.default_model || "",
         usage_path: existing.usage_path || "",
         priority: Number(existing.priority || 50),
         has_key: Boolean(existing.has_key),
@@ -1668,6 +1702,7 @@ export function mountDualAIGlassUI(bridge) {
         PROTO_OPTIONS.find((o) => o.kind === p.kind && o.wire_api === p.wire_api) || PROTO_OPTIONS[0];
       state.providerForm = {
         isEdit: false,
+        enabled: true,
         id: p.preset_id || "",
         display_name: p.label || "",
         protoKey: p.preset_id === "ollama" ? "ollama" : matchedProto.key,
@@ -1707,7 +1742,7 @@ export function mountDualAIGlassUI(bridge) {
       el("div", { class: "settings-head" }, [el("span", { class: "settings-title", text: t("appearanceTitle") })]),
       el("div", { class: "pref-grid" }, [
         el("div", { class: "pref-row" }, [
-          el("div", {}, [
+          el("div", { class: "pref-text" }, [
             el("div", { class: "pref-label", text: t("prefTheme") }),
             el("div", { class: "pref-sub", text: t("prefThemeSub") }),
           ]),
@@ -1727,7 +1762,7 @@ export function mountDualAIGlassUI(bridge) {
           ]),
         ]),
         el("div", { class: "pref-row" }, [
-          el("div", {}, [
+          el("div", { class: "pref-text" }, [
             el("div", { class: "pref-label", text: t("prefLang") }),
             el("div", { class: "pref-sub", text: t("prefLangSub") }),
           ]),
@@ -1816,8 +1851,10 @@ export function mountDualAIGlassUI(bridge) {
             {
               class: "glass-btn primary",
               type: "button",
+              disabled: state.busyAction === "discover",
               onClick: async () => {
-                if (!bridge.discoverProviders) return;
+                if (!bridge.discoverProviders || state.busyAction) return;
+                state.busyAction = "discover";
                 state.providerBanner = { ok: true, text: "正在扫描本机 CLI、OAuth 订阅与本地模型服务…" };
                 renderSettings();
                 try {
@@ -1834,11 +1871,13 @@ export function mountDualAIGlassUI(bridge) {
                   }
                 } catch (err) {
                   state.providerBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+                } finally {
+                  state.busyAction = "";
                 }
                 renderSettings();
               },
             },
-            [createIconSvg("radar"), el("span", { text: t("discoverBtn") })]
+            [createIconSvg("radar"), el("span", { text: state.busyAction === "discover" ? "扫描中…" : t("discoverBtn") })]
           ),
           el("button", {
             class: "glass-btn",
@@ -1849,7 +1888,8 @@ export function mountDualAIGlassUI(bridge) {
           el("button", {
             class: "glass-btn",
             type: "button",
-            text: `↻ ${t("refreshBtn")}`,
+            disabled: state.busyAction === "refresh",
+            text: state.busyAction === "refresh" ? "刷新中…" : `↻ ${t("refreshBtn")}`,
             onClick: () => ensureSettingsLoaded(true),
           }),
         ]),
@@ -1875,9 +1915,10 @@ export function mountDualAIGlassUI(bridge) {
     providers.forEach((p) => {
       const pid = p.provider_id;
       const isEnabled = p.enabled !== false;
-      const quotas = p.quotas && typeof p.quotas === "object" ? Object.entries(p.quotas) : [];
+      const quotas = extractQuotas(p);
       const credDesc = p.key_hint || (p.key_source === "vault" ? "系统密钥库加密" : p.key_source === "env" ? `Env: ${p.api_key_env}` : "本机 CLI / 订阅");
       const confirming = state.confirmDeleteId === pid;
+      const testingThis = state.busyAction === `test:${pid}`;
       const card = el("div", { class: "prov-card" + (isEnabled ? "" : " disabled") }, [
         el("div", { class: "prov-top" }, [
           el("div", { class: "prov-name-wrap" }, [
@@ -1897,22 +1938,21 @@ export function mountDualAIGlassUI(bridge) {
         ]),
         el("div", {
           class: "prov-meta",
-          text: `凭据：${credDesc} · Flagship: ${p.flagship || p.default_model || "-"} · 共 ${(p.models || []).length} 个模型`,
+          text: `凭据：${credDesc} · Flagship: ${p.flagship || p.default_model || "-"} · 共 ${Number(p.model_count || (p.models || []).length)} 个模型`,
         }),
         quotas.length
           ? el(
               "div",
               { class: "quota-list" },
-              quotas.map(([k, v]) => {
-                const pct = Math.max(0, Math.min(100, Number(v) * 100));
-                return el("div", { class: "quota-row tabular" }, [
+              quotas.map(([k, pct]) =>
+                el("div", { class: "quota-row tabular" }, [
                   el("span", { text: k }),
                   el("div", { class: "quota-track" }, [
                     el("div", { class: "quota-fill" + (pct < 20 ? " low" : ""), style: `width:${pct.toFixed(0)}%` }),
                   ]),
                   el("span", { style: "text-align:right;", text: `${pct.toFixed(0)}%` }),
-                ]);
-              })
+                ])
+              )
             )
           : null,
         el("div", { class: "prov-actions" }, [
@@ -1921,8 +1961,11 @@ export function mountDualAIGlassUI(bridge) {
             {
               class: "glass-btn",
               type: "button",
+              disabled: testingThis,
               onClick: async () => {
-                if (!bridge.testProvider) return;
+                if (!bridge.testProvider || state.busyAction) return;
+                state.confirmDeleteId = "";
+                state.busyAction = `test:${pid}`;
                 state.providerBanner = { ok: true, text: `正在探测 ${p.display_name || pid} 连通性与可用模型…` };
                 renderSettings();
                 try {
@@ -1934,11 +1977,13 @@ export function mountDualAIGlassUI(bridge) {
                     : { ok: false, text: `${p.display_name || pid} 探测失败：${(res && res.error) || "未知错误"}` };
                 } catch (err) {
                   state.providerBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+                } finally {
+                  state.busyAction = "";
                 }
                 renderSettings();
               },
             },
-            [createIconSvg("bolt"), el("span", { text: t("testBtn") })]
+            [createIconSvg("bolt"), el("span", { text: testingThis ? "探测中…" : t("testBtn") })]
           ),
           el("button", {
             class: "glass-btn",
@@ -2070,27 +2115,36 @@ export function mountDualAIGlassUI(bridge) {
       container.appendChild(el("div", { class: "field" }, [el("label", { text: t("smartPasteLabel") }), pasteInput]));
     }
 
-    container.appendChild(el("div", { class: "form-section-title", text: "2. 协议类型（可视化选择）" }));
-    const protoSeg = el("div", { class: "seg-bar", style: "flex-wrap:wrap;" });
-    PROTO_OPTIONS.forEach((opt) => {
-      protoSeg.appendChild(
-        el("button", {
-          class: "seg-btn" + (f.protoKey === opt.key ? " active" : ""),
-          type: "button",
-          text: opt.label,
-          onClick: () => {
-            f.protoKey = opt.key;
-            f.kind = opt.kind;
-            f.wire_api = opt.wire_api;
-            if (opt.isLocal && (!f.base_url || f.base_url === "https://")) {
-              f.base_url = "http://127.0.0.1:11434/v1";
-            }
-            renderSettings();
-          },
-        })
+    const isCliKind = ["codex_cli", "antigravity_cli", "claude_cli", "gemini_cli"].includes(f.kind);
+    if (isCliKind) {
+      container.appendChild(
+        el("div", { class: "notice-banner" }, [
+          el("span", { text: `本机 CLI / 订阅协议：${f.kind}（凭据由本机登录态托管，无需填写 API Key）` }),
+        ])
       );
-    });
-    container.appendChild(protoSeg);
+    } else {
+      container.appendChild(el("div", { class: "form-section-title", text: "2. 协议类型（可视化选择）" }));
+      const protoSeg = el("div", { class: "seg-bar", style: "flex-wrap:wrap;" });
+      PROTO_OPTIONS.forEach((opt) => {
+        protoSeg.appendChild(
+          el("button", {
+            class: "seg-btn" + (f.protoKey === opt.key ? " active" : ""),
+            type: "button",
+            text: opt.label,
+            onClick: () => {
+              f.protoKey = opt.key;
+              f.kind = opt.kind;
+              f.wire_api = opt.wire_api;
+              if (opt.isLocal && (!f.base_url || f.base_url === "https://")) {
+                f.base_url = "http://127.0.0.1:11434/v1";
+              }
+              renderSettings();
+            },
+          })
+        );
+      });
+      container.appendChild(protoSeg);
+    }
 
     container.appendChild(
       el("div", { class: "form-grid-2" }, [
@@ -2120,8 +2174,24 @@ export function mountDualAIGlassUI(bridge) {
       ])
     );
 
-    const isCliKind = ["codex_cli", "antigravity_cli", "claude_cli", "gemini_cli"].includes(f.kind);
     if (!isCliKind) {
+      const endpointChanged = Boolean(f.isEdit && f.orig_base_url && f.base_url !== f.orig_base_url);
+      const endpointWarnRow = el(
+        "label",
+        {
+          style: `display:${endpointChanged ? "flex" : "none"};align-items:center;gap:7px;font-size:12px;color:var(--amber);cursor:pointer;`,
+        },
+        [
+          el("input", {
+            type: "checkbox",
+            checked: f.confirm_endpoint_change,
+            onChange: (e) => {
+              f.confirm_endpoint_change = e.target.checked;
+            },
+          }),
+          el("span", { text: "确认修改中转站地址并重新绑定安全指纹（防止凭据误发他处）" }),
+        ]
+      );
       container.appendChild(
         el("div", { class: "field" }, [
           el("label", { text: "服务地址 (Base URL)" }),
@@ -2131,25 +2201,14 @@ export function mountDualAIGlassUI(bridge) {
             placeholder: "https://api.example.com/v1",
             onInput: (e) => {
               f.base_url = e.target.value.trim();
+              const changed = Boolean(f.isEdit && f.orig_base_url && f.base_url !== f.orig_base_url);
+              endpointWarnRow.style.display = changed ? "flex" : "none";
+              if (!changed) f.confirm_endpoint_change = false;
             },
           }),
         ])
       );
-
-      if (f.isEdit && f.orig_base_url && f.base_url !== f.orig_base_url) {
-        container.appendChild(
-          el("label", { style: "display:flex;align-items:center;gap:7px;font-size:12px;color:var(--amber);cursor:pointer;" }, [
-            el("input", {
-              type: "checkbox",
-              checked: f.confirm_endpoint_change,
-              onChange: (e) => {
-                f.confirm_endpoint_change = e.target.checked;
-              },
-            }),
-            el("span", { text: "确认修改中转站地址并重新绑定安全指纹（防止凭据误发他处）" }),
-          ])
-        );
-      }
+      container.appendChild(endpointWarnRow);
 
       container.appendChild(el("div", { class: "form-section-title", text: "3. 凭据管理模式（屏蔽明文回显）" }));
       container.appendChild(
@@ -2247,54 +2306,97 @@ export function mountDualAIGlassUI(bridge) {
     }
 
     container.appendChild(
+      el("details", { class: "adv-details" }, [
+        el("summary", { text: "高级设置（余额查询路径 / 路由优先级）" }),
+        el("div", { class: "form-grid-2" }, [
+          el("div", { class: "field" }, [
+            el("label", { text: "余额查询路径（可选）" }),
+            el("input", {
+              class: "glass-input mono",
+              value: f.usage_path,
+              placeholder: "/dashboard/billing/credit_grants",
+              onInput: (e) => {
+                f.usage_path = e.target.value.trim();
+              },
+            }),
+          ]),
+          el("div", { class: "field" }, [
+            el("label", { text: "路由优先级（越小越优先）" }),
+            el("input", {
+              class: "glass-input mono",
+              type: "number",
+              min: "1",
+              max: "999",
+              value: String(f.priority || 50),
+              onInput: (e) => {
+                f.priority = Math.max(1, Math.min(999, Number(e.target.value) || 50));
+              },
+            }),
+          ]),
+        ]),
+      ])
+    );
+
+    container.appendChild(
       el("div", { class: "action-row", style: "margin-top:4px;" }, [
-        el("button", {
-          class: "glass-btn",
-          type: "button",
-          disabled: state.probeBusy,
-          text: state.probeBusy ? "探测中…" : `⚡ ${t("probeBtn")}`,
-          onClick: async () => {
-            if (!bridge.testProvider) return;
-            state.probeBusy = true;
-            state.providerBanner = { ok: true, text: "正在测试连通性并拉取可用模型列表…" };
-            renderSettings();
-            try {
-              const payload = {
-                id: f.id || "probe-temp",
-                kind: f.kind,
-                wire_api: f.wire_api,
-                base_url: f.base_url,
-                api_key: f.auth_mode === "vault" ? f.api_key : "",
-                api_key_env: f.auth_mode === "env" ? f.api_key_env : "",
-                default_model: f.default_model,
-                usage_path: f.usage_path,
-              };
-              const res = await bridge.testProvider(payload);
-              state.probeResult = res;
-              if (res && res.ok) {
-                const cnt = Array.isArray(res.models) ? res.models.length : 0;
-                if (!f.default_model && res.flagship) f.default_model = res.flagship;
-                state.providerBanner = {
-                  ok: true,
-                  text: `连通成功（${res.latency_ms || 0}ms，拉取 ${cnt} 个模型${typeof res.balance_usd === "number" ? `，余额 $${res.balance_usd.toFixed(2)}` : ""}）。`,
-                };
-              } else {
-                state.providerBanner = { ok: false, text: `探测失败：${(res && res.error) || "请检查地址与密钥"}` };
-              }
-            } catch (err) {
-              state.providerBanner = { ok: false, text: String(err && err.message ? err.message : err) };
-            } finally {
-              state.probeBusy = false;
+        el(
+          "button",
+          {
+            class: "glass-btn",
+            type: "button",
+            disabled: state.probeBusy || state.busyAction === "save",
+            onClick: async () => {
+              if (!bridge.testProvider) return;
+              state.probeBusy = true;
+              state.providerBanner = { ok: true, text: "正在测试连通性并拉取可用模型列表…" };
               renderSettings();
-            }
+              try {
+                const payload = {
+                  id: f.id || "probe-temp",
+                  kind: f.kind,
+                  wire_api: f.wire_api,
+                  base_url: f.base_url,
+                  api_key: f.auth_mode === "vault" ? f.api_key : "",
+                  api_key_env: f.auth_mode === "env" ? f.api_key_env : "",
+                  default_model: f.default_model,
+                  usage_path: f.usage_path,
+                };
+                const res = await bridge.testProvider(payload);
+                state.probeResult = res;
+                if (res && res.ok) {
+                  const cnt = Array.isArray(res.models) ? res.models.length : 0;
+                  if (!f.default_model && res.flagship) f.default_model = res.flagship;
+                  state.providerBanner = {
+                    ok: true,
+                    text: `连通成功（${res.latency_ms || 0}ms，拉取 ${cnt} 个模型${typeof res.balance_usd === "number" ? `，余额 $${res.balance_usd.toFixed(2)}` : ""}）。`,
+                  };
+                } else {
+                  state.providerBanner = { ok: false, text: `探测失败：${(res && res.error) || "请检查地址与密钥"}` };
+                }
+              } catch (err) {
+                state.providerBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+              } finally {
+                state.probeBusy = false;
+                renderSettings();
+              }
+            },
           },
-        }),
+          [createIconSvg("bolt"), el("span", { text: state.probeBusy ? "探测中…" : t("probeBtn") })]
+        ),
         el("button", {
           class: "glass-btn primary",
           type: "button",
-          text: t("saveBtn"),
+          disabled: state.busyAction === "save",
+          text: state.busyAction === "save" ? "保存中…" : t("saveBtn"),
           onClick: async () => {
-            if (!bridge.saveProvider) return;
+            if (!bridge.saveProvider || state.busyAction) return;
+            if (!f.id) {
+              state.providerBanner = { ok: false, text: "请先填写渠道 ID（如 openrouter 或 my-relay）。" };
+              renderSettings();
+              return;
+            }
+            state.busyAction = "save";
+            renderSettings();
             try {
               const payload = {
                 id: f.id,
@@ -2307,7 +2409,7 @@ export function mountDualAIGlassUI(bridge) {
                 default_model: f.default_model,
                 usage_path: f.usage_path,
                 priority: f.priority,
-                enabled: true,
+                enabled: f.isEdit ? Boolean(f.enabled) : true,
                 confirm_endpoint_change: Boolean(f.confirm_endpoint_change),
               };
               if (!isCliKind && f.auth_mode === "vault" && f.api_key) {
@@ -2324,6 +2426,8 @@ export function mountDualAIGlassUI(bridge) {
               }
             } catch (err) {
               state.providerBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+            } finally {
+              state.busyAction = "";
             }
             renderSettings();
           },
@@ -2460,6 +2564,22 @@ export function mountDualAIGlassUI(bridge) {
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) requestAnimationFrame(() => redrawWires());
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (state.view === "settings") {
+      if (state.providerForm) {
+        state.providerForm = null;
+        state.probeResult = null;
+        renderSettings();
+      } else {
+        toggleSettings(false);
+      }
+    } else if (state.expanded) {
+      state.expanded = false;
+      renderExpandPane();
+    }
   });
 
   // Initial render

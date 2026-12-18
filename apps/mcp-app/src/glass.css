@@ -227,6 +227,21 @@ body::after {
   letter-spacing: -0.015em;
   color: var(--ink);
   white-space: nowrap;
+  cursor: pointer;
+}
+
+.topbar-title:hover {
+  opacity: 0.82;
+}
+
+.topbar-drag {
+  flex: 1;
+  min-width: 12px;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+  overflow: hidden;
 }
 
 .rt-livedot {
@@ -304,6 +319,12 @@ body::after {
 
 .glass-btn:active {
   transform: scale(0.96);
+}
+
+.glass-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
 }
 
 .glass-btn.ghost {
@@ -1157,6 +1178,7 @@ body.is-desktop .win-ctrls {
   border: 1px solid var(--border);
   gap: 2px;
   align-self: flex-start;
+  flex-shrink: 0;
 }
 
 .seg-btn {
@@ -1166,8 +1188,10 @@ body.is-desktop .win-ctrls {
   font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 500;
-  padding: 5px 12px;
+  padding: 5px 11px;
   border-radius: 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
 }
@@ -1678,7 +1702,7 @@ body.is-desktop .win-ctrls {
 
 .pref-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
   gap: 10px;
 }
 
@@ -1686,11 +1710,37 @@ body.is-desktop .win-ctrls {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 11px 13px;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
   border-radius: 14px;
   background: var(--glass-node);
   border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.pref-text {
+  min-width: 0;
+  flex: 1 1 130px;
+}
+
+.adv-details {
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--glass-subtle);
+  padding: 8px 12px;
+}
+
+.adv-details summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.adv-details[open] summary {
+  margin-bottom: 10px;
 }
 
 .pref-label {
