@@ -304,6 +304,12 @@ function applySingleEventToState(ev) {
   if (ev.type === "phase.route") {
     setMilestone(1);
     updateTicker(ev.elapsed_sec, "ROUTER", ev.summary, state.litFile, 32);
+  } else if (ev.type === "phase.changed") {
+    state.running = true;
+    const ms = ev.phase === "verify" ? 3 : (ev.phase === "review" ? 2 : (ev.phase === "route" ? 1 : 0));
+    const pct = ev.phase === "verify" ? 86 : (ev.phase === "review" ? 65 : (ev.phase === "route" ? 32 : 18));
+    setMilestone(ms);
+    updateTicker(ev.elapsed_sec, (ev.phase || "PLAN").toUpperCase(), ev.summary, state.litFile, pct);
   } else if (ev.type === "worker.started") {
     state.running = true;
     state.nodeStates[ev.node] = { state: "active", model: ev.model, effort: ev.effort };

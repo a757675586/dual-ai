@@ -416,3 +416,196 @@ def test_codex_final_security_invariants(monkeypatch, tmp_path: Path):
     assert "sk-secret-value" not in str(exc_info.value)
 
 
+def test_mcp_stale_status_cache_does_not_deadlock(monkeypatch, tmp_path: Path):
+    import dual_ai.mcp_server as mcp_mod
+
+    monkeypatch.setenv("DUAL_AI_HOME", str(tmp_path))
+    save_config({"providers": []})
+    cfg_rev = int(load_config().get("revision") or 0)
+
+    # Seed an expired (>45s) cache entry to exercise the stale non-blocking branch
+    stale_payload = {
+        "leader": "mcp",
+        "revision": cfg_rev,
+        "provider_count": 1,
+        "model_count": 1,
+        "providers": [],
+        "roster": [{"id": "codex", "model": "stale-model"}],
+        "notices": [],
+    }
+    fresh_payload = {
+        "leader": "mcp",
+        "revision": cfg_rev,
+        "provider_count": 1,
+        "model_count": 2,
+        "providers": [],
+        "roster": [{"id": "codex", "model": "gpt-6.3-astra"}],
+        "notices": [],
+    }
+
+    def _slow_status(self, *, leader: str = "cli"):
+        time.sleep(0.25)
+        return dict(fresh_payload)
+
+    monkeypatch.setattr("dual_ai.orchestrator.DualAIOrchestrator.build_status_report", _slow_status)
+
+    with mcp_mod._STATUS_CACHE_LOCK:
+        mcp_mod._STATUS_CACHE["data"] = stale_payload
+        mcp_mod._STATUS_CACHE["ts"] = time.monotonic() - 120.0
+        mcp_mod._STATUS_CACHE["revision"] = cfg_rev
+        mcp_mod._STATUS_CACHE["refreshing"] = False
+
+    assert mcp_mod._is_fast_lane({"method": "tools/call", "params": {"name": "dual_ai_open_swarm"}}) is True
+    assert mcp_mod._is_fast_lane({"method": "tools/call", "params": {"name": "dual_ai_hud"}}) is True
+
+    t0 = time.monotonic()
+    resp_open = handle_mcp_request(
+        {"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": {"name": "dual_ai_open_swarm", "arguments": {}}}
+    )
+    resp_snap = handle_mcp_request(
+        {"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": {"name": "dual_ai_app_snapshot", "arguments": {}}}
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.2, f"Expected immediate non-blocking return, took {elapsed:.3f}s"
+    assert resp_open["result"]["isError"] is False
+    assert resp_open["result"]["structuredContent"]["status"]["roster"][0]["model"] == "stale-model"
+    assert resp_snap["result"]["structuredContent"]["status"]["roster"][0]["model"] == "stale-model"
+
+    # Wait for background refresh thread to finish and populate fresh cache
+    deadline = time.monotonic() + 2.0
+    updated_model = ""
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        snap2 = handle_mcp_request(
+            {"jsonrpc": "2.0", "id": 103, "method": "tools/call", "params": {"name": "dual_ai_app_snapshot", "arguments": {}}}
+        )
+        updated_model = snap2["result"]["structuredContent"]["status"]["roster"][0]["model"]
+        if updated_model == "gpt-6.3-astra":
+            break
+    assert updated_model == "gpt-6.3-astra"
+    mcp_mod._invalidate_status_cache()
+
+
+def test_cli_outputs_valid_utf8_json_without_pythonutf8_env(tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+    env["DUAL_AI_HOME"] = str(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "dual_ai", "provider", "presets"],
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=True,
+    )
+    # Must decode cleanly as strict UTF-8 even under Windows default CP936/GBK locale
+    text = proc.stdout.decode("utf-8")
+    assert "\ufffd" not in text
+    data = json.loads(text)
+    names = {p["preset_id"]: p["label"] for p in data["presets"]}
+    assert names["zhipu"] == "智谱 GLM"
+    assert names["qwen"] == "通义千问 Qwen"
+    assert names["ollama"] == "Ollama 本地"
+    assert names["custom-openai"] == "自定义 OpenAI 中转"
+
+
+def test_emit_session_event_chains_with_consult_and_mcp(monkeypatch, tmp_path: Path):
+    import dual_ai.mcp_server as mcp_mod
+
+    monkeypatch.setenv("DUAL_AI_HOME", str(tmp_path))
+    save_config({"providers": [], "hud": {"enabled": False}})
+    mcp_mod._invalidate_status_cache()
+
+    # 1. Instant frame-1 telemetry via dual_ai_emit_event
+    start_resp = handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "dual_ai_emit_event",
+                "arguments": {
+                    "action": "start",
+                    "brief": "诊断星图同步问题",
+                    "leader": "antigravity",
+                    "node": "gemini-neon",
+                    "summary": "负责人开始分析问题",
+                },
+            },
+        }
+    )
+    sc = start_resp["result"]["structuredContent"]
+    assert sc["ok"] is True
+    run_id = sc["run_id"]
+    cur = read_current_run()
+    assert cur is not None and cur["run_id"] == run_id and cur["status"] == "running"
+
+    # 2. Chain external worker execution on same run_id; run stays running until explicit complete!
+    monkeypatch.setattr(
+        "dual_ai.orchestrator.DualAIOrchestrator.check_all_status",
+        lambda self, provider_filter=None: [
+            ProviderStatus(
+                provider_id="codex",
+                kind="codex_cli",
+                display_name="Codex CLI",
+                available=True,
+                auth_mode="oauth",
+                flagship="gpt-6.3-astra",
+                models=[
+                    ModelCapabilities(
+                        slug="gpt-6.3-astra",
+                        provider_id="codex",
+                        family="codex",
+                        alias="codex",
+                        display_name="GPT-6.3-Astra",
+                        tier="flagship",
+                        priority=1,
+                        auto_efforts=("low", "medium", "high", "xhigh"),
+                    )
+                ],
+            )
+        ],
+    )
+
+    class _DummyWorker:
+        def __init__(self) -> None:
+            self.config = ProviderConfig(id="codex", kind="codex_cli", family="codex")
+
+        def invoke(self, prompt, *, model, effort, timeout_sec=180):
+            return (model, "独立复核意见：补丁通过边界测试。")
+
+    orch = DualAIOrchestrator(load_config(), adapters={"codex": _DummyWorker()})  # type: ignore[dict-item]
+    res = orch.consult("复核补丁", mode="review", leader="antigravity", run_id=run_id, emit_hud=False)
+    assert res["run_id"] == run_id
+    assert res.get("error") is None
+    assert res["selected"] == "codex"
+    cur_mid = read_current_run()
+    assert cur_mid is not None and cur_mid["status"] == "running"
+
+    # 3. Complete run cleanly
+    done_resp = handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "dual_ai_emit_event",
+                "arguments": {"action": "complete", "run_id": run_id, "summary": "已完成修复"},
+            },
+        }
+    )
+    assert done_resp["result"]["structuredContent"]["ok"] is True
+    cur_end = read_current_run()
+    assert cur_end is not None and cur_end["status"] == "completed"
+    from dual_ai.events import load_run_events
+
+    evs = load_run_events(run_id)
+    assert [e["seq"] for e in evs] == list(range(1, len(evs) + 1))
+    assert evs[0]["type"] == "run.started"
+    assert evs[-1]["type"] == "run.completed"
+
+
+
+

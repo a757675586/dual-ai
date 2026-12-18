@@ -539,6 +539,7 @@
     if (ev.files && ev.files.length) { state.activeFiles = ev.files; state.litFile = ev.files[0]; }
     if (ev.phase) setPhase(ev.phase);
     if (ev.type === "phase.route") { setMilestone(1); updateTicker(ev.elapsed_sec, "ROUTER", ev.summary, state.litFile, 30); }
+    else if (ev.type === "phase.changed") { state.running = true; const ms = ev.phase === "verify" ? 3 : (ev.phase === "review" ? 2 : (ev.phase === "route" ? 1 : 0)); const pct = ev.phase === "verify" ? 86 : (ev.phase === "review" ? 65 : (ev.phase === "route" ? 30 : 18)); setMilestone(ms); updateTicker(ev.elapsed_sec, (ev.phase || "PLAN").toUpperCase(), ev.summary, state.litFile, pct); }
     else if (ev.type === "worker.started") { state.running = true; state.nodeStates[ev.node] = { state: "active", model: ev.model, effort: ev.effort }; setMilestone(ev.phase === "verify" ? 3 : 2); updateTicker(ev.elapsed_sec, ev.node, ev.summary, state.litFile, 62); }
     else if (ev.type === "worker.completed") { state.nodeStates[ev.node] = { state: "done", model: ev.model, effort: ev.effort, durationMs: p.duration_ms || 0, response: p.response || "" }; setMilestone(3); updateTicker(ev.elapsed_sec, ev.node, ev.summary, state.litFile, 88); }
     else if (ev.type === "worker.failed") { state.nodeStates[ev.node] = { state: "error", model: ev.model, effort: ev.effort, response: ev.summary || "" }; updateTicker(ev.elapsed_sec, ev.node, ev.summary, state.litFile, 76); }

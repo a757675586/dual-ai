@@ -15,6 +15,7 @@ from dual_ai.config import (
     save_config,
 )
 from dual_ai.discovery import ALIAS_FAMILY
+from dual_ai.events import emit_session_event
 from dual_ai.installer import ALL_TARGETS, install_hosts, uninstall_hosts
 from dual_ai.orchestrator import DualAIOrchestrator
 from dual_ai.provider_store import (
@@ -33,11 +34,29 @@ from dual_ai.types import EFFORT_LEVELS
 
 KNOWN_ALIASES = (*sorted(ALIAS_FAMILY.keys()), "codex")
 WORKFLOW_MODES = ("auto", "status", "debate", "swarm", *ROUTES.keys())
-MANAGEMENT_COMMANDS = ("init", "bind", "provider", "hud", "install", "uninstall", "mcp", "models")
+MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "install", "uninstall", "mcp", "models")
+
+
+def _ensure_utf8_stdio() -> None:
+    """Force UTF-8 stdin/stdout/stderr so Windows CP936/GBK pipes never corrupt Chinese JSON."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 
 def _print_json(data: Any) -> None:
-    print(json.dumps(data, ensure_ascii=False))
+    text = json.dumps(data, ensure_ascii=False)
+    buf = getattr(sys.stdout, "buffer", None)
+    enc = (getattr(sys.stdout, "encoding", "") or "").lower().replace("_", "-")
+    if buf is not None and "utf-8" not in enc and enc != "utf8":
+        buf.write((text + "\n").encode("utf-8"))
+        buf.flush()
+        return
+    print(text)
 
 
 def _handle_init(argv: list[str]) -> int:
@@ -127,7 +146,7 @@ def _handle_provider(argv: list[str]) -> int:
             res = delete_provider(opts.provider_id)
             _print_json(redact_obj(res))
             return 0
-        raw_stdin = sys.stdin.read().strip()
+        raw_stdin = sys.stdin.read().lstrip("\ufeff").strip()
         payload = json.loads(raw_stdin) if raw_stdin else {}
         if not isinstance(payload, dict):
             raise ValueError("stdin 需要 JSON 对象。")
@@ -143,6 +162,48 @@ def _handle_provider(argv: list[str]) -> int:
         _print_json({"ok": False, "error": redact_secrets(str(exc))})
         return 1
     return 1
+
+
+def _handle_emit(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="dual-ai emit", description="即时向星图发送负责人阶段/节点实时遥测事件（<5ms）。")
+    parser.add_argument("action", choices=("start", "phase", "worker_start", "worker_done", "worker_fail", "complete", "error"))
+    parser.add_argument("--run-id", default="", help="沿用 action=start 返回的 run_id")
+    parser.add_argument("--brief", default="", help="任务标题/摘要")
+    parser.add_argument("--phase", default="", help="阶段（plan|route|review|verify）")
+    parser.add_argument("--node", default="", help="节点别名（hub|codex|gemini-neon|gemini-carbon|gemini-hydrogen|claude-opus|claude-sonnet）")
+    parser.add_argument("--model", default="", help="模型名称")
+    parser.add_argument("--effort", default="", help="思考强度")
+    parser.add_argument("--summary", default="", help="实时状态播报")
+    parser.add_argument("--file", action="append", default=[], help="关联文件路径（可重复）")
+    parser.add_argument("--response", default="", help="节点产出摘要")
+    parser.add_argument("--duration-ms", type=int, default=0)
+    parser.add_argument("--leader", default="cli")
+    parser.add_argument("--mode", default="swarm")
+    opts = parser.parse_args(argv)
+    try:
+        res = emit_session_event(
+            opts.action,
+            run_id=opts.run_id or None,
+            brief=opts.brief,
+            phase=opts.phase,
+            node=opts.node,
+            model=opts.model,
+            effort=opts.effort,
+            summary=opts.summary,
+            files=opts.file,
+            response=opts.response,
+            duration_ms=opts.duration_ms,
+            leader=opts.leader,
+            mode=opts.mode,
+            hud_config=load_config().get("hud"),
+            emit_hud=True,
+            wake_hud=False,
+        )
+        _print_json(redact_obj(res))
+        return 0
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
 
 
 def _handle_hud(argv: list[str]) -> int:
@@ -191,6 +252,7 @@ def _handle_models(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
+    _ensure_utf8_stdio()
     if os.environ.get("DUAL_AI_WORKER"):
         sys.exit("协作者不能递归分配任务。")
 
@@ -208,6 +270,8 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             sys.exit(_handle_bind(rest))
         if sub == "provider":
             sys.exit(_handle_provider(rest))
+        if sub == "emit":
+            sys.exit(_handle_emit(rest))
         if sub == "hud":
             sys.exit(_handle_hud(rest))
         if sub == "install":
@@ -257,7 +321,7 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             _print_json(orch.build_status_report(leader=opts.leader))
             return
 
-        brief = sys.stdin.read().strip()
+        brief = sys.stdin.read().lstrip("\ufeff").strip()
         if mode == "debate":
             report = orch.debate(
                 brief,

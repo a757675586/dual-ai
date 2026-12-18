@@ -20,7 +20,13 @@ import uuid
 
 from dual_ai import __version__
 from dual_ai.config import get_history_dir, load_config
-from dual_ai.events import list_run_history, load_run_events, read_current_run, read_live_events
+from dual_ai.events import (
+    emit_session_event,
+    list_run_history,
+    load_run_events,
+    read_current_run,
+    read_live_events,
+)
 from dual_ai.orchestrator import DualAIOrchestrator
 from dual_ai.provider_store import (
     delete_provider,
@@ -150,6 +156,7 @@ TOOLS: list[dict[str, Any]] = [
                 "exact_model": {"type": "string", "description": "Optional exact discovered model ID."},
                 "current": {"type": "string", "description": "Current caller alias to exclude self-review."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Project-relative UTF-8 file paths (max 512 KiB total)."},
+                "run_id": {"type": "string", "description": "Optional existing run_id started via dual_ai_emit_event to chain into the same Star-Map timeline."},
                 "allow_paid": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False},
             },
@@ -170,6 +177,7 @@ TOOLS: list[dict[str, Any]] = [
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "max_members": {"type": "integer", "minimum": 1, "maximum": 3, "default": 3},
+                "run_id": {"type": "string", "description": "Optional existing run_id started via dual_ai_emit_event."},
                 "allow_paid": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False},
             },
@@ -189,12 +197,45 @@ TOOLS: list[dict[str, Any]] = [
                 "current": {"type": "string"},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "files": {"type": "array", "items": {"type": "string"}},
+                "run_id": {"type": "string", "description": "Optional existing run_id started via dual_ai_emit_event."},
                 "allow_paid": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
         "_meta": INLINE_META,
+    },
+    {
+        "name": "dual_ai_emit_event",
+        "title": "Dual AI Live Star-Map Event",
+        "description": (
+            "Emit an instant (<5ms) live telemetry event to light up the Dual AI Swarm Star-Map "
+            "(right panel & desktop HUD) immediately when a /dual-ai task starts, transitions phases "
+            "(plan/route/review/verify), updates an active node, or completes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "phase", "worker_start", "worker_done", "worker_fail", "complete", "error"],
+                },
+                "run_id": {"type": "string", "description": "Optional run_id returned by action='start'."},
+                "brief": {"type": "string", "description": "Task brief shown on the Star-Map command bar."},
+                "phase": {"type": "string", "enum": ["plan", "route", "review", "verify"]},
+                "node": {"type": "string", "description": "Node alias (hub, codex, gemini-neon, gemini-carbon, gemini-hydrogen, claude-opus, claude-sonnet)."},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
+                "summary": {"type": "string", "description": "Concise live status ticker message."},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "response": {"type": "string", "description": "Optional summary shown in Inspector drawer on worker_done."},
+                "duration_ms": {"type": "integer", "minimum": 0},
+                "leader": {"type": "string", "default": "antigravity"},
+                "mode": {"type": "string", "default": "swarm"},
+            },
+            "additionalProperties": False,
+        },
     },
     # App-only tools (callable only by the bundled MCP App UI, hidden from the model)
     {
@@ -337,7 +378,17 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 _FAST_METHODS = frozenset({"initialize", "ping", "resources/list", "resources/read", "tools/list"})
-_FAST_APP_TOOLS = frozenset({"dual_ai_app_snapshot", "dual_ai_app_history", "dual_ai_app_presets", "dual_ai_app_dispatch"})
+_FAST_APP_TOOLS = frozenset(
+    {
+        "dual_ai_open_swarm",
+        "dual_ai_hud",
+        "dual_ai_emit_event",
+        "dual_ai_app_snapshot",
+        "dual_ai_app_history",
+        "dual_ai_app_presets",
+        "dual_ai_app_dispatch",
+    }
+)
 
 _STATUS_CACHE_LOCK = threading.Lock()
 _STATUS_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "revision": -1, "refreshing": False}
@@ -375,8 +426,8 @@ def _trigger_bg_status_refresh(cfg_rev: int) -> None:
             fresh_cfg = load_config()
             fresh_rev = int(fresh_cfg.get("revision") or 0)
             data = DualAIOrchestrator(fresh_cfg).build_status_report(leader="mcp")
+            latest_rev = int(load_config().get("revision") or 0)
             with _STATUS_CACHE_LOCK:
-                latest_rev = int(load_config().get("revision") or 0)
                 if fresh_rev >= latest_rev or _STATUS_CACHE["data"] is None:
                     _STATUS_CACHE["data"] = data
                     _STATUS_CACHE["ts"] = time.monotonic()
@@ -398,14 +449,18 @@ def _get_cached_status(
 ) -> dict[str, Any]:
     now = time.monotonic()
     cfg_rev = int(orch.config.get("revision") or 0)
+    stale_cached: dict[str, Any] | None = None
     with _STATUS_CACHE_LOCK:
         cached = _STATUS_CACHE["data"]
         fresh_enough = cached is not None and (now - _STATUS_CACHE["ts"]) < 45.0 and _STATUS_CACHE["revision"] == cfg_rev
         if not refresh and fresh_enough:
             return cached
         if non_blocking and cached is not None:
-            _trigger_bg_status_refresh(cfg_rev)
-            return cached
+            stale_cached = cached
+    # Trigger background refresh strictly AFTER releasing _STATUS_CACHE_LOCK to prevent self-deadlock
+    if stale_cached is not None:
+        _trigger_bg_status_refresh(cfg_rev)
+        return stale_cached
     if non_blocking:
         _trigger_bg_status_refresh(cfg_rev)
         return {
@@ -650,6 +705,7 @@ def handle_mcp_request(
                         dry_run=bool(args_copy.get("dry_run", False)),
                         emit_hud=True,
                         wake_hud=False,
+                        run_id=args_copy.get("run_id"),
                     )
                 )
                 return ok(
@@ -672,6 +728,7 @@ def handle_mcp_request(
                         dry_run=bool(args_copy.get("dry_run", False)),
                         emit_hud=True,
                         wake_hud=False,
+                        run_id=args_copy.get("run_id"),
                     )
                 )
                 return ok(
@@ -693,6 +750,7 @@ def handle_mcp_request(
                         dry_run=bool(args_copy.get("dry_run", False)),
                         emit_hud=True,
                         wake_hud=False,
+                        run_id=args_copy.get("run_id"),
                     )
                 )
                 return ok(
@@ -700,6 +758,40 @@ def handle_mcp_request(
                         "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
                         "structuredContent": redact_obj(_attach_run_events(out)),
                         "isError": bool(out.get("error")),
+                    }
+                )
+
+            if name == "dual_ai_emit_event":
+                with _STATUS_CACHE_LOCK:
+                    cached_st = _STATUS_CACHE.get("data")
+                res = redact_obj(
+                    emit_session_event(
+                        str(args_copy.get("action") or ""),
+                        run_id=args_copy.get("run_id"),
+                        brief=str(args_copy.get("brief") or ""),
+                        phase=str(args_copy.get("phase") or ""),
+                        node=str(args_copy.get("node") or ""),
+                        model=str(args_copy.get("model") or ""),
+                        effort=str(args_copy.get("effort") or ""),
+                        summary=str(args_copy.get("summary") or ""),
+                        files=args_copy.get("files") or (),
+                        response=str(args_copy.get("response") or ""),
+                        duration_ms=int(args_copy.get("duration_ms") or 0),
+                        leader=str(args_copy.get("leader") or "antigravity"),
+                        mode=str(args_copy.get("mode") or "swarm"),
+                        roster=(cached_st.get("roster") if isinstance(cached_st, dict) else None),
+                        provider_count=(cached_st.get("provider_count") if isinstance(cached_st, dict) else None),
+                        model_count=(cached_st.get("model_count") if isinstance(cached_st, dict) else None),
+                        hud_config=cfg.get("hud"),
+                        emit_hud=True,
+                        wake_hud=False,
+                    )
+                )
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                        "structuredContent": res,
+                        "isError": False,
                     }
                 )
 

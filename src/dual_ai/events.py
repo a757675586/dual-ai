@@ -224,6 +224,7 @@ class RunEventBus:
         persist_history: bool = True,
         emit_hud: bool = True,
         wake_hud: bool | None = None,
+        attach_existing: bool = False,
     ) -> None:
         self.run_id = run_id
         self.start_mono = time.monotonic()
@@ -231,6 +232,7 @@ class RunEventBus:
         self._seq = 0
         self._events: list[dict[str, Any]] = []
         self._persist = persist_history
+        self._attach_existing = attach_existing
         hud_enabled = bool((hud_config or {}).get("enabled", True))
         self._emit_hud = emit_hud and hud_enabled
         self._wake_hud = (emit_hud if wake_hud is None else wake_hud) and hud_enabled
@@ -239,6 +241,13 @@ class RunEventBus:
             hist_dir = get_history_dir()
             hist_dir.mkdir(parents=True, exist_ok=True)
             self._history_path = hist_dir / f"{run_id}.jsonl"
+            if attach_existing and self._history_path.is_file():
+                existing = load_run_events(run_id)
+                if existing:
+                    self._seq = max(int(e.get("seq") or 0) for e in existing)
+                    first_ts = float(existing[0].get("ts") or 0.0)
+                    if first_ts > 0:
+                        self.start_mono = time.monotonic() - max(0.0, time.time() - first_ts)
         if self._wake_hud and hud_config:
             ensure_hud_awake(hud_config)
 
@@ -284,6 +293,23 @@ class RunEventBus:
         if self._persist and self._history_path is not None:
             try:
                 with cross_process_lock(_events_lock_path()):
+                    if self._attach_existing and self._history_path.is_file():
+                        # Keep seq strictly monotonic across cross-process appends to the same run_id
+                        last_file_seq = 0
+                        with self._history_path.open("r", encoding="utf-8", errors="replace") as rfh:
+                            for raw_ln in rfh:
+                                s = raw_ln.strip()
+                                if not s:
+                                    continue
+                                try:
+                                    last_file_seq = max(last_file_seq, int(json.loads(s).get("seq") or 0))
+                                except Exception:
+                                    pass
+                        if last_file_seq >= ev_dict["seq"]:
+                            with self._lock:
+                                self._seq = last_file_seq + 1
+                                ev_dict["seq"] = self._seq
+                            serialized = json.dumps(ev_dict, ensure_ascii=False) + "\n"
                     with self._history_path.open("a", encoding="utf-8") as fh:
                         fh.write(serialized)
 
@@ -364,6 +390,227 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
         except Exception:
             continue
     return summaries
+
+
+_SAFE_RUN_ID_RE = __import__("re").compile(r"[^A-Za-z0-9._-]+")
+_VALID_PHASES = frozenset({"plan", "route", "review", "verify"})
+
+
+def sanitize_run_id(raw: str | None) -> str:
+    return _SAFE_RUN_ID_RE.sub("", str(raw or "").strip())[:80]
+
+
+def has_run_history(run_id: str | None) -> bool:
+    safe_id = sanitize_run_id(run_id)
+    if not safe_id:
+        return False
+    return (get_history_dir() / f"{safe_id}.jsonl").is_file()
+
+
+def emit_session_event(
+    action: str,
+    *,
+    run_id: str | None = None,
+    brief: str = "",
+    phase: str = "",
+    node: str = "",
+    model: str = "",
+    effort: str = "",
+    summary: str = "",
+    files: list[str] | tuple[str, ...] = (),
+    response: str = "",
+    duration_ms: int = 0,
+    leader: str = "antigravity",
+    mode: str = "swarm",
+    roster: list[dict[str, Any]] | None = None,
+    provider_count: int | None = None,
+    model_count: int | None = None,
+    hud_config: dict[str, Any] | None = None,
+    emit_hud: bool = True,
+    wake_hud: bool = False,
+) -> dict[str, Any]:
+    """Emit instant leader-session Star-Map telemetry so /dual-ai lights up on frame 1."""
+    import uuid as _uuid
+
+    act = str(action or "").strip().lower()
+    if act not in ("start", "phase", "worker_start", "worker_done", "worker_fail", "complete", "error"):
+        raise ValueError(f"不支持的事件动作：{action}")
+
+    safe_files = [str(f) for f in (files or ()) if str(f).strip()][:12]
+    safe_node = str(node or "").strip() or "hub"
+    safe_phase = str(phase or "").strip().lower()
+
+    if act == "start":
+        resolved_run_id = sanitize_run_id(run_id) or f"session_{time.strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
+        bus = RunEventBus(
+            resolved_run_id,
+            hud_config=hud_config,
+            persist_history=True,
+            emit_hud=emit_hud,
+            wake_hud=wake_hud,
+            attach_existing=False,
+        )
+        start_payload: dict[str, Any] = {
+            "mode": str(mode or "swarm"),
+            "leader": str(leader or "antigravity"),
+            "brief": str(brief or summary or "Dual AI 协作任务"),
+            "workflow": "leader_session",
+        }
+        if roster:
+            start_payload["roster"] = roster
+        if isinstance(provider_count, int):
+            start_payload["provider_count"] = provider_count
+        if isinstance(model_count, int):
+            start_payload["model_count"] = model_count
+        ev = bus.emit(
+            "run.started",
+            phase="plan",
+            node="hub",
+            summary=summary or f"拆解任务：{str(brief or '')[:90]}",
+            files=safe_files,
+            payload=start_payload,
+        )
+        emitted = [ev]
+        if safe_node != "hub":
+            ev2 = bus.emit(
+                "worker.started",
+                phase="plan",
+                node=safe_node,
+                model=str(model or ""),
+                effort=str(effort or ""),
+                summary=summary or f"{safe_node} 正在拆解与分析任务...",
+                files=safe_files,
+            )
+            emitted.append(ev2)
+        return {"ok": True, "run_id": resolved_run_id, "seq": emitted[-1]["seq"], "events": emitted}
+
+    resolved_run_id = sanitize_run_id(run_id)
+    if not resolved_run_id:
+        cur = read_current_run()
+        if cur and str(cur.get("status") or "") == "running" and cur.get("run_id"):
+            resolved_run_id = sanitize_run_id(str(cur.get("run_id")))
+    if not resolved_run_id:
+        resolved_run_id = f"session_{time.strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
+
+    existing = has_run_history(resolved_run_id)
+    bus = RunEventBus(
+        resolved_run_id,
+        hud_config=hud_config,
+        persist_history=True,
+        emit_hud=emit_hud,
+        wake_hud=False,
+        attach_existing=existing,
+    )
+    emitted: list[dict[str, Any]] = []
+    if not existing:
+        emitted.append(
+            bus.emit(
+                "run.started",
+                phase="plan",
+                node="hub",
+                summary=summary or f"启动任务：{str(brief or '')[:90]}",
+                files=safe_files,
+                payload={
+                    "mode": str(mode or "swarm"),
+                    "leader": str(leader or "antigravity"),
+                    "brief": str(brief or summary or "Dual AI 协作任务"),
+                    "workflow": "leader_session",
+                },
+            )
+        )
+
+    if act == "phase":
+        resolved_phase = safe_phase if safe_phase in _VALID_PHASES else "route"
+        ev_type = "phase.route" if resolved_phase == "route" else "phase.changed"
+        emitted.append(
+            bus.emit(
+                ev_type,
+                phase=resolved_phase,
+                node=safe_node,
+                model=str(model or ""),
+                effort=str(effort or ""),
+                summary=summary or f"进入阶段：{resolved_phase.upper()}",
+                files=safe_files,
+            )
+        )
+        if safe_node != "hub":
+            emitted.append(
+                bus.emit(
+                    "worker.started",
+                    phase=resolved_phase,
+                    node=safe_node,
+                    model=str(model or ""),
+                    effort=str(effort or ""),
+                    summary=summary or f"{safe_node} 正在执行 {resolved_phase.upper()}...",
+                    files=safe_files,
+                )
+            )
+    elif act == "worker_start":
+        resolved_phase = safe_phase if safe_phase in _VALID_PHASES else "review"
+        emitted.append(
+            bus.emit(
+                "worker.started",
+                phase=resolved_phase,
+                node=safe_node,
+                model=str(model or ""),
+                effort=str(effort or ""),
+                summary=summary or f"{safe_node} 正在处理中...",
+                files=safe_files,
+            )
+        )
+    elif act == "worker_done":
+        resolved_phase = safe_phase if safe_phase in _VALID_PHASES else "verify"
+        emitted.append(
+            bus.emit(
+                "worker.completed",
+                phase=resolved_phase,
+                node=safe_node,
+                model=str(model or ""),
+                effort=str(effort or ""),
+                summary=summary or f"{safe_node} 已完成。",
+                files=safe_files,
+                payload={"duration_ms": int(duration_ms or 0), "response": str(response or summary or "")},
+            )
+        )
+    elif act == "worker_fail":
+        resolved_phase = safe_phase if safe_phase in _VALID_PHASES else "review"
+        emitted.append(
+            bus.emit(
+                "worker.failed",
+                phase=resolved_phase,
+                node=safe_node,
+                model=str(model or ""),
+                effort=str(effort or ""),
+                summary=summary or f"{safe_node} 执行失败。",
+                files=safe_files,
+            )
+        )
+    elif act == "complete":
+        emitted.append(
+            bus.emit(
+                "run.completed",
+                phase="verify",
+                node="hub",
+                model=str(model or ""),
+                effort=str(effort or ""),
+                summary=summary or "协作验证与交付已完成。",
+                files=safe_files,
+            )
+        )
+    elif act == "error":
+        emitted.append(
+            bus.emit(
+                "run.error",
+                phase="verify",
+                node="hub",
+                model=str(model or ""),
+                effort=str(effort or ""),
+                summary=summary or "任务执行失败。",
+                files=safe_files,
+            )
+        )
+
+    return {"ok": True, "run_id": resolved_run_id, "seq": emitted[-1]["seq"], "events": emitted}
 
 
 def load_run_events(run_id: str, *, limit: int | None = None, since_seq: int = 0) -> list[dict[str, Any]]:

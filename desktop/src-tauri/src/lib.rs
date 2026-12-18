@@ -297,6 +297,8 @@ fn run_dual_ai_cli_raw(args: &[&str], stdin_payload: Option<&str>) -> Result<Cli
     for (bin, full_args) in candidates {
         let mut cmd = Command::new(bin);
         cmd.args(&full_args)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if stdin_payload.is_some() {
@@ -317,8 +319,14 @@ fn run_dual_ai_cli_raw(args: &[&str], stdin_payload: Option<&str>) -> Result<Cli
                 let output = child.wait_with_output().map_err(|e| e.to_string())?;
                 return Ok(CliOutput {
                     code: output.status.code().unwrap_or(-1),
-                    stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                    stdout: String::from_utf8_lossy(&output.stdout)
+                        .trim_start_matches('\u{feff}')
+                        .trim()
+                        .to_string(),
+                    stderr: String::from_utf8_lossy(&output.stderr)
+                        .trim_start_matches('\u{feff}')
+                        .trim()
+                        .to_string(),
                 });
             }
             Err(e) => {

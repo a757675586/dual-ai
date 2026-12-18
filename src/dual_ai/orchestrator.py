@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 from dual_ai.config import load_config
-from dual_ai.events import RunEventBus
+from dual_ai.events import RunEventBus, has_run_history, sanitize_run_id
 from dual_ai.provider_store import describe_provider_credentials
 from dual_ai.providers import ProviderAdapter, ProviderLimitReached, ProviderUnavailable, build_adapters
 from dual_ai.router import (
@@ -371,25 +371,36 @@ class DualAIOrchestrator:
 
         files = load_safe_materials(list(file_names), brief)
         resolved_mode = classify_intent(brief, files) if mode == "auto" else mode
-        resolved_run_id = run_id or f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        resolved_run_id = sanitize_run_id(run_id) or f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        attached = bool(run_id) and not dry_run and has_run_history(resolved_run_id)
         bus = RunEventBus(
             resolved_run_id,
             hud_config=self.config.get("hud"),
             persist_history=not dry_run,
             emit_hud=emit_hud and not dry_run,
             wake_hud=wake_hud if wake_hud is not None else (emit_hud and not dry_run),
+            attach_existing=attached,
         )
         run_id = resolved_run_id
         file_list = list(files.keys())
 
-        bus.emit(
-            "run.started",
-            phase="plan",
-            node="hub",
-            summary=f"拆解任务（{resolved_mode}）：{brief[:90]}",
-            files=file_list,
-            payload={"mode": resolved_mode, "leader": leader, "brief": brief, "workflow": "consult"},
-        )
+        if not attached:
+            bus.emit(
+                "run.started",
+                phase="plan",
+                node="hub",
+                summary=f"拆解任务（{resolved_mode}）：{brief[:90]}",
+                files=file_list,
+                payload={"mode": resolved_mode, "leader": leader, "brief": brief, "workflow": "consult"},
+            )
+        else:
+            bus.emit(
+                "phase.route",
+                phase="route",
+                node="hub",
+                summary=f"路由外部协作者（{resolved_mode}）：{brief[:80]}",
+                files=file_list,
+            )
 
         # Avoid spawning nested Codex when Codex itself is leader unless explicitly overridden
         provider_filter: set[str] | None = None
@@ -473,7 +484,7 @@ class DualAIOrchestrator:
             try:
                 worker_res = self._run_worker(decision, prompt, stage="review", bus=bus, files=file_list)
                 bus.emit(
-                    "run.completed",
+                    "phase.changed" if attached else "run.completed",
                     phase="verify",
                     node="hub",
                     model=worker_res.model,
@@ -533,22 +544,34 @@ class DualAIOrchestrator:
             raise ValueError("请提供三方讨论的问题说明。")
         files = load_safe_materials(list(file_names), brief)
         file_list = list(files.keys())
-        run_id = run_id or f"debate_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        resolved_run_id = sanitize_run_id(run_id) or f"debate_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        attached = bool(run_id) and not dry_run and has_run_history(resolved_run_id)
+        run_id = resolved_run_id
         bus = RunEventBus(
             run_id,
             hud_config=self.config.get("hud"),
             persist_history=not dry_run,
             emit_hud=emit_hud and not dry_run,
             wake_hud=wake_hud if wake_hud is not None else (emit_hud and not dry_run),
+            attach_existing=attached,
         )
-        bus.emit(
-            "run.started",
-            phase="plan",
-            node="hub",
-            summary=f"发起盲评并行讨论：{brief[:90]}",
-            files=file_list,
-            payload={"mode": "debate", "leader": leader, "brief": brief, "workflow": "debate"},
-        )
+        if not attached:
+            bus.emit(
+                "run.started",
+                phase="plan",
+                node="hub",
+                summary=f"发起盲评并行讨论：{brief[:90]}",
+                files=file_list,
+                payload={"mode": "debate", "leader": leader, "brief": brief, "workflow": "debate"},
+            )
+        else:
+            bus.emit(
+                "phase.route",
+                phase="route",
+                node="hub",
+                summary=f"并行路由多家族盲评：{brief[:80]}",
+                files=file_list,
+            )
         provider_filter: set[str] | None = None
         if leader == "codex":
             provider_filter = {pid for pid, a in self.adapters.items() if a.config.kind != "codex_cli"}
@@ -628,7 +651,7 @@ class DualAIOrchestrator:
 
         partial = len(results) < len(panel)
         bus.emit(
-            "run.completed",
+            "phase.changed" if attached else "run.completed",
             phase="verify",
             node="hub",
             summary=f"盲评并行汇总完成：{len(results)}/{len(panel)} 个家族返回独立判断{'（部分失败）' if partial else ''}。",
@@ -666,22 +689,34 @@ class DualAIOrchestrator:
             raise ValueError("请提供 Swarm 协作任务说明。")
         files = load_safe_materials(list(file_names), brief)
         file_list = list(files.keys())
-        run_id = run_id or f"swarm_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        resolved_run_id = sanitize_run_id(run_id) or f"swarm_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        attached = bool(run_id) and not dry_run and has_run_history(resolved_run_id)
+        run_id = resolved_run_id
         bus = RunEventBus(
             run_id,
             hud_config=self.config.get("hud"),
             persist_history=not dry_run,
             emit_hud=emit_hud and not dry_run,
             wake_hud=wake_hud if wake_hud is not None else (emit_hud and not dry_run),
+            attach_existing=attached,
         )
-        bus.emit(
-            "run.started",
-            phase="plan",
-            node="hub",
-            summary=f"启动 Swarm 多节点流水线：{brief[:90]}",
-            files=file_list,
-            payload={"mode": "swarm", "leader": leader, "brief": brief, "workflow": "swarm"},
-        )
+        if not attached:
+            bus.emit(
+                "run.started",
+                phase="plan",
+                node="hub",
+                summary=f"启动 Swarm 多节点流水线：{brief[:90]}",
+                files=file_list,
+                payload={"mode": "swarm", "leader": leader, "brief": brief, "workflow": "swarm"},
+            )
+        else:
+            bus.emit(
+                "phase.route",
+                phase="route",
+                node="hub",
+                summary=f"接入 Swarm 多节点流水线：{brief[:80]}",
+                files=file_list,
+            )
         provider_filter: set[str] | None = None
         if leader == "codex":
             provider_filter = {pid for pid, a in self.adapters.items() if a.config.kind != "codex_cli"}
@@ -809,7 +844,7 @@ class DualAIOrchestrator:
             }
 
         bus.emit(
-            "run.completed",
+            "phase.changed" if attached else "run.completed",
             phase="verify",
             node="hub",
             summary=f"Swarm 流水线完成 {len(stage_outputs)}/{len(plan_stages)} 阶段，交由负责人整合。",

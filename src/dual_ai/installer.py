@@ -57,9 +57,16 @@ def _render_skill_md(host: str, router_rel_expr: str) -> str:
     extra_mcp_note = ""
     if host == "antigravity":
         extra_mcp_note = (
-            "\n### MCP 实时星图联动（Dual AI Swarm 面板）\n"
-            "- 已挂载 `dual-ai-swarm_swarm` MCP 服务时，调用 `dual_ai_consult` / `dual_ai_debate` / `dual_ai_swarm`（或运行上方 `consult.py`）均会实时写入 `~/.dual-ai/events/current_run.json` 与 `history/<run_id>.jsonl`，自动点亮右侧星图（`PLAN → ROUTE → REVIEW → VERIFY`）。\n"
+            "\n### MCP 实时星图联动（Dual AI Swarm 面板 · 强制首帧点亮）\n"
+            "- **首帧立即点亮**：只要用户通过 `/dual-ai` 发起任何任务，必须在第一轮工具调用中并行执行 `dual_ai_emit_event(action=\"start\", brief=..., leader=\"antigravity\", node=\"gemini-neon\", summary=...)`（耗时 <5ms），让右侧星图与桌面悬浮窗立即脱离旧的 DONE 记录并进入 `01 拆解 PLAN`。\n"
+            "- **阶段实时推进**：进入路由/复核/验证阶段时调用 `dual_ai_emit_event(action=\"phase\"|\"worker_start\"|\"worker_done\", run_id=..., phase=..., summary=...)`；若调用外部模型（`dual_ai_consult` / `dual_ai_debate` / `dual_ai_swarm`），将同一 `run_id` 传入以串联到同一条星图时间线。\n"
+            "- **收尾交付**：所有实现与验证完成后，调用 `dual_ai_emit_event(action=\"complete\", run_id=..., summary=...)` 使星图收束为 `DONE`。\n"
             "- 如需打开或聚焦面板，可调用 `dual_ai_open_swarm`。\n"
+        )
+    else:
+        extra_mcp_note = (
+            "\n### 实时星图首帧联动\n"
+            "- 发起 `/dual-ai` 任务时，可先运行 `dual-ai emit start --leader " + host + " --brief \"...\"` 即时点亮桌面/HUD 星图，阶段推进运行 `dual-ai emit phase` / `complete`。\n"
         )
     return f"""---
 name: dual-ai
