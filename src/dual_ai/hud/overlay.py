@@ -164,7 +164,12 @@ def spawn_detached_overlay(*, port: int = DEFAULT_HUD_PORT, mode: str = "auto", 
     if os.name == "nt":
         CREATE_NEW_PROCESS_GROUP = 0x00000200
         CREATE_NO_WINDOW = 0x08000000
-        # Never combine DETACHED_PROCESS with CREATE_NO_WINDOW (mutually exclusive on Win32)
+        # Never combine DETACHED_PROCESS with CREATE_NO_WINDOW (mutually exclusive on Win32).
+        # Explicitly force SW_SHOWNORMAL so hidden parent terminals/IDEs never hide the GUI window!
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 1  # SW_SHOWNORMAL
+        kwargs["startupinfo"] = si
         kwargs["creationflags"] = CREATE_NEW_PROCESS_GROUP | (0 if executable.lower().endswith("pythonw.exe") else CREATE_NO_WINDOW)
     else:
         kwargs["start_new_session"] = True
@@ -192,13 +197,35 @@ def _run_pywebview_overlay(port: int, start_collapsed: bool = False) -> None:
 
     state = {"window": None, "collapsed": start_collapsed, "pinned": False}
 
+    def _force_win32_show(win: Any, *, width: int, height: int, x: int, y: int) -> None:
+        """Override any inherited SW_HIDE from hidden IDE/PowerShell parent processes."""
+        if os.name != "nt":
+            return
+        try:
+            native = getattr(win, "native", None)
+            hwnd = int(native.Handle.ToInt64()) if native is not None and getattr(native, "Handle", None) is not None else 0
+            if not hwnd:
+                hwnd = int(ctypes.windll.user32.FindWindowW(None, "Dual AI · SWARM") or 0)
+            if hwnd:
+                user32 = ctypes.windll.user32
+                HWND_TOPMOST = -1
+                SWP_SHOWWINDOW = 0x0040
+                SWP_NOACTIVATE = 0x0010
+                user32.ShowWindow(hwnd, 5)  # SW_SHOW
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE)
+        except Exception:
+            pass
+
     class OverlayBridge:
         def collapse_to_pill(self) -> dict[str, Any]:
             win = state["window"]
             if win is not None:
                 cur_sw, cur_sh = _get_screen_size()
+                px = max(MARGIN, cur_sw - PILL_W - MARGIN)
+                py = max(MARGIN, cur_sh - PILL_H - MARGIN - 48)
                 win.resize(PILL_W, PILL_H)
-                win.move(max(MARGIN, cur_sw - PILL_W - MARGIN), max(MARGIN, cur_sh - PILL_H - MARGIN - 48))
+                win.move(px, py)
+                _force_win32_show(win, width=PILL_W, height=PILL_H, x=px, y=py)
                 state["collapsed"] = True
             return {"collapsed": True}
 
@@ -206,9 +233,12 @@ def _run_pywebview_overlay(port: int, start_collapsed: bool = False) -> None:
             win = state["window"]
             if win is not None:
                 cur_sw, cur_sh = _get_screen_size()
+                ex = max(MARGIN, (cur_sw - FULL_W) // 2)
+                ey = max(MARGIN, (cur_sh - FULL_H) // 2)
                 win.show()
                 win.resize(FULL_W, FULL_H)
-                win.move(max(MARGIN, (cur_sw - FULL_W) // 2), max(MARGIN, (cur_sh - FULL_H) // 2))
+                win.move(ex, ey)
+                _force_win32_show(win, width=FULL_W, height=FULL_H, x=ex, y=ey)
                 state["collapsed"] = False
             return {"collapsed": False}
 
@@ -265,7 +295,17 @@ def _run_pywebview_overlay(port: int, start_collapsed: bool = False) -> None:
             background_color="#080a10",
         )
         state["window"] = win
-        webview.start(debug=False)
+
+        def _on_started(w: Any) -> None:
+            for delay in (0.15, 0.5, 1.2):
+                time.sleep(delay)
+                try:
+                    w.show()
+                    _force_win32_show(w, width=init_w, height=init_h, x=init_x, y=init_y)
+                except Exception:
+                    pass
+
+        webview.start(_on_started, win, debug=False)
     finally:
         server.stop()
 

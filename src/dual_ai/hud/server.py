@@ -49,6 +49,7 @@ class HudBroker:
         self.on_event = on_event
         self.on_window_cmd = on_window_cmd
         self._lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._subscribers: set[queue.Queue[dict[str, Any]]] = set()
         self._active_run_id: str | None = None
         self._active_events: list[dict[str, Any]] = []
@@ -64,6 +65,16 @@ class HudBroker:
     def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
         with self._lock:
             self._subscribers.discard(q)
+
+    def close_all_streams(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait({"_close": True})
+            except Exception:
+                pass
 
     def publish(self, raw_event: dict[str, Any]) -> dict[str, Any]:
         event = redact_obj(raw_event)
@@ -257,9 +268,11 @@ def _make_handler(broker: HudBroker, html_template: str):
                     init_frame = f"event: snapshot\ndata: {json.dumps(broker.snapshot(), ensure_ascii=False)}\n\n"
                     self.wfile.write(init_frame.encode("utf-8"))
                     self.wfile.flush()
-                    while True:
+                    while not broker._stop_event.is_set():
                         try:
-                            ev = q.get(timeout=15.0)
+                            ev = q.get(timeout=1.5)
+                            if ev.get("_close"):
+                                break
                             frame = f"event: run_event\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
                             self.wfile.write(frame.encode("utf-8"))
                             self.wfile.flush()
@@ -448,6 +461,7 @@ class HudServer:
         return self
 
     def stop(self) -> None:
+        self.broker.close_all_streams()
         if self._httpd is not None:
             try:
                 self._httpd.shutdown()
