@@ -302,7 +302,7 @@ fn run_dual_ai_cli_raw(args: &[&str], stdin_payload: Option<&str>) -> Result<Cli
         ("python3", [vec!["-B", "-X", "utf8", "-m", "dual_ai"], args.to_vec()].concat()),
     ];
 
-    let mut last_err = String::from("未找到 dual-ai 或 python 可执行程序");
+    let mut last_err = String::from("DUAL_AI_CLI_NOT_FOUND: 未找到 dual-ai 或 python 可执行程序");
     for (bin, full_args) in candidates {
         let mut cmd = Command::new(bin);
         cmd.args(&full_args)
@@ -326,20 +326,23 @@ fn run_dual_ai_cli_raw(args: &[&str], stdin_payload: Option<&str>) -> Result<Cli
                     }
                 }
                 let output = child.wait_with_output().map_err(|e| e.to_string())?;
-                return Ok(CliOutput {
-                    code: output.status.code().unwrap_or(-1),
-                    stdout: String::from_utf8_lossy(&output.stdout)
-                        .trim_start_matches('\u{feff}')
-                        .trim()
-                        .to_string(),
-                    stderr: String::from_utf8_lossy(&output.stderr)
-                        .trim_start_matches('\u{feff}')
-                        .trim()
-                        .to_string(),
-                });
+                let code = output.status.code().unwrap_or(-1);
+                let stdout = String::from_utf8_lossy(&output.stdout)
+                    .trim_start_matches('\u{feff}')
+                    .trim()
+                    .to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr)
+                    .trim_start_matches('\u{feff}')
+                    .trim()
+                    .to_string();
+                if code != 0 && (stderr.contains("No module named dual_ai") || stderr.contains("No module named 'dual_ai'")) {
+                    last_err = String::from("DUAL_AI_CLI_NOT_FOUND: Python 环境中尚未安装 dual-ai-swarm");
+                    continue;
+                }
+                return Ok(CliOutput { code, stdout, stderr });
             }
             Err(e) => {
-                last_err = e.to_string();
+                last_err = format!("DUAL_AI_CLI_NOT_FOUND: {e}");
             }
         }
     }
@@ -456,6 +459,19 @@ fn load_run_history(run_id: String) -> Value {
         "run_id": safe_id,
         "events": read_jsonl_file(&path, None),
     })
+}
+
+#[tauri::command]
+async fn check_cli_ready() -> Value {
+    let res = tauri::async_runtime::spawn_blocking(|| run_dual_ai_cli_raw(&["--version"], None)).await;
+    match res {
+        Ok(Ok(out)) if out.code == 0 && out.stdout.contains("dual-ai") => {
+            json!({ "installed": true, "version": out.stdout })
+        }
+        Ok(Ok(out)) => json!({ "installed": false, "reason": if !out.stderr.is_empty() { out.stderr } else { out.stdout } }),
+        Ok(Err(err)) => json!({ "installed": false, "reason": err }),
+        Err(e) => json!({ "installed": false, "reason": e.to_string() }),
+    }
 }
 
 #[tauri::command]
@@ -700,6 +716,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             load_run_history,
+            check_cli_ready,
             get_status,
             get_presets,
             discover_providers,

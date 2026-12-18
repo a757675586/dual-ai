@@ -1513,6 +1513,55 @@ body.is-desktop .win-ctrls {
   color: var(--red);
 }
 
+.cli-guide-card {
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 15px;
+  border-radius: 16px;
+  background: var(--glass-card);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--shadow-node), var(--rim-top);
+}
+
+.cli-guide-card.show {
+  display: flex;
+}
+
+.cli-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cli-guide-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.cli-guide-sub {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.cli-guide-cmd {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: var(--glass-code);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  user-select: all;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
 .prov-list {
   display: flex;
   flex-direction: column;
@@ -1779,6 +1828,7 @@ body.is-collapsed #app {
 }
 
 body.is-collapsed .topbar,
+body.is-collapsed .cli-guide-card,
 body.is-collapsed .rt-card,
 body.is-collapsed .settings-view {
   display: none !important;

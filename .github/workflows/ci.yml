@@ -1,0 +1,61 @@
+name: CI — Test, Bundle & Packaging Verification
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  python-tests-and-wheel:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package & pytest
+        run: |
+          python -m pip install --upgrade pip build pytest
+          python -m pip install -e .
+
+      - name: Run full pytest suite
+        run: python -B -X utf8 -m pytest -v -p no:cacheprovider
+
+      - name: Build wheel & verify bundled UI/icon assets
+        run: |
+          python -m build --wheel --outdir dist
+          python -c "import glob, zipfile; whl = glob.glob('dist/*.whl')[0]; names = set(zipfile.ZipFile(whl).namelist()); required = {'dual_ai/assets/logo.png', 'dual_ai/assets/icon_48.png', 'dual_ai/assets/logo.svg', 'dual_ai/hud/static/mcp_app.html', 'dual_ai/hud/static/index.html'}; missing = required - names; assert not missing, f'Missing wheel assets: {missing}'; print('Wheel verified:', whl, len(names), 'files')"
+
+  frontend-bundle-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build all 3 Apple Liquid Glass HTML targets
+        working-directory: apps/mcp-app
+        run: |
+          npm ci
+          npm run build
+
+  desktop-rust-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+      - name: Check Tauri Rust crate
+        working-directory: desktop/src-tauri
+        run: cargo check --all-targets

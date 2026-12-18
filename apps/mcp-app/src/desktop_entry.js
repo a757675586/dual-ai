@@ -27,6 +27,9 @@ const ui = mountDualAIGlassUI({
   async getSnapshot() {
     return invoke("get_snapshot");
   },
+  async checkCliReady() {
+    return invoke("check_cli_ready");
+  },
   async refreshStatus() {
     return invoke("get_status");
   },
@@ -82,10 +85,18 @@ async function bootDesktop() {
     if (snap) ui.applySnapshot(snap, { coldStart: true });
   } catch {}
 
-  // Fetch provider status asynchronously without blocking initial paint
-  invoke("get_status")
-    .then((st) => {
-      if (st) ui.applyStatusReport(st);
+  // Verify CLI availability on launch so standalone desktop users get instant onboarding if CLI is missing
+  invoke("check_cli_ready")
+    .then((chk) => {
+      const ok = Boolean(chk && chk.installed);
+      ui.setCliMissing(!ok);
+      if (ok) {
+        invoke("get_status")
+          .then((st) => {
+            if (st) ui.applyStatusReport(st);
+          })
+          .catch(() => {});
+      }
     })
     .catch(() => {});
 

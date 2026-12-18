@@ -1,28 +1,67 @@
-name: Release Cross-Platform Desktop App (Windows / macOS / Linux)
+name: Release Dual AI Swarm (Desktop Installers + Python Wheel)
 
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v1.0.0)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
+  verify-and-pack-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run full pytest suite
+        run: |
+          python -m pip install --upgrade pip build pytest
+          python -m pip install -e .
+          python -B -X utf8 -m pytest -v -p no:cacheprovider
+
+      - name: Build Python sdist & wheel
+        run: |
+          python -m build --outdir dist
+          python -c "import glob, zipfile; whl = glob.glob('dist/*.whl')[0]; names = set(zipfile.ZipFile(whl).namelist()); required = {'dual_ai/assets/logo.png', 'dual_ai/assets/icon_48.png', 'dual_ai/assets/logo.svg', 'dual_ai/hud/static/mcp_app.html', 'dual_ai/hud/static/index.html'}; missing = required - names; assert not missing, f'Missing wheel assets: {missing}'"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/*
+
   build-desktop:
+    needs: verify-and-pack-python
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: windows-latest
-            args: ""
-          - platform: macos-latest
-            args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
-          - platform: ubuntu-22.04
-            args: ""
+          - name: windows-x64
+            platform: windows-latest
+            rust_target: ""
+            tauri_args: "--bundles msi,nsis"
+          - name: macos-arm64
+            platform: macos-latest
+            rust_target: "aarch64-apple-darwin"
+            tauri_args: "--target aarch64-apple-darwin --bundles dmg"
+          - name: macos-x64
+            platform: macos-latest
+            rust_target: "x86_64-apple-darwin"
+            tauri_args: "--target x86_64-apple-darwin --bundles dmg"
+          - name: linux-x64
+            platform: ubuntu-22.04
+            rust_target: ""
+            tauri_args: "--bundles deb,appimage"
 
     runs-on: ${{ matrix.platform }}
 
@@ -38,7 +77,7 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.rust_target }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -50,17 +89,58 @@ jobs:
 
       - name: Build native desktop bundle
         working-directory: desktop
-        run: cargo tauri build ${{ matrix.args }}
+        env:
+          CI: "true"
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: cargo tauri build ${{ matrix.tauri_args }}
 
-      - name: Upload Release Artifacts
+      - name: Stage Windows portable executable
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path desktop/release-stage | Out-Null
+          Copy-Item desktop/src-tauri/target/release/dual-ai-swarm.exe desktop/release-stage/dual-ai-swarm-windows-x64-portable.exe
+
+      - name: Upload Desktop Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dual-ai-swarm-${{ matrix.platform }}-${{ strategy.job-index }}
+          name: desktop-${{ matrix.name }}
           path: |
             desktop/src-tauri/target/**/bundle/msi/*.msi
             desktop/src-tauri/target/**/bundle/nsis/*.exe
             desktop/src-tauri/target/**/bundle/dmg/*.dmg
             desktop/src-tauri/target/**/bundle/appimage/*.AppImage
             desktop/src-tauri/target/**/bundle/deb/*.deb
-            desktop/src-tauri/target/**/release/dual-ai-swarm.exe
+            desktop/release-stage/*.exe
           if-no-files-found: ignore
+
+  publish-release:
+    needs: [verify-and-pack-python, build-desktop]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Flatten release assets & compute SHA256SUMS
+        run: |
+          mkdir -p release-files
+          find release-artifacts -type f -exec cp {} release-files/ \;
+          cd release-files
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "Dual AI Swarm ${{ inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: release-files/*

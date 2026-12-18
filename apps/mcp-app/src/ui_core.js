@@ -435,6 +435,8 @@ export function mountDualAIGlassUI(bridge) {
     pinned: true,
     autostart: false,
     collapsed: false,
+    cliMissing: false,
+    cliCopied: false,
   };
 
   const t = (key) => (I18N[state.lang] || I18N["zh-CN"])[key] || key;
@@ -594,6 +596,75 @@ export function mountDualAIGlassUI(bridge) {
   refs.settingsBtn = settingsBtn;
   refs.pinBtn = pinBtn;
   root.appendChild(topbar);
+
+  // Desktop Missing-CLI Onboarding Banner (only shown if standalone .exe runs without dual-ai CLI)
+  const CLI_INSTALL_CMD = "pip install git+https://github.com/a757675586/dual-ai.git && dual-ai install";
+  const cliGuideCopyBtn = el("button", {
+    class: "glass-btn primary",
+    type: "button",
+    text: "复制安装命令",
+    onClick: async () => {
+      let copied = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(CLI_INSTALL_CMD);
+          copied = true;
+        }
+      } catch {}
+      if (!copied) {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = CLI_INSTALL_CMD;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          copied = document.execCommand("copy");
+          ta.remove();
+        } catch {}
+      }
+      state.cliCopied = true;
+      cliGuideCopyBtn.textContent = copied ? "已复制 ✓" : "请手动复制下方命令";
+      setTimeout(() => {
+        state.cliCopied = false;
+        cliGuideCopyBtn.textContent = "复制安装命令";
+      }, 2200);
+    },
+  });
+  const cliGuideRetryBtn = el("button", {
+    class: "glass-btn",
+    type: "button",
+    text: "重新检测",
+    onClick: async () => {
+      if (!bridge.checkCliReady) return;
+      cliGuideRetryBtn.disabled = true;
+      cliGuideRetryBtn.textContent = "检测中…";
+      try {
+        const res = await bridge.checkCliReady();
+        state.cliMissing = !(res && res.installed);
+        cliGuideCard.classList.toggle("show", state.cliMissing);
+        if (!state.cliMissing && bridge.refreshStatus) {
+          const st = await bridge.refreshStatus();
+          if (st) applyStatusReport(st);
+        }
+      } finally {
+        cliGuideRetryBtn.disabled = false;
+        cliGuideRetryBtn.textContent = "重新检测";
+      }
+    },
+  });
+  const cliGuideCard = el("div", { class: "cli-guide-card" }, [
+    el("div", { class: "cli-guide-head" }, [
+      el("span", { class: "cli-guide-title", text: "尚未检测到本机 dual-ai CLI 引擎" }),
+      el("div", { class: "action-row" }, [cliGuideCopyBtn, cliGuideRetryBtn]),
+    ]),
+    el("div", {
+      class: "cli-guide-sub",
+      text: "桌面端负责实时可视化；在终端运行下方命令安装零依赖 Python 引擎并挂载 IDE 插件，完成后点击「重新检测」即可开始使用：",
+    }),
+    el("code", { class: "cli-guide-cmd", text: CLI_INSTALL_CMD }),
+  ]);
+  root.appendChild(cliGuideCard);
 
   // Main Routing Hero Glass Card
   const rtTitle = el("h1", { class: "rt-title" });
@@ -2607,6 +2678,10 @@ export function mountDualAIGlassUI(bridge) {
       document.body.classList.toggle("is-collapsed", state.collapsed);
       renderCapsule();
       if (!state.collapsed) requestAnimationFrame(() => redrawWires());
+    },
+    setCliMissing(missing) {
+      state.cliMissing = Boolean(missing);
+      cliGuideCard.classList.toggle("show", state.cliMissing);
     },
     getPollCursor() {
       return { target_run_id: state.runId || "", since_seq: state.lastSeq || 0 };

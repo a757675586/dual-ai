@@ -1,115 +1,114 @@
 # Dual AI · SWARM
 
-> **Plug-and-play open-source multi-model AI orchestrator with a live always-on-top floating Swarm HUD.**  
-> Orchestrate **official CLIs, OAuth subscription accounts, OpenAI/Anthropic/Gemini API relays, and local Ollama** with **automatic latest-model discovery**, **task-adaptive thinking effort**, **blind parallel debates**, **4-stage Swarm pipelines**, and a **zero-dependency MCP Server**.
+> **Open-Source Multi-Model AI Orchestrator + Apple Liquid Glass Real-Time Routing Observatory**  
+> Unifies **Official CLIs / OAuth Subscriptions / HTTP API Relays / Local Ollama** with **live dynamic model discovery**, **complexity-adaptive reasoning effort**, **blind multi-family debates**, **4-stage Swarm pipelines**, **MCP App (SEP-1865)**, and a **cross-platform Tauri 2 desktop app**.
 
-[简体中文文档 → README.md](./README.md)
-
----
-
-## Highlights
-
-1. **Three Provider Categories Out of the Box**
-   - **Official CLIs & Subscription OAuth**: Reuse your existing **Codex CLI** (ChatGPT OAuth / custom relay / local gateway), **Antigravity CLI (`agy`)** (Google & Claude subscriptions with `useG1Credits=false` enforced), **Claude Code CLI (`claude`)**, and **Gemini CLI (`gemini`)**.
-   - **Universal API Relays & Direct HTTP APIs**: **OpenAI-compatible** (Sub2API, OneAPI, NewAPI, OpenRouter, DeepSeek, Groq, local Ollama & vLLM — supporting both `responses` and `chat/completions`), **Anthropic-compatible** (`/v1/messages` + extended thinking budgets), and **Gemini REST API** (`/v1beta/models` via header auth — keys never enter URLs).
-   - **Local Loopback Gateways**: Supports `127.0.0.1` proxies (e.g., `magpie`, Ollama).
-2. **Dynamic Model Discovery & Task-Adaptive Thinking Effort**
-   - Automatically discovers the latest available models from `/v1/models`, `models_cache.json`, and `agy models` — zero hardcoded versions and never mutates `~/.codex/config.toml`.
-   - Automatically routes between **flagship**, **fast**, and **large-context (500K)** models and scales thinking effort (`low` / `medium` / `high` / `xhigh`) based on task mode, attachment count, and payload size.
-3. **Zero-CLI Dual Visual Surfaces (Native MCP App + Cross-Platform Multi-Monitor Tauri Desktop App)**
-   - **Surface 1 — Native Antigravity MCP App Plugin (SEP-1865)**: Installed automatically via `dual-ai install` into `~/.gemini/config/plugins/dual-ai-swarm/`. Renders the interactive radial Star-Map **inline in chat**, in the **right side pane (`+` menu)**, and from the **left global sidebar** — zero terminal, zero external windows.
-   - **Surface 2 — Native Cross-Platform & Multi-Monitor Tauri 2 + Rust Desktop Companion (`desktop/`)**: Native binaries for **Windows, macOS, and Linux** (with GitHub Actions CI/CD). Features a native OS system tray icon, zero console window, cross-OS Launch-at-Login toggle, and **multi-monitor awareness** (respects each monitor's `work_area` & DPI scaling, docks/expands on whichever screen it lives on, plus 1-click `⇄ Next Screen`). Tails `~/.dual-ai/events/live.jsonl` across sandboxes to auto-wake on any Antigravity/Codex/Claude/Cursor invocation and auto-folds into a corner mini-capsule 15 seconds after completion; includes built-in **`SIMULATION`** demo and **History Replay**.
-4. **Three Orchestration Workflows**
-   - **Smart Single-Hop Consultation**: `auto`, `ask`, `extract`, `research`, `architecture`, `build`, `debug`, `review`, `verify`, `write`.
-   - **Blind Parallel Debate (`debate`)**: Dispatches the exact same prompt in parallel to 2–3 distinct model families with strict isolation.
-   - **4-Stage Swarm Pipeline (`swarm`)**: `PLAN → ROUTE → REVIEW → VERIFY` multi-specialist handoff.
-5. **Security by Design**
-   - **Read-Only Sandboxes & Recursion Guard** (`DUAL_AI_WORKER=1`).
-   - **Model-Agnostic Provider Channel Fingerprint Lock** (SHA-256 on provider + normalized endpoint, no 3xx redirects, HTTPS required for remote relays).
-   - **End-to-End Secret Redaction**: Rejects `.env`, private keys, binaries, and detected credentials before leaving disk; redacts errors, HUD events, and MCP outputs.
-   - **Hardened Localhost HUD**: `127.0.0.1` bind only, strict `Host`/`Origin` checks, random per-session `X-DualAI-Token`, no wildcard CORS.
+[简体中文文档 → README.md](./README.md) · [Changelog](./CHANGELOG.md) · [Download Desktop Releases](https://github.com/a757675586/dual-ai/releases)
 
 ---
 
-## Quick Start (30 Seconds)
+## Visual Preview (Apple Liquid Glass × Magpie-Inspired Routing Flow)
+
+<table>
+  <tr>
+    <td width="63%" align="center">
+      <img src="./docs/assets/preview-light-routing.png" alt="Apple Liquid Glass Light Routing Observatory" />
+      <sub><b>Light Liquid Glass Desktop (780×540)</b> — 3-column live flow, #1 ranking reason, automatic failover &amp; reply accordions</sub>
+    </td>
+    <td width="37%" align="center">
+      <img src="./docs/assets/preview-dark-sidepane.png" alt="Dark Liquid Glass IDE Side Pane" />
+      <sub><b>Dark Liquid Glass IDE Side Pane</b> — auto-matches host theme with zero-overlap vertical flow bus</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="./docs/assets/preview-settings-glass.png" alt="Magpie-Style Settings and Providers" width="84%" />
+  <br />
+  <sub><b>Settings › (Magpie-Inspired)</b> — One-click local CLI/OAuth discovery, 14 presets, OS keychain encryption (DPAPI/Keychain), smart curl paste &amp; live quota bars</sub>
+</p>
+
+---
+
+## 30-Second Quick Start
+
+### 1. Install the Zero-Dependency Python Engine (Python 3.10+)
+
+```bash
+pip install git+https://github.com/a757675586/dual-ai.git
+```
+
+### 2. Install Skills & Native IDE Plugin in One Command
+
+```bash
+dual-ai install
+```
+
+Safely backs up existing files (full rollback via `dual-ai uninstall`) and wires up:
+- **Antigravity**: installs `/dual-ai` skill + native MCP App side-pane plugin (`~/.gemini/config/plugins/dual-ai-swarm/`) with custom icon.
+- **Codex CLI / Claude Code / Gemini CLI**: deploys `/dual-ai` skill shims.
+- **Cursor / Windsurf / Cline / Claude Desktop**: writes a ready-to-use MCP snippet to `~/.dual-ai/mcp-snippet.json`.
+
+### 3. Open the Live Liquid Glass Observatory
+
+- **Option 1 (Antigravity Side Pane)**: reload Antigravity and open **Dual AI Swarm** from the Plugins sidebar or `+` pane menu.
+- **Option 2 (Native Desktop App)**: download prebuilt installers for Windows (`.msi` / `.exe`), macOS (`.dmg`), or Linux (`.AppImage` / `.deb`) from [GitHub Releases](https://github.com/a757675586/dual-ai/releases).
+- **Option 3 (Local Web HUD)**: run `dual-ai hud` in any terminal.
+
+---
+
+## Key Capabilities
+
+1. **Unified Apple Liquid Glass UI Across All 3 Surfaces**
+   - Single-source zero-CDN build outputting self-contained bundles for Antigravity MCP App, Tauri 2 Desktop, and Local Web HUD.
+   - Adaptive light/dark glass theme (light default on desktop, auto-matching dark IDE side pane) with instant top-bar `Auto / Light / Dark` switch.
+   - Instant frame-1 linkage when `/dual-ai` starts via `dual_ai_emit_event` / `dual-ai emit`: animated 4-layer SVG cubic Bezier flows & luminous orbs, `#1` ranking rationale, automatic reroute visual feedback, inline reply inspection, and live `requests / reroutes / errors` counters.
+2. **Magpie-Style Provider & Auth Management**
+   - **Auto-Discovery**: detects local **Codex CLI**, **Antigravity CLI (`agy`)**, **Claude Code**, **Gemini CLI**, **Ollama**, and **LM Studio** without ever mutating `~/.codex/config.toml` and locking Google `useG1Credits=false`.
+   - **14 Built-in Presets**: OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek, SiliconFlow, Kimi/Moonshot, Zhipu GLM, Qwen DashScope, Ollama, LM Studio, and custom OpenAI/Anthropic/Gemini relays.
+   - **OS Vault Secret Storage**: stores API keys strictly via **Windows DPAPI / macOS Keychain / Linux `secret-tool`** (refuses plaintext fallback if OS vault is unavailable, never echoes keys back), alongside optional `Env` var mode and single-host-guarded smart `curl`/URL paste.
+3. **Dynamic Discovery & Multi-Model Orchestration**
+   - Live discovery of flagship models (preserving channel flagships without list-tail overwrite) and adaptive reasoning effort (`low / medium / high / xhigh`).
+   - Supports smart single-route `consult`, isolated multi-family `debate`, and 4-stage `swarm` (`PLAN → ROUTE → REVIEW → VERIFY`).
+4. **Security-First Engineering**
+   - Read-only worker sandbox + recursion guard (`DUAL_AI_WORKER=1`).
+   - SHA-256 endpoint fingerprint binding requiring explicit confirmation when changing relay `base_url`.
+   - Strict relative-path file sanitizer blocking `.env`, private keys, binaries, and secret leaks across CLI/MCP/HUD outputs.
+   - Loopback-only (`127.0.0.1`) HUD with `Host`/`Origin` validation and per-process random `X-DualAI-Token`.
+
+---
+
+## CLI Cheat Sheet
+
+```bash
+dual-ai status                                      # Live providers, models, balances & quotas
+echo "Review concurrency edge cases" | dual-ai review --file src/auth.py
+echo "Compare SQLite WAL vs Postgres" | dual-ai debate
+echo "Design & review rate limiting" | dual-ai swarm
+dual-ai provider discover --import-missing          # Scan & import local CLI/Ollama
+dual-ai hud                                         # Launch local Liquid Glass HUD
+dual-ai uninstall                                   # Clean lossless rollback
+```
+
+---
+
+## Development & Building From Source
 
 ```bash
 git clone https://github.com/a757675586/dual-ai.git
 cd dual-ai
+pip install -e ".[dev]"
+python -B -X utf8 -m pytest -v -p no:cacheprovider
 
-# Core (zero external dependencies, Python 3.10+)
-pip install -e .
+# Rebuild all 3 unified Apple Liquid Glass HTML bundles
+cd apps/mcp-app && npm ci && npm run build
 
-# Recommended: includes native frameless always-on-top overlay (PyWebView)
-pip install -e ".[overlay]"
-```
-
-Launch the floating Swarm HUD immediately (click **`▶ SIMULATION`** for a zero-config live demo):
-
-```bash
-dual-ai hud
-```
-
----
-
-## Provider Setup
-
-### 1. Official CLIs & OAuth Subscriptions
-Any installed & authenticated `codex`, `agy`, `claude`, or `gemini` CLI is auto-detected out of the box:
-
-```bash
-dual-ai init --preset cli
-dual-ai status
-```
-
-### 2. OpenAI / Anthropic / Gemini Relays & Local Ollama
-Keys are referenced **only by environment variable name** — never stored in plaintext config:
-
-```bash
-# OpenAI-compatible relay (Sub2API / OneAPI / NewAPI / OpenRouter / DeepSeek)
-export OPENAI_API_KEY="sk-..."
-dual-ai init --preset openai-relay \
-  --provider-id my-relay \
-  --base-url https://your-relay.example.com/v1 \
-  --api-key-env OPENAI_API_KEY
-
-# Local Ollama (free & offline)
-dual-ai init --preset ollama --base-url http://127.0.0.1:11434/v1
-```
-
-See [`examples/`](./examples/) for complete templates.
-
-### 3. Multi-Host Skill Installer & MCP Server
-
-```bash
-# Preview changes safely
-dual-ai install --dry-run
-
-# Install skills for Antigravity, Codex, Claude Code, Gemini CLI & generate MCP snippet
-# Creates timestamped backups and an uninstall manifest
-dual-ai install
-
-# Roll back cleanly anytime
-dual-ai uninstall
-```
-
-Add [`examples/mcp-clients.json`](./examples/mcp-clients.json) to Cursor, Windsurf, Cline, or Claude Desktop to expose `dual_ai_status`, `dual_ai_consult`, `dual_ai_debate`, `dual_ai_swarm`, and `dual_ai_hud`.
-
----
-
-## Usage Examples
-
-```bash
-dual-ai status
-echo "Find concurrency bugs in this queue" | dual-ai debug --file src/queue.py
-echo "Audit auth rate limiting thoroughly" | dual-ai review --model codex --effort xhigh --file src/auth.py
-echo "PostgreSQL vs SQLite for an embedded ledger?" | dual-ai debate
-echo "Design, implement, review and verify login rate limiting" | dual-ai swarm --file src/auth.py
-echo "Preview routing without calling any API" | dual-ai build --dry-run
+# Build native Tauri 2 desktop installers (requires Rust + tauri-cli v2)
+cd ../../desktop && cargo tauri build
 ```
 
 ---
 
 ## License
 
-[MIT License](./LICENSE)
+Released under the [MIT License](./LICENSE).
