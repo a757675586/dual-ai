@@ -95,10 +95,24 @@ def test_mcp_server_initialize_list_and_status(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("DUAL_AI_HOME", str(tmp_path))
     init_resp = handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert init_resp["result"]["serverInfo"]["name"] == "dual-ai-swarm"
+    assert "resources" in init_resp["result"]["capabilities"]
+
+    res_list = handle_mcp_request({"jsonrpc": "2.0", "id": 11, "method": "resources/list"})
+    assert res_list["result"]["resources"][0]["uri"] == "ui://dual-ai/swarm.html"
+    assert res_list["result"]["resources"][0]["mimeType"] == "text/html;profile=mcp-app"
+
+    res_read = handle_mcp_request(
+        {"jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": {"uri": "ui://dual-ai/swarm.html"}}
+    )
+    html_text = res_read["result"]["contents"][0]["text"]
+    assert "Dual AI" in html_text and len(html_text) > 1000
 
     list_resp = handle_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-    assert {"dual_ai_status", "dual_ai_consult", "dual_ai_debate", "dual_ai_swarm", "dual_ai_hud"} == tool_names
+    tools = {t["name"]: t for t in list_resp["result"]["tools"]}
+    assert {"dual_ai_open_swarm", "dual_ai_status", "dual_ai_consult", "dual_ai_debate", "dual_ai_swarm"}.issubset(tools)
+    assert tools["dual_ai_open_swarm"]["_meta"]["ui"]["resourceUri"] == "ui://dual-ai/swarm.html"
+    assert len(tools["dual_ai_open_swarm"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]) == 2
+    assert tools["dual_ai_app_snapshot"]["_meta"]["ui"]["visibility"] == ["app"]
 
     orch = DualAIOrchestrator({"hud": {"enabled": False}, "providers": []}, adapters={})
     call_resp = handle_mcp_request(
@@ -128,10 +142,11 @@ def test_installer_dry_run_install_and_lossless_rollback(monkeypatch, tmp_path: 
     assert dry["dry_run"] is True
     assert existing_skill.read_text(encoding="utf-8") == "USER_ORIGINAL_SKILL_CONTENT"
 
-    # 2. Real install overwrites cleanly and writes backup + manifest
-    inst = install_hosts(["antigravity", "codex", "claude", "gemini", "mcp"], dry_run=False, home=fake_home)
+    # 2. Real install overwrites cleanly and writes backup + manifest (including antigravity-plugin!)
+    inst = install_hosts(["antigravity", "antigravity-plugin", "codex", "claude", "gemini", "mcp"], dry_run=False, home=fake_home)
     assert inst["ok"] is True
     assert "Dual AI Swarm" in existing_skill.read_text(encoding="utf-8")
+    assert (fake_home / ".gemini" / "config" / "plugins" / "dual-ai-swarm" / "plugin.json").is_file()
     assert (fake_home / ".dual-ai" / "mcp-snippet.json").is_file()
 
     # 3. Rollback refuses to delete user's file if backup was deleted!

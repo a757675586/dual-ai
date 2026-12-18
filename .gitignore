@@ -25,6 +25,12 @@ config.local.json
 auth.json
 credentials*.json
 
+# Node & Rust/Tauri build artifacts
+node_modules/
+package-lock.json
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+
 # Editors & OS
 .vscode/
 .idea/

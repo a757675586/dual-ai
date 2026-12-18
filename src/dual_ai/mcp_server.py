@@ -1,27 +1,69 @@
-"""Pure standard-library stdio MCP Server (JSON-RPC 2.0) for Dual AI Swarm.
+"""Pure standard-library stdio MCP Server + SEP-1865 MCP App for Dual AI Swarm.
 
-Compatible with Cursor, Windsurf, Cline, Claude Desktop, Antigravity, and Codex.
+Compatible with Antigravity (inline conversation cards, side pane aux_pane, global sidebar),
+Claude Desktop, Cursor, Windsurf, Cline, and Codex.
 Invariant: stdout ONLY carries JSON-RPC 2.0 protocol frames; diagnostics go strictly to stderr.
 """
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import sys
+import threading
+import time
 from typing import Any
 
 from dual_ai import __version__
-from dual_ai.config import load_config
-from dual_ai.events import ensure_hud_awake
+from dual_ai.config import bind_http_provider, load_config, save_config
+from dual_ai.events import list_run_history, load_run_events, read_live_events
 from dual_ai.orchestrator import DualAIOrchestrator
-from dual_ai.security import redact_obj
+from dual_ai.security import SecurityError, redact_obj, validate_endpoint
+from dual_ai.types import ProviderConfig
 
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MAX_MCP_MESSAGE_BYTES = 4 * 1024 * 1024
+APP_RESOURCE_URI = "ui://dual-ai/swarm.html"
+APP_MIME_TYPE = "text/html;profile=mcp-app"
+
+INLINE_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_RESOURCE_URI},
+    "ui/resourceUri": APP_RESOURCE_URI,
+}
+
+PANE_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_RESOURCE_URI},
+    "ui/resourceUri": APP_RESOURCE_URI,
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Dual AI Swarm"},
+            {"type": "global", "title": "Dual AI Swarm"},
+        ]
+    },
+}
+
+APP_ONLY_META: dict[str, Any] = {
+    "ui": {"visibility": ["app"]},
+}
 
 TOOLS: list[dict[str, Any]] = [
     {
+        "name": "dual_ai_open_swarm",
+        "title": "Dual AI Swarm",
+        "description": "Open the interactive Dual AI Swarm Star-Map visualizer (shows live runs, providers, history replay, and zero-config simulation).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["live", "simulation"], "default": "live"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": PANE_META,
+    },
+    {
         "name": "dual_ai_status",
+        "title": "Dual AI Status",
         "description": "Inspect available AI providers (CLI, OAuth subscriptions, relays), live discovered models, quotas, and API balances.",
         "inputSchema": {
             "type": "object",
@@ -31,7 +73,8 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dual_ai_consult",
-        "description": "Invite one read-only specialist AI model (auto-routed by task & complexity with live Swarm HUD visualization).",
+        "title": "Dual AI Consult",
+        "description": "Invite one read-only specialist AI model (auto-routed by task & complexity) and render the live Star-Map result.",
         "inputSchema": {
             "type": "object",
             "required": ["brief"],
@@ -51,10 +94,12 @@ TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "_meta": INLINE_META,
     },
     {
         "name": "dual_ai_debate",
-        "description": "Run blind parallel independent reviews across 2-3 distinct model families simultaneously.",
+        "title": "Dual AI Blind Debate",
+        "description": "Run blind parallel independent reviews across 2-3 distinct model families simultaneously and visualize on the Star-Map.",
         "inputSchema": {
             "type": "object",
             "required": ["brief"],
@@ -64,14 +109,17 @@ TOOLS: list[dict[str, Any]] = [
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "max_members": {"type": "integer", "minimum": 1, "maximum": 3, "default": 3},
+                "allow_paid": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
+        "_meta": INLINE_META,
     },
     {
         "name": "dual_ai_swarm",
-        "description": "Run a 4-stage multi-model Swarm pipeline (PLAN -> ROUTE -> REVIEW -> VERIFY) with live floating star-map HUD.",
+        "title": "Dual AI Swarm Pipeline",
+        "description": "Run a 4-stage multi-model Swarm pipeline (PLAN -> ROUTE -> REVIEW -> VERIFY) and visualize the full handoff on the Star-Map.",
         "inputSchema": {
             "type": "object",
             "required": ["brief"],
@@ -80,25 +128,133 @@ TOOLS: list[dict[str, Any]] = [
                 "current": {"type": "string"},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "files": {"type": "array", "items": {"type": "string"}},
+                "allow_paid": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
+        "_meta": INLINE_META,
     },
+    # App-only tools (callable only by the bundled MCP App UI, hidden from the model)
     {
-        "name": "dual_ai_hud",
-        "description": "Launch or wake the floating Dual AI Swarm HUD window.",
+        "name": "dual_ai_app_snapshot",
+        "description": "App-only: fetch live events, cached provider status, and run history.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "refresh_status": {"type": "boolean", "default": False},
+            },
             "additionalProperties": False,
         },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_history",
+        "description": "App-only: load full event timeline for a historical run_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["run_id"],
+            "properties": {
+                "run_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_dispatch",
+        "description": "App-only: launch a consult, debate, or swarm run asynchronously from inside the MCP App.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["brief"],
+            "properties": {
+                "brief": {"type": "string"},
+                "workflow": {"type": "string", "enum": ["consult", "debate", "swarm"], "default": "consult"},
+                "mode": {"type": "string", "default": "auto"},
+                "effort": {"type": "string"},
+                "allow_paid": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_save_provider",
+        "description": "App-only: save and fingerprint-bind a custom OpenAI/Anthropic/Gemini relay or local Ollama provider.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["id", "kind"],
+            "properties": {
+                "id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["openai_compat", "anthropic_compat", "gemini_api"]},
+                "base_url": {"type": "string"},
+                "api_key_env": {"type": "string"},
+                "default_model": {"type": "string"},
+                "wire_api": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
     },
 ]
 
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: dict[str, Any] = {"data": None, "ts": 0.0}
+
+
+def _load_mcp_app_html() -> str:
+    env_override = os.environ.get("DUAL_AI_MCP_APP_HTML", "").strip()
+    if env_override and Path(env_override).is_file():
+        return Path(env_override).read_text(encoding="utf-8")
+    static_dir = Path(__file__).resolve().parent / "hud" / "static"
+    bundled = static_dir / "mcp_app.html"
+    if bundled.is_file():
+        return bundled.read_text(encoding="utf-8")
+    fallback = static_dir / "index.html"
+    return fallback.read_text(encoding="utf-8")
+
+
+def _get_cached_status(orch: DualAIOrchestrator, *, refresh: bool = False) -> dict[str, Any]:
+    now = time.monotonic()
+    with _STATUS_CACHE_LOCK:
+        if not refresh and _STATUS_CACHE["data"] is not None and (now - _STATUS_CACHE["ts"]) < 30.0:
+            return _STATUS_CACHE["data"]
+    data = orch.build_status_report(leader="mcp")
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE["data"] = data
+        _STATUS_CACHE["ts"] = time.monotonic()
+    return data
+
+
+def _build_snapshot_payload(orch: DualAIOrchestrator, *, refresh_status: bool = False, initial_mode: str = "live") -> dict[str, Any]:
+    live_events = read_live_events(limit=200)
+    history = list_run_history(limit=25)
+    try:
+        status = _get_cached_status(orch, refresh=refresh_status)
+    except Exception:
+        status = {"provider_count": 0, "model_count": 0, "providers": [], "notices": []}
+    return {
+        "kind": "snapshot",
+        "initial_mode": initial_mode,
+        "events": live_events,
+        "history": history,
+        "status": status,
+    }
+
+
+def _attach_run_events(result: dict[str, Any]) -> dict[str, Any]:
+    run_id = str(result.get("run_id") or "")
+    events = load_run_events(run_id) if run_id else read_live_events(limit=100)
+    return {
+        "kind": "run_result",
+        "result": result,
+        "events": events,
+        "history": list_run_history(limit=15),
+    }
+
 
 def handle_mcp_request(msg: Any, *, orchestrator: DualAIOrchestrator | None = None) -> dict[str, Any] | None:
-    """Process one JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
+    """Process one JSON-RPC 2.0 MCP message (including SEP-1865 UI resources)."""
     if not isinstance(msg, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: JSON object expected"}}
     req_id = msg.get("id")
@@ -120,7 +276,7 @@ def handle_mcp_request(msg: Any, *, orchestrator: DualAIOrchestrator | None = No
         return ok(
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": "dual-ai-swarm", "version": __version__},
             }
         )
@@ -128,63 +284,235 @@ def handle_mcp_request(msg: Any, *, orchestrator: DualAIOrchestrator | None = No
     if method == "ping":
         return ok({})
 
+    if method == "resources/list":
+        return ok(
+            {
+                "resources": [
+                    {
+                        "uri": APP_RESOURCE_URI,
+                        "name": "Dual AI Swarm UI",
+                        "description": "Interactive radial Swarm Star-Map visualizer for Dual AI.",
+                        "mimeType": APP_MIME_TYPE,
+                        "_meta": {"ui": {"prefersBorder": False}},
+                    }
+                ]
+            }
+        )
+
+    if method == "resources/read":
+        uri = str(params.get("uri") or "")
+        if uri != APP_RESOURCE_URI:
+            return err(-32602, f"Unknown resource URI: {uri}")
+        html = _load_mcp_app_html()
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "contents": [
+                    {
+                        "uri": APP_RESOURCE_URI,
+                        "mimeType": APP_MIME_TYPE,
+                        "text": html,
+                        "_meta": {"ui": {"prefersBorder": False}},
+                    }
+                ]
+            },
+        }
+
     if method == "tools/list":
         return ok({"tools": TOOLS})
 
     if method == "tools/call":
         name = str(params.get("name") or "")
         args = params.get("arguments") or {}
-        orch = orchestrator or DualAIOrchestrator(load_config())
+        if not isinstance(args, dict):
+            args = {}
+        cfg = load_config()
+        if args.get("allow_paid"):
+            cfg["allow_paid_fallback"] = True
+        orch = orchestrator or DualAIOrchestrator(cfg)
         try:
+            if name in ("dual_ai_open_swarm", "dual_ai_hud"):
+                mode = str(args.get("mode") or "live")
+                snap = redact_obj(_build_snapshot_payload(orch, refresh_status=False, initial_mode=mode))
+                return ok(
+                    {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"Dual AI Swarm panel opened ({snap['status'].get('provider_count', 0)} providers, {snap['status'].get('model_count', 0)} models).",
+                            }
+                        ],
+                        "structuredContent": snap,
+                        "isError": False,
+                    }
+                )
+
             if name == "dual_ai_status":
-                out = orch.build_status_report(leader="mcp")
-            elif name == "dual_ai_consult":
-                out = orch.consult(
-                    str(args.get("brief") or ""),
-                    mode=str(args.get("mode") or "auto"),
-                    leader="mcp",
-                    current=args.get("current"),
-                    target=args.get("model"),
-                    file_names=args.get("files") or (),
-                    requested_effort=args.get("effort"),
-                    exact_model=args.get("exact_model"),
-                    dry_run=bool(args.get("dry_run", False)),
+                out = redact_obj(orch.build_status_report(leader="mcp"))
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
+                        "structuredContent": out,
+                        "isError": False,
+                    }
                 )
-            elif name == "dual_ai_debate":
-                out = orch.debate(
-                    str(args.get("brief") or ""),
-                    leader="mcp",
-                    current=args.get("current"),
-                    file_names=args.get("files") or (),
-                    requested_effort=args.get("effort"),
-                    max_members=int(args.get("max_members") or 3),
-                    dry_run=bool(args.get("dry_run", False)),
+
+            if name == "dual_ai_consult":
+                out = redact_obj(
+                    orch.consult(
+                        str(args.get("brief") or ""),
+                        mode=str(args.get("mode") or "auto"),
+                        leader="antigravity",
+                        current=args.get("current"),
+                        target=args.get("model"),
+                        file_names=args.get("files") or (),
+                        requested_effort=args.get("effort"),
+                        exact_model=args.get("exact_model"),
+                        dry_run=bool(args.get("dry_run", False)),
+                        emit_hud=False,
+                    )
                 )
-            elif name == "dual_ai_swarm":
-                out = orch.swarm(
-                    str(args.get("brief") or ""),
-                    leader="mcp",
-                    current=args.get("current"),
-                    file_names=args.get("files") or (),
-                    requested_effort=args.get("effort"),
-                    dry_run=bool(args.get("dry_run", False)),
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
+                        "structuredContent": redact_obj(_attach_run_events(out)),
+                        "isError": bool(out.get("error")),
+                    }
                 )
-            elif name == "dual_ai_hud":
-                cfg = load_config()
-                hud_cfg = dict(cfg.get("hud") or {})
-                hud_cfg["enabled"] = True
-                hud_cfg["auto_launch"] = True
-                awake = ensure_hud_awake(hud_cfg)
-                out = {"ok": awake, "url": f"http://127.0.0.1:{hud_cfg.get('port', 4299)}"}
-            else:
-                return err(-32601, f"Unknown tool: {name}")
-            safe_out = redact_obj(out)
-            return ok(
-                {
-                    "content": [{"type": "text", "text": json.dumps(safe_out, ensure_ascii=False, indent=2)}],
-                    "isError": bool(isinstance(safe_out, dict) and safe_out.get("error")),
-                }
-            )
+
+            if name == "dual_ai_debate":
+                out = redact_obj(
+                    orch.debate(
+                        str(args.get("brief") or ""),
+                        leader="antigravity",
+                        current=args.get("current"),
+                        file_names=args.get("files") or (),
+                        requested_effort=args.get("effort"),
+                        max_members=int(args.get("max_members") or 3),
+                        dry_run=bool(args.get("dry_run", False)),
+                        emit_hud=False,
+                    )
+                )
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
+                        "structuredContent": redact_obj(_attach_run_events(out)),
+                        "isError": bool(out.get("error")),
+                    }
+                )
+
+            if name == "dual_ai_swarm":
+                out = redact_obj(
+                    orch.swarm(
+                        str(args.get("brief") or ""),
+                        leader="antigravity",
+                        current=args.get("current"),
+                        file_names=args.get("files") or (),
+                        requested_effort=args.get("effort"),
+                        dry_run=bool(args.get("dry_run", False)),
+                        emit_hud=False,
+                    )
+                )
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
+                        "structuredContent": redact_obj(_attach_run_events(out)),
+                        "isError": bool(out.get("error")),
+                    }
+                )
+
+            if name == "dual_ai_app_snapshot":
+                snap = redact_obj(_build_snapshot_payload(orch, refresh_status=bool(args.get("refresh_status", False))))
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": "ok"}],
+                        "structuredContent": snap,
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_history":
+                run_id = str(args.get("run_id") or "")
+                evs = redact_obj(load_run_events(run_id))
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"loaded {len(evs)} events"}],
+                        "structuredContent": {"kind": "history_events", "run_id": run_id, "events": evs},
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_dispatch":
+                brief = str(args.get("brief") or "").strip()
+                if not brief:
+                    return ok({"content": [{"type": "text", "text": "brief required"}], "isError": True})
+                workflow = str(args.get("workflow") or "consult").lower()
+                mode = str(args.get("mode") or "auto").lower()
+                effort = str(args.get("effort") or "").strip() or None
+                allow_paid = bool(args.get("allow_paid", False))
+
+                def _bg() -> None:
+                    c = load_config()
+                    if allow_paid:
+                        c["allow_paid_fallback"] = True
+                    o = DualAIOrchestrator(c)
+                    try:
+                        if workflow == "debate":
+                            o.debate(brief, leader="antigravity", requested_effort=effort, emit_hud=True)
+                        elif workflow == "swarm":
+                            o.swarm(brief, leader="antigravity", requested_effort=effort, emit_hud=True)
+                        else:
+                            o.consult(brief, mode=mode, leader="antigravity", requested_effort=effort, emit_hud=True)
+                    except Exception as exc:
+                        sys.stderr.write(f"[dual-ai-mcp] dispatch error: {exc}\n")
+                        sys.stderr.flush()
+
+                threading.Thread(target=_bg, name="McpAppDispatch", daemon=True).start()
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": "dispatched"}],
+                        "structuredContent": {"ok": True, "dispatched": True},
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_save_provider":
+                pid = str(args.get("id") or "").strip()
+                kind = str(args.get("kind") or "").strip()
+                base_url = str(args.get("base_url") or "").strip()
+                validate_endpoint(base_url, allow_path=True)
+                prov = ProviderConfig(
+                    id=pid,
+                    kind=kind,
+                    display_name=pid,
+                    family="custom",
+                    auth_mode="api_key" if args.get("api_key_env") else "local_gateway",
+                    base_url=base_url,
+                    api_key_env=str(args.get("api_key_env") or "").strip(),
+                    wire_api=str(args.get("wire_api") or "chat_completions").strip(),
+                    default_model=str(args.get("default_model") or "").strip(),
+                    enabled=True,
+                )
+                c = load_config()
+                provs = [p for p in (c.get("providers") or []) if p.id != pid]
+                provs.append(prov)
+                c["providers"] = provs
+                save_config(c)
+                fp = bind_http_provider(prov)
+                with _STATUS_CACHE_LOCK:
+                    _STATUS_CACHE["data"] = None
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"Saved {pid}"}],
+                        "structuredContent": {"ok": True, "provider_id": pid, "fingerprint": fp[:12]},
+                        "isError": False,
+                    }
+                )
+
+            return err(-32601, f"Unknown tool: {name}")
+        except (ValueError, SecurityError) as exc:
+            return ok({"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True})
         except Exception as exc:
             return ok({"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True})
 

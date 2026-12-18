@@ -8,9 +8,33 @@ import threading
 import time
 from typing import Any
 
-from dual_ai.config import get_history_dir, get_hud_state_path
+from dual_ai.config import get_dual_ai_home, get_history_dir, get_hud_state_path
 from dual_ai.security import redact_obj, redact_secrets
 from dual_ai.types import RunEvent
+
+
+def get_live_events_path() -> Path:
+    """Shared cross-sandbox live event stream file tailed by Tauri desktop companion & MCP App."""
+    ev_dir = get_dual_ai_home() / "events"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    return ev_dir / "live.jsonl"
+
+
+def read_live_events(limit: int = 200) -> list[dict[str, Any]]:
+    path = get_dual_ai_home() / "events" / "live.jsonl"
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+            if ln.strip():
+                try:
+                    out.append(json.loads(ln))
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    return out
 
 
 def read_hud_state() -> dict[str, Any] | None:
@@ -157,10 +181,21 @@ class RunEventBus:
             )
             ev_dict = ev.to_dict()
             self._events.append(ev_dict)
+            serialized = json.dumps(ev_dict, ensure_ascii=False) + "\n"
             if self._persist and self._history_path is not None:
                 try:
                     with self._history_path.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(ev_dict, ensure_ascii=False) + "\n")
+                        fh.write(serialized)
+                except OSError:
+                    pass
+            # Always mirror live events to ~/.dual-ai/events/live.jsonl so Tauri tray app & MCP App
+            # receive real-time updates across any sandbox or terminal boundary with zero port dependency!
+            if self._persist:
+                try:
+                    live_path = get_live_events_path()
+                    mode = "w" if event_type == "run.started" else "a"
+                    with live_path.open(mode, encoding="utf-8") as lfh:
+                        lfh.write(serialized)
                 except OSError:
                     pass
         if self._emit_hud:

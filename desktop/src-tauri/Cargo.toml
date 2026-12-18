@@ -1,0 +1,26 @@
+[package]
+name = "dual-ai-swarm"
+version = "1.0.0"
+description = "Dual AI Swarm — Cross-platform native system-tray & always-on-top floating multi-model HUD"
+authors = ["Dual AI Contributors"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "dual_ai_swarm_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

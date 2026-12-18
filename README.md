@@ -16,10 +16,9 @@
 2. **动态模型发现 + 任务自适应思考强度（免手改配置）**
    - 每次调用实时从 `/v1/models`、`models_cache.json` 与 `agy models` 发现最新可用版本，不再写死模型版本号，也不修改 `~/.codex/config.toml`。
    - 按任务模式、附件数与上下文长度自动决定 **旗舰 / 高速大窗** 与思考强度（`low` / `medium` / `high` / `xhigh`），超大附件自动切 500K 窗口主力防截断。
-3. **视频同款实时置顶星图悬浮窗 HUD**
-   - 零前端构建依赖（纯原生 HTML/CSS/SVG + Python 标准库 SSE `127.0.0.1:4299`）。
-   - 原生无边框置顶浮窗（优先 `pywebview` WebView2/WebKit，零依赖自动兜底 Edge/Chrome `--app` 置顶窗与浏览器模式）。
-   - 发起 `/dual-ai` 时**自动弹出**，实时展示 `01 拆解 PLAN → 02 分流 ROUTE → 03 复核 REVIEW → 04 验证 VERIFY`、中央 `/dual` 负责人星环、实时粒子连线光束、文件浮卡与底部 Model Roster；调用完成后若未悬停/固定，**15 秒自动折叠为角落迷你胶囊**，随时点击展开查看完整回复或回放历史；内置 **`SIMULATION` 零配置演示模式**，打开即可体验。
+3. **零命令行双形态实时可视化（IDE 原生插件 + 跨平台跨屏桌面托盘应用）**
+   - **形态 1 — Antigravity 原生 MCP App 插件（SEP-1865）**：`dual-ai install` 自动安装到 `~/.gemini/config/plugins/dual-ai-swarm/`，支持**对话内卡片**、**右侧边栏 `+` 菜单**与**左侧全局导航入口**，彻底免命令行、免弹窗直接查看星图！
+   - **形态 2 — Tauri 2 + Rust 独立跨平台跨屏桌面托盘客户端 (`desktop/`)**：支持 **Windows / macOS / Linux**，双击启动零黑框、原生系统托盘常驻、支持三端开机自启、**多显示器跨屏感知**（副屏拖放后就地居中展开/右下角胶囊折叠、支持一键 `⇄ 切屏`、自动适配混合 DPI 与任务栏 `work_area`）。通过 `~/.dual-ai/events/live.jsonl` 跨沙箱实时监听，无论在 Antigravity、Codex、Claude Code 还是 Cursor 发起 `/dual-ai`，桌面浮窗自动弹出动画，结束后若未悬停/固定则 15 秒自动折叠为当前屏幕右下角迷你胶囊；内置 **`SIMULATION` 零配置演示模式**与历史回放。
 4. **三种编排模式**
    - **单次智能路由**：`auto` / `ask` / `extract` / `research` / `architecture` / `build` / `debug` / `review` / `verify` / `write`
    - **盲评并行讨论 (`debate`)**：同一问题并行发往 2–3 个不同模型家族，彼此隔离、互不透露答案。

@@ -16,10 +16,9 @@
 2. **Dynamic Model Discovery & Task-Adaptive Thinking Effort**
    - Automatically discovers the latest available models from `/v1/models`, `models_cache.json`, and `agy models` — zero hardcoded versions and never mutates `~/.codex/config.toml`.
    - Automatically routes between **flagship**, **fast**, and **large-context (500K)** models and scales thinking effort (`low` / `medium` / `high` / `xhigh`) based on task mode, attachment count, and payload size.
-3. **Live Floating Swarm HUD Overlay**
-   - Zero frontend build step (pure HTML/CSS/SVG + Python stdlib SSE on `127.0.0.1:4299`).
-   - Native frameless always-on-top desktop overlay (`pywebview` WebView2/WebKit/GTK, with zero-dependency Edge/Chrome `--app` topmost window and browser fallbacks).
-   - Auto-wakes whenever `/dual-ai` runs, animating the `01 PLAN → 02 ROUTE → 03 REVIEW → 04 VERIFY` phases, central `/dual` hub, live glowing particle beams, floating context file cards, and Model Roster. Auto-folds into a compact corner capsule 15 seconds after completion (pauses on hover or `Pin`), with built-in **`SIMULATION`** demo and **History Replay**.
+3. **Zero-CLI Dual Visual Surfaces (Native MCP App + Cross-Platform Multi-Monitor Tauri Desktop App)**
+   - **Surface 1 — Native Antigravity MCP App Plugin (SEP-1865)**: Installed automatically via `dual-ai install` into `~/.gemini/config/plugins/dual-ai-swarm/`. Renders the interactive radial Star-Map **inline in chat**, in the **right side pane (`+` menu)**, and from the **left global sidebar** — zero terminal, zero external windows.
+   - **Surface 2 — Native Cross-Platform & Multi-Monitor Tauri 2 + Rust Desktop Companion (`desktop/`)**: Native binaries for **Windows, macOS, and Linux** (with GitHub Actions CI/CD). Features a native OS system tray icon, zero console window, cross-OS Launch-at-Login toggle, and **multi-monitor awareness** (respects each monitor's `work_area` & DPI scaling, docks/expands on whichever screen it lives on, plus 1-click `⇄ Next Screen`). Tails `~/.dual-ai/events/live.jsonl` across sandboxes to auto-wake on any Antigravity/Codex/Claude/Cursor invocation and auto-folds into a corner mini-capsule 15 seconds after completion; includes built-in **`SIMULATION`** demo and **History Replay**.
 4. **Three Orchestration Workflows**
    - **Smart Single-Hop Consultation**: `auto`, `ask`, `extract`, `research`, `architecture`, `build`, `debug`, `review`, `verify`, `write`.
    - **Blind Parallel Debate (`debate`)**: Dispatches the exact same prompt in parallel to 2–3 distinct model families with strict isolation.

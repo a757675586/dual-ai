@@ -1,0 +1,14 @@
+{
+  "name": "dual-ai-swarm",
+  "displayName": "Dual AI Swarm",
+  "description": "多模型智能协作编排器与原生星图可视化插件（支持 Codex / Claude / Gemini / 中转站 / Ollama 动态选型、盲评 Debate 与 Swarm 四阶段流水线）。",
+  "version": "1.0.0",
+  "homepage": "https://github.com/a757675586/dual-ai",
+  "repository": "https://github.com/a757675586/dual-ai",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Dual AI Swarm 星图面板查看当前可用模型与额度",
+    "用 Dual AI 对当前架构方案发起跨模型并行盲评 (debate)",
+    "用 Dual AI Swarm 流水线对当前代码做拆解、实现、审查与验证"
+  ]
+}

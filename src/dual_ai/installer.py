@@ -18,7 +18,7 @@ import uuid
 from dual_ai.config import get_dual_ai_home
 
 
-ALL_TARGETS = ("antigravity", "codex", "claude", "gemini", "mcp")
+ALL_TARGETS = ("antigravity", "antigravity-plugin", "codex", "claude", "gemini", "mcp")
 
 
 def _package_src_dir() -> Path:
@@ -100,6 +100,60 @@ def _render_mcp_snippet(src_dir: Path) -> str:
     return json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
 
 
+def _render_antigravity_plugin_json() -> str:
+    return json.dumps(
+        {
+            "name": "dual-ai-swarm",
+            "displayName": "Dual AI Swarm",
+            "description": "多模型智能协作编排器与原生星图可视化插件（支持 Codex / Claude / Gemini / 中转站 / Ollama 动态选型、盲评 Debate 与 Swarm 四阶段流水线）。",
+            "version": "1.0.0",
+            "homepage": "https://github.com/a757675586/dual-ai",
+            "repository": "https://github.com/a757675586/dual-ai",
+            "logo": "assets/logo.svg",
+            "suggestedPrompts": [
+                "打开 Dual AI Swarm 星图面板查看当前可用模型与额度",
+                "用 Dual AI 对当前架构方案发起跨模型并行盲评 (debate)",
+                "用 Dual AI Swarm 流水线对当前代码做拆解、实现、审查与验证",
+            ],
+        },
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
+
+
+def _render_antigravity_mcp_config(src_dir: Path) -> str:
+    return json.dumps(
+        {
+            "mcpServers": {
+                "swarm": {
+                    "command": sys.executable,
+                    "args": ["-B", "-X", "utf8", "-m", "dual_ai.mcp_server"],
+                    "env": {
+                        "PYTHONPATH": str(src_dir),
+                    },
+                }
+            }
+        },
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
+
+
+def _render_logo_svg() -> str:
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
+        '<defs><linearGradient id="g1" x1="0%" y1="0%" x2="100%" y2="100%">'
+        '<stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#2dd4bf"/></linearGradient></defs>'
+        '<rect x="2" y="2" width="60" height="60" rx="14" fill="#0b1020" stroke="url(#g1)" stroke-width="2.5"/>'
+        '<circle cx="32" cy="32" r="20" fill="none" stroke="#6366f1" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="4 4"/>'
+        '<circle cx="32" cy="32" r="8" fill="#0f172a" stroke="#2dd4bf" stroke-width="2.5"/>'
+        '<circle cx="32" cy="12" r="3.5" fill="#2dd4bf"/><circle cx="49" cy="22" r="3.5" fill="#6366f1"/>'
+        '<circle cx="49" cy="42" r="3.5" fill="#38bdf8"/><circle cx="32" cy="52" r="3.5" fill="#84cc16"/>'
+        '<circle cx="15" cy="42" r="3.5" fill="#a78bfa"/><circle cx="15" cy="22" r="3.5" fill="#f59e0b"/>'
+        "</svg>\n"
+    )
+
+
 def _plan_host_files(targets: list[str], *, home: Path | None = None) -> list[tuple[str, Path, str]]:
     user_home = home or Path.home()
     src_dir = _package_src_dir()
@@ -109,6 +163,12 @@ def _plan_host_files(targets: list[str], *, home: Path | None = None) -> list[tu
         base = user_home / ".gemini" / "config" / "skills" / "dual-ai"
         plan.append(("antigravity", base / "SKILL.md", _render_skill_md("antigravity", "Join-Path $env:USERPROFILE '.gemini\\config\\skills\\dual-ai\\scripts\\consult.py'")))
         plan.append(("antigravity", base / "scripts" / "consult.py", _render_consult_shim("antigravity", src_dir)))
+
+    if "antigravity-plugin" in targets:
+        pbase = user_home / ".gemini" / "config" / "plugins" / "dual-ai-swarm"
+        plan.append(("antigravity-plugin", pbase / "plugin.json", _render_antigravity_plugin_json()))
+        plan.append(("antigravity-plugin", pbase / "mcp_config.json", _render_antigravity_mcp_config(src_dir)))
+        plan.append(("antigravity-plugin", pbase / "assets" / "logo.svg", _render_logo_svg()))
 
     if "codex" in targets:
         base = user_home / ".codex" / "skills" / "dual-ai"
