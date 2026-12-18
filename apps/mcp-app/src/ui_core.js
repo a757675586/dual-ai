@@ -53,6 +53,8 @@ const I18N = {
     themeDark: "深色",
     viewReply: "查看回应",
     hideReply: "收起回应",
+    expandBrief: "展开完整任务",
+    collapseBrief: "收起任务摘要",
     rankReason: "#1 排位理由",
     settingsTitle: "设置与渠道授权",
     discoverBtn: "发现本机 CLI & 订阅",
@@ -120,6 +122,8 @@ const I18N = {
     themeDark: "Dark",
     viewReply: "View reply",
     hideReply: "Hide",
+    expandBrief: "Show full brief",
+    collapseBrief: "Collapse brief",
     rankReason: "#1 Ranking reason",
     settingsTitle: "Settings & Providers",
     discoverBtn: "Discover Local CLI & OAuth",
@@ -372,6 +376,7 @@ export function mountDualAIGlassUI(bridge) {
     view: "route", // "route" | "settings"
     viewMode: "live", // "live" | "replay"
     expanded: false,
+    briefExpanded: false,
     expandTab: "roster", // "roster" | "history"
     idleForced: false,
     pendingLiveNotice: false,
@@ -573,6 +578,14 @@ export function mountDualAIGlassUI(bridge) {
   const rtTitle = el("h1", { class: "rt-title" });
   const rtPhaseBadge = el("span", { class: "rt-phase-badge" });
   const rtSub = el("p", { class: "rt-sub" });
+  const rtSubToggle = el("button", {
+    class: "rt-sub-toggle hidden",
+    type: "button",
+    onClick: () => {
+      state.briefExpanded = !state.briefExpanded;
+      renderRouteCard();
+    },
+  });
   const rtTimer = el("span", { class: "rt-timer tabular" });
   const clearBtn = el("button", {
     class: "glass-btn ghost",
@@ -684,7 +697,10 @@ export function mountDualAIGlassUI(bridge) {
 
   const rtCard = el("section", { class: "rt-card" }, [
     el("div", { class: "rt-head" }, [
-      el("div", { class: "rt-head-left" }, [el("div", { class: "rt-title-row" }, [rtTitle, rtPhaseBadge]), rtSub]),
+      el("div", { class: "rt-head-left" }, [
+        el("div", { class: "rt-title-row" }, [rtTitle, rtPhaseBadge]),
+        el("div", { class: "rt-sub-wrap" }, [rtSub, rtSubToggle]),
+      ]),
       el("div", { class: "rt-head-right" }, [rtTimer, clearBtn, expandBtn]),
     ]),
     stageEl,
@@ -796,7 +812,7 @@ export function mountDualAIGlassUI(bridge) {
     wireGeometry.hubToAccts.clear();
     if (isIdleView()) return;
 
-    const stacked = sr.width <= 520;
+    const stacked = sr.width <= 580;
     const cards = acctsList.querySelectorAll(".rt-acct");
     if (stacked && cards.length) {
       // Clean left-gutter trunk line branching smoothly into each card's left edge (zero card overlap!)
@@ -997,6 +1013,7 @@ export function mountDualAIGlassUI(bridge) {
       state.mode = String(p.mode || p.workflow || "consult");
       state.leader = String(p.leader || "Agent");
       state.brief = String(p.brief || ev.summary || "");
+      state.briefExpanded = false;
       state.elapsedSec = Number(ev.elapsed_sec || 0);
       state.startedLocalMs = Date.now() - state.elapsedSec * 1000;
       state.candidates = [];
@@ -1252,7 +1269,9 @@ export function mountDualAIGlassUI(bridge) {
     // Card Heading
     if (idle) {
       rtTitle.textContent = t("waitingTitle");
+      rtSub.className = "rt-sub";
       rtSub.textContent = t("waitingSub");
+      rtSubToggle.className = "rt-sub-toggle hidden";
       rtPhaseBadge.className = "rt-phase-badge";
       rtTimer.classList.remove("show");
       clearBtn.style.display = "none";
@@ -1270,7 +1289,13 @@ export function mountDualAIGlassUI(bridge) {
         : isErr
           ? t("titleError")
           : t("titleDone");
-      rtSub.textContent = state.brief || t("waitingSub");
+      const rawBrief = String(state.brief || "").trim();
+      const compactBrief = rawBrief.replace(/\s+/g, " ");
+      const isLongBrief = rawBrief.length > 96 || rawBrief.includes("\n");
+      rtSub.className = "rt-sub" + (state.briefExpanded && isLongBrief ? " expanded" : "");
+      rtSub.textContent = state.briefExpanded && isLongBrief ? rawBrief : compactBrief || t("waitingSub");
+      rtSubToggle.className = "rt-sub-toggle" + (isLongBrief ? "" : " hidden");
+      rtSubToggle.textContent = state.briefExpanded ? `⌃ ${t("collapseBrief")}` : `${t("expandBrief")} ›`;
       rtPhaseBadge.className = "rt-phase-badge show" + (isDone ? " done" : isErr ? " error" : "");
       rtPhaseBadge.textContent = state.running
         ? String(state.phase || "live").toUpperCase()
@@ -1392,7 +1417,7 @@ export function mountDualAIGlassUI(bridge) {
     if (!idle) {
       const lastStep = state.steps[state.steps.length - 1];
       if (lastStep) {
-        capEl.appendChild(el("span", { text: lastStep.text }));
+        capEl.appendChild(el("span", { class: "rt-cap-text", text: String(lastStep.text || "").replace(/\s+/g, " ") }));
       }
       const doneAccts = state.accts.filter((a) => a.state === "done" && a.durationMs > 0);
       if (!state.running && doneAccts.length) {
@@ -1422,7 +1447,9 @@ export function mountDualAIGlassUI(bridge) {
     // Show concise ordered decision log (limit last 8 steps to stay airy & crisp)
     const visible = state.steps.slice(-8);
     visible.forEach((step) => {
-      const hasBody = Boolean(step.response || (step.files && step.files.length));
+      const cleanStepText = String(step.text || "").replace(/\s+/g, " ").trim();
+      const longStepText = cleanStepText.length > 96;
+      const hasBody = Boolean(step.response || (step.files && step.files.length) || longStepText);
       const isOpen = hasBody && state.openSteps.has(step.id);
       const icoChar = step.kind === "ok" ? "✓" : step.kind === "bad" ? "!" : step.kind === "wait" ? "●" : "→";
       const li = el("li", { class: "rt-step" + (hasBody ? " clickable" : "") + (isOpen ? " open" : "") }, [
@@ -1442,7 +1469,7 @@ export function mountDualAIGlassUI(bridge) {
             el("span", { class: `step-ico ${step.kind}`, text: icoChar }),
             el("div", { class: "step-main" }, [
               el("span", { class: "step-who", text: step.who }),
-              el("span", { class: "step-text", text: step.text }),
+              el("span", { class: "step-text", text: cleanStepText }),
             ]),
             el("div", { class: "step-meta tabular" }, [
               step.meta ? el("span", { text: step.meta }) : null,
@@ -1459,7 +1486,9 @@ export function mountDualAIGlassUI(bridge) {
                     step.files.map((f) => el("span", { class: "file-chip", text: f }))
                   )
                 : null,
-              step.response ? el("div", { class: "step-resp", text: step.response }) : null,
+              step.response || longStepText
+                ? el("div", { class: "step-resp", text: step.response || String(step.text || "") })
+                : null,
             ])
           : null,
       ]);
