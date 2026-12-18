@@ -1,0 +1,297 @@
+"""Centralized security policy for Dual AI Swarm.
+
+Every outbound request, attachment, exception, HUD event, and MCP response
+passes through this module so no adapter can bypass channel locks or leak secrets.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+from typing import Any
+from urllib.parse import SplitResult, urlsplit
+
+
+MAX_MATERIAL_BYTES = 512 * 1024
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?-----END [\w ]*PRIVATE KEY-----"),
+    re.compile(r"-----BEGIN [\w ]*PRIVATE KEY-----"),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{32,}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{30,})"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE),
+    re.compile(
+        r"\b(?:api[_-]?key|password|passwd|access_token|refresh_token|cookie|client_secret|authorization)"
+        r"[\"']?\s*[:=]\s*[\"']?[^\s\"',;]{8,}",
+        re.IGNORECASE,
+    ),
+)
+
+PRIVATE_PATH_RE = re.compile(
+    r"^(?:\.env(?:\..*)?|\.git|\.ssh|\.aws|\.gnupg|\.npmrc|\.pypirc|\.netrc|\.codex|\.gemini|\.dual-ai|"
+    r"id_(?:ed25519|rsa|ecdsa).*|credentials.*|auth\.json|hud\.state\.json|secrets?\..*|"
+    r".*\.(?:pem|p12|pfx|key|kdbx|sha256))$",
+    re.IGNORECASE,
+)
+
+SAFE_CHILD_ENV_KEYS = frozenset({
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "PATH",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "USERPROFILE",
+    "USERNAME",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "NO_PROXY",
+})
+
+
+class SecurityError(ValueError):
+    """Raised when a security policy blocks an unsafe path, secret, or endpoint."""
+
+
+def contains_secret(text: str) -> bool:
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in SECRET_PATTERNS)
+
+
+def redact_secrets(text: str) -> str:
+    """Redact potential credentials before emitting text to logs, HUD events, or errors."""
+    if not text:
+        return text
+    cleaned = str(text)
+    for pattern in SECRET_PATTERNS:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def redact_obj(obj: Any) -> Any:
+    """Recursively redact secrets inside JSON-serializable payloads."""
+    if isinstance(obj, str):
+        return redact_secrets(obj)
+    if isinstance(obj, list):
+        return [redact_obj(item) for item in obj]
+    if isinstance(obj, tuple):
+        return [redact_obj(item) for item in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            key_low = str(k).lower()
+            if any(tok in key_low for tok in ("api_key", "secret", "password", "token", "authorization")) and key_low not in (
+                "api_key_env",
+                "token_count",
+                "input_tokens",
+                "output_tokens",
+                "max_tokens",
+            ):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = redact_obj(v)
+        return out
+    return obj
+
+
+def load_safe_materials(
+    file_names: list[str] | tuple[str, ...],
+    brief: str,
+    *,
+    root: Path | None = None,
+    max_bytes: int = MAX_MATERIAL_BYTES,
+) -> dict[str, str]:
+    """Read explicitly authorized project-relative UTF-8 files with strict containment & secret scanning."""
+    workspace_root = (root or Path.cwd()).resolve()
+    content: dict[str, str] = {}
+    size = len((brief or "").encode("utf-8"))
+    if size > max_bytes:
+        raise SecurityError(f"材料超过单次 {max_bytes // 1024} KiB 上限，请分批提交。")
+
+    for raw_name in file_names or ():
+        name = str(raw_name).strip()
+        if not name:
+            continue
+        relative = Path(name)
+        if relative.is_absolute() or relative.anchor or ".." in relative.parts or ":" in name:
+            raise SecurityError("仅允许当前项目内的相对文件路径。")
+        try:
+            resolved = (workspace_root / relative).resolve(strict=True)
+        except OSError:
+            raise SecurityError(f"找不到文件或无读取权限：{name}") from None
+        if not resolved.is_relative_to(workspace_root) or not resolved.is_file():
+            raise SecurityError("文件不属于当前项目目录或并非普通文件。")
+        rel_parts = (*relative.parts, *resolved.relative_to(workspace_root).parts)
+        if any(PRIVATE_PATH_RE.match(part) for part in rel_parts):
+            raise SecurityError(f"拒绝共享凭据文件或私有配置：{name}")
+        with resolved.open("rb") as stream:
+            payload = stream.read(max_bytes - size + 1)
+        size += len(payload)
+        if size > max_bytes:
+            raise SecurityError(f"材料超过单次 {max_bytes // 1024} KiB 上限，请分批提交。")
+        if b"\x00" in payload:
+            raise SecurityError(f"文件 {name} 疑似二进制文件，请先提取纯文本。")
+        try:
+            content[relative.as_posix()] = payload.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise SecurityError(f"文件 {name} 非有效 UTF-8 文本，请先转换编码。") from None
+
+    if any(contains_secret(text) for text in (brief, *content.keys(), *content.values())):
+        raise SecurityError("检测到疑似密钥或凭据，已在本地拦截。请先脱敏后再发送。")
+    return content
+
+
+def validate_endpoint(base_url: str, *, allow_path: bool = True) -> SplitResult:
+    """Validate and normalize a provider endpoint URL (HTTPS remote, HTTP loopback-only)."""
+    raw = str(base_url or "").strip().rstrip("/")
+    if not raw:
+        raise SecurityError("缺少有效的服务地址 base_url。")
+    parsed = urlsplit(raw)
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise SecurityError("服务地址不允许包含鉴权信息、查询串或片段。")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise SecurityError("服务地址缺少主机名。")
+    if parsed.scheme == "http":
+        if host not in LOCAL_HOSTS:
+            raise SecurityError("非本机回环地址必须使用 HTTPS 协议。")
+    elif parsed.scheme != "https":
+        raise SecurityError(f"不支持的协议：{parsed.scheme}")
+    if not allow_path and parsed.path not in ("", "/"):
+        raise SecurityError("当前渠道地址不允许包含附加路径。")
+    return parsed
+
+
+def normalize_endpoint_key(base_url: str) -> str:
+    parsed = validate_endpoint(base_url, allow_path=True)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.hostname.lower()}:{port}{path}"
+
+
+def compute_provider_fingerprint(provider_id: str, settings: dict[str, Any]) -> str:
+    """Compute a model-agnostic SHA-256 fingerprint locking provider + normalized endpoint + auth settings."""
+    payload = json.dumps([provider_id, settings], sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def verify_provider_binding(
+    binding_file: Path,
+    provider_id: str,
+    settings: dict[str, Any],
+    *,
+    legacy_model: str | None = None,
+    require_binding: bool = False,
+) -> None:
+    """Verify an authorized provider binding file; raises SecurityError on missing/corrupt/mismatched binding."""
+    if not binding_file.is_file():
+        if require_binding:
+            raise SecurityError(
+                f"渠道 {provider_id} 尚未完成安全绑定，已拒绝发送请求；请先运行 `dual-ai bind {provider_id}` 或通过 `dual-ai init` 初始化。"
+            )
+        return
+    try:
+        saved = binding_file.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        raise SecurityError(f"渠道 {provider_id} 的安全绑定指纹已损坏，已暂停调用。") from None
+    if not re.fullmatch(r"[0-9a-f]{64}", saved):
+        raise SecurityError(f"渠道 {provider_id} 的安全绑定指纹格式非法，已暂停调用。")
+    expected = compute_provider_fingerprint(provider_id, settings)
+    if saved == expected:
+        return
+    if legacy_model is not None:
+        legacy_payload = json.dumps([provider_id, legacy_model, settings], sort_keys=True, ensure_ascii=True)
+        legacy_fp = hashlib.sha256(legacy_payload.encode("utf-8")).hexdigest()
+        if saved == legacy_fp:
+            return
+    raise SecurityError("已授权的渠道服务商或端点配置已变更，已暂停调用，请先核对配置。")
+
+
+def write_provider_binding(binding_file: Path, provider_id: str, settings: dict[str, Any]) -> str:
+    fp = compute_provider_fingerprint(provider_id, settings)
+    binding_file.parent.mkdir(parents=True, exist_ok=True)
+    binding_file.write_text(fp + "\n", encoding="ascii")
+    return fp
+
+
+def _strip_proxy_credentials(val: str) -> str:
+    parsed = urlsplit(val)
+    if parsed.username is None and parsed.password is None:
+        return val
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    return f"{parsed.scheme}://{netloc}{parsed.path}"
+
+
+def build_safe_env(
+    *,
+    extra: dict[str, str] | None = None,
+    pass_env_keys: tuple[str, ...] = (),
+    allow_proxy: bool = False,
+) -> dict[str, str]:
+    """Construct an isolated allowlisted environment for child worker processes."""
+    allowed = {k.upper() for k in SAFE_CHILD_ENV_KEYS} | {k.upper() for k in pass_env_keys if k}
+    if allow_proxy:
+        allowed |= {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}
+    clean: dict[str, str] = {}
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if ku not in allowed:
+            continue
+        if ku in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            clean[k] = _strip_proxy_credentials(v)
+        else:
+            clean[k] = v
+    clean["DUAL_AI_WORKER"] = "1"
+    if extra:
+        for k, v in extra.items():
+            if v is not None:
+                clean[k] = str(v)
+    return clean
+
+
+def generate_session_token() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def is_safe_local_host(host_header: str) -> bool:
+    raw = str(host_header or "").strip().lower()
+    if not raw:
+        return False
+    # Strip optional :port (handle [::1]:4299 too)
+    if raw.startswith("["):
+        host = raw.split("]", 1)[0].lstrip("[")
+    else:
+        host = raw.split(":", 1)[0]
+    return host in LOCAL_HOSTS
+
+
+def is_safe_local_origin(origin_header: str) -> bool:
+    raw = str(origin_header or "").strip()
+    if not raw:
+        return True  # Non-browser native clients (Python/CLI) do not send Origin
+    if raw == "null":
+        return False
+    parsed = urlsplit(raw)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return (parsed.hostname or "").lower() in LOCAL_HOSTS

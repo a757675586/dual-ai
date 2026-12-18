@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "default_leader": "cli",
+  "allow_paid_fallback": true,
+  "hud": {
+    "enabled": true,
+    "auto_launch": true,
+    "host": "127.0.0.1",
+    "port": 4299,
+    "overlay_mode": "auto",
+    "auto_collapse_sec": 15,
+    "language": "zh-CN"
+  },
+  "providers": [
+    {
+      "id": "relay-openai",
+      "kind": "openai_compat",
+      "display_name": "OpenAI Compatible Relay (OneAPI / NewAPI / Sub2API / OpenRouter)",
+      "family": "codex",
+      "auth_mode": "api_key",
+      "base_url": "https://your-relay.example.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "wire_api": "chat_completions",
+      "default_model": "",
+      "usage_path": "",
+      "enabled": true,
+      "priority": 10
+    },
+    {
+      "id": "deepseek",
+      "kind": "openai_compat",
+      "display_name": "DeepSeek API",
+      "family": "custom",
+      "auth_mode": "api_key",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "wire_api": "chat_completions",
+      "default_model": "deepseek-reasoner",
+      "enabled": false,
+      "priority": 20
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "default_leader": "cli",
+  "allow_paid_fallback": true,
+  "hud": {
+    "enabled": true,
+    "auto_launch": true,
+    "host": "127.0.0.1",
+    "port": 4299,
+    "overlay_mode": "auto",
+    "auto_collapse_sec": 15,
+    "language": "zh-CN"
+  },
+  "providers": [
+    {
+      "id": "ollama",
+      "kind": "openai_compat",
+      "display_name": "Ollama Local (100% Free & Offline)",
+      "family": "custom",
+      "auth_mode": "local_gateway",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "api_key_env": "",
+      "wire_api": "chat_completions",
+      "default_model": "",
+      "enabled": true,
+      "priority": 10
+    }
+  ]
+}

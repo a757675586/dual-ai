@@ -1,0 +1,153 @@
+"""Universal Anthropic-compatible HTTP API / Relay adapter (`/v1/messages`)."""
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from dual_ai.config import get_bindings_dir, provider_binding_settings
+from dual_ai.discovery import build_ranked_catalog
+from dual_ai.providers.base import (
+    ProviderAdapter,
+    ProviderUnavailable,
+    classify_error,
+    effort_timeout,
+    safe_http_json,
+)
+from dual_ai.security import LOCAL_HOSTS, SecurityError, validate_endpoint, verify_provider_binding
+from dual_ai.types import ProviderConfig, ProviderStatus
+
+
+THINKING_BUDGETS: dict[str, int] = {
+    "medium": 4096,
+    "high": 10240,
+    "xhigh": 16384,
+    "max": 24576,
+}
+
+
+class AnthropicCompatAdapter(ProviderAdapter):
+    """Adapter for official Anthropic API and Anthropic-compatible relay gateways."""
+
+    def _verify_channel(self) -> str:
+        try:
+            parsed = validate_endpoint(self.config.base_url, allow_path=True)
+            is_local = (parsed.hostname or "").lower() in LOCAL_HOSTS
+            binding_file = get_bindings_dir() / f"{self.provider_id}.sha256"
+            verify_provider_binding(
+                binding_file,
+                self.provider_id,
+                provider_binding_settings(self.config),
+                require_binding=not is_local,
+            )
+        except SecurityError as exc:
+            raise ProviderUnavailable(str(exc)) from None
+        return self.config.base_url.rstrip("/")
+
+    def _headers(self) -> dict[str, str]:
+        env_name = self.config.api_key_env or "ANTHROPIC_API_KEY"
+        key = os.environ.get(env_name, "").strip()
+        if not key:
+            raise ProviderUnavailable(f"缺少环境变量 {env_name}。")
+        headers = {
+            "x-api-key": key,
+            "anthropic-version": str(self.config.extra.get("anthropic_version") or "2023-06-01"),
+        }
+        headers.update(self.config.extra_headers or {})
+        return headers
+
+    def _fetch_models(self, base_url: str, headers: dict[str, str]) -> set[str] | None:
+        try:
+            status, body, _ = safe_http_json("GET", base_url, "/v1/models", headers=headers, timeout_sec=10)
+            if status in (401, 403):
+                raise ProviderUnavailable(f"{self.provider_id} API 密钥鉴权失败 ({status})。")
+            if status != 200 or not isinstance(body, dict):
+                return None
+            items = body.get("data") or []
+            ids = {str(item.get("id") or "").strip() for item in items if isinstance(item, dict)}
+            ids.discard("")
+            return ids or None
+        except SecurityError as exc:
+            raise ProviderUnavailable(str(exc)) from None
+        except ProviderUnavailable:
+            raise
+        except Exception:
+            return None
+
+    def check_status(self) -> ProviderStatus:
+        try:
+            base_url = self._verify_channel()
+            headers = self._headers()
+            live_ids = self._fetch_models(base_url, headers)
+            caps, flagship, fast, large_ctx, source = build_ranked_catalog(
+                live_ids,
+                provider_id=self.provider_id,
+                default_family="claude",
+                alias_override=self.provider_id,
+                fallback_model=self.config.default_model or "claude-sonnet-4-5",
+                allowlist=self.config.model_allowlist or None,
+            )
+            return ProviderStatus(
+                provider_id=self.provider_id,
+                kind=self.config.kind,
+                display_name=self.config.display_name or "Anthropic API",
+                available=bool(caps),
+                auth_mode="api_key",
+                discovery_source=source,
+                models=caps,
+                flagship=flagship,
+                fast=fast,
+                large_context=large_ctx,
+            )
+        except ProviderUnavailable as exc:
+            return ProviderStatus(
+                provider_id=self.provider_id,
+                kind=self.config.kind,
+                display_name=self.config.display_name or "Anthropic API",
+                available=False,
+                error=str(exc),
+                notices=[str(exc)],
+            )
+
+    def invoke(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        effort: str | None = None,
+        timeout_sec: int | None = None,
+    ) -> tuple[str, str]:
+        base_url = self._verify_channel()
+        headers = self._headers()
+        eff_timeout = timeout_sec or effort_timeout(effort, self.config.timeout_sec)
+
+        budget = THINKING_BUDGETS.get(effort or "")
+        max_tokens = (budget + 4096) if budget else 4096
+        payload: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if budget:
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+
+        status, body, raw = safe_http_json(
+            "POST", base_url, "/v1/messages", headers=headers, body=payload, timeout_sec=eff_timeout
+        )
+        if status == 400 and "thinking" in payload and "thinking" in raw.lower():
+            payload.pop("thinking", None)
+            payload["max_tokens"] = 4096
+            status, body, raw = safe_http_json(
+                "POST", base_url, "/v1/messages", headers=headers, body=payload, timeout_sec=eff_timeout
+            )
+        if status != 200 or not isinstance(body, dict):
+            classify_error(f"HTTP {status} {raw[:300]}", self.provider_id, http_status=status)
+
+        parts = [
+            str(block.get("text") or "")
+            for block in (body.get("content") or ())
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        reply = "\n".join(p for p in parts if p).strip()
+        if not reply:
+            classify_error("empty anthropic response", self.provider_id)
+        return str(body.get("model") or model), reply

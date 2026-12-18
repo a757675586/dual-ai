@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dual-ai-swarm"
+version = "1.0.0"
+description = "Open-source multi-model AI orchestrator & live floating Swarm HUD across CLIs, API relays, and subscription accounts."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+keywords = ["ai", "multi-agent", "codex", "claude", "gemini", "mcp", "swarm", "hud", "llm-router"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
+dependencies = []
+
+[project.optional-dependencies]
+overlay = ["pywebview>=5.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+dual-ai = "dual_ai.cli:main"
+dual-ai-hud = "dual_ai.hud.overlay:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"dual_ai.hud" = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

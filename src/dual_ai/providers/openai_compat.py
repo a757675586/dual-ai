@@ -1,0 +1,228 @@
+"""Universal OpenAI-compatible HTTP Relay / Direct API / Ollama / vLLM adapter."""
+from __future__ import annotations
+
+import math
+import os
+from typing import Any
+
+from dual_ai.config import get_bindings_dir, provider_binding_settings
+from dual_ai.discovery import build_ranked_catalog
+from dual_ai.providers.base import (
+    ProviderAdapter,
+    ProviderUnavailable,
+    classify_error,
+    effort_timeout,
+    safe_http_json,
+)
+from dual_ai.security import LOCAL_HOSTS, SecurityError, validate_endpoint, verify_provider_binding
+from dual_ai.types import ProviderConfig, ProviderStatus
+
+
+class OpenAICompatAdapter(ProviderAdapter):
+    """Adapter for Sub2API, OneAPI, NewAPI, OpenRouter, DeepSeek, OpenAI, Ollama, vLLM."""
+
+    def _verify_channel(self) -> str:
+        try:
+            parsed = validate_endpoint(self.config.base_url, allow_path=True)
+            is_local = (parsed.hostname or "").lower() in LOCAL_HOSTS
+            binding_file = get_bindings_dir() / f"{self.provider_id}.sha256"
+            verify_provider_binding(
+                binding_file,
+                self.provider_id,
+                provider_binding_settings(self.config),
+                require_binding=not is_local,
+            )
+        except SecurityError as exc:
+            raise ProviderUnavailable(str(exc)) from None
+        return self.config.base_url.rstrip("/")
+
+    def _headers(self) -> dict[str, str]:
+        headers = dict(self.config.extra_headers or {})
+        if self.config.api_key_env:
+            key = os.environ.get(self.config.api_key_env, "").strip()
+            if not key:
+                raise ProviderUnavailable(f"缺少环境变量 {self.config.api_key_env}。")
+            headers["Authorization"] = f"Bearer {key}"
+        return headers
+
+    def _fetch_models(self, base_url: str, headers: dict[str, str]) -> set[str] | None:
+        try:
+            status, body, _ = safe_http_json("GET", base_url, "/v1/models", headers=headers, timeout_sec=10)
+            if status in (401, 403):
+                raise ProviderUnavailable(f"{self.provider_id} API 密钥鉴权失败 ({status})。")
+            if status != 200 or not isinstance(body, dict):
+                return None
+            items = body.get("data") or body.get("models") or []
+            ids = {
+                str(item.get("id") or item.get("slug") or "").strip()
+                for item in items
+                if isinstance(item, dict)
+            }
+            ids.discard("")
+            return ids or None
+        except SecurityError as exc:
+            raise ProviderUnavailable(str(exc)) from None
+        except ProviderUnavailable:
+            raise
+        except Exception:
+            return None
+
+    def _fetch_balance(self, base_url: str, headers: dict[str, str]) -> float | None:
+        usage_path = self.config.usage_path.strip()
+        if not usage_path:
+            return None
+        try:
+            status, body, _ = safe_http_json("GET", base_url, usage_path, headers=headers, timeout_sec=8)
+            if status != 200 or not isinstance(body, dict):
+                return None
+            amt = body.get("balance")
+            if isinstance(amt, (int, float)) and math.isfinite(amt):
+                return float(amt)
+        except SecurityError as exc:
+            raise ProviderUnavailable(str(exc)) from None
+        except Exception:
+            return None
+        return None
+
+    def check_status(self) -> ProviderStatus:
+        try:
+            base_url = self._verify_channel()
+            headers = self._headers()
+            live_ids = self._fetch_models(base_url, headers)
+            balance = self._fetch_balance(base_url, headers)
+            caps, flagship, fast, large_ctx, source = build_ranked_catalog(
+                live_ids,
+                provider_id=self.provider_id,
+                default_family=self.config.family or "codex",
+                alias_override=self.provider_id,
+                fallback_model=self.config.default_model or None,
+                allowlist=self.config.model_allowlist or None,
+                supports_responses_api=self.config.wire_api == "responses",
+            )
+            notices: list[str] = []
+            available = bool(caps)
+            if balance is not None and balance <= 0:
+                available = False
+                notices.append(f"{self.provider_id} API 余额不足，已暂停调用。")
+            if not caps:
+                notices.append(f"{self.provider_id} 未发现可用模型，请检查中转站 /v1/models 或配置 default_model。")
+            return ProviderStatus(
+                provider_id=self.provider_id,
+                kind=self.config.kind,
+                display_name=self.config.display_name or self.provider_id,
+                available=available,
+                auth_mode=self.config.auth_mode or ("api_key" if self.config.api_key_env else "local_gateway"),
+                balance_usd=balance,
+                discovery_source=source,
+                models=caps,
+                flagship=flagship,
+                fast=fast,
+                large_context=large_ctx,
+                notices=notices,
+            )
+        except ProviderUnavailable as exc:
+            return ProviderStatus(
+                provider_id=self.provider_id,
+                kind=self.config.kind,
+                display_name=self.config.display_name or self.provider_id,
+                available=False,
+                error=str(exc),
+                notices=[str(exc)],
+            )
+
+    def _extract_responses_text(self, body: Any) -> str:
+        if not isinstance(body, dict):
+            return ""
+        if isinstance(body.get("output_text"), str) and body["output_text"].strip():
+            return body["output_text"].strip()
+        chunks: list[str] = []
+        for item in body.get("output") or ():
+            if not isinstance(item, dict):
+                continue
+            for part in item.get("content") or ():
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    chunks.append(part["text"])
+        return "\n".join(c for c in chunks if c).strip()
+
+    def _extract_chat_text(self, body: Any) -> str:
+        if not isinstance(body, dict):
+            return ""
+        choices = body.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return ""
+        msg = choices[0].get("message") or {}
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts = [str(p.get("text") or "") for p in content if isinstance(p, dict)]
+            return "\n".join(p for p in parts if p).strip()
+        return ""
+
+    @staticmethod
+    def _is_unsupported_param_400(status: int, body: Any, param_name: str) -> bool:
+        if status != 400 or not isinstance(body, dict):
+            return False
+        err = body.get("error")
+        if not isinstance(err, dict):
+            return False
+        code = str(err.get("code") or err.get("type") or "").lower()
+        param = str(err.get("param") or "").lower()
+        msg = str(err.get("message") or "").lower()
+        if param == param_name or (param_name in msg and any(k in (code + " " + msg) for k in ("unsupported", "unknown", "unrecognized", "extra_forbidden"))):
+            return True
+        return False
+
+    def invoke(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        effort: str | None = None,
+        timeout_sec: int | None = None,
+    ) -> tuple[str, str]:
+        base_url = self._verify_channel()
+        headers = self._headers()
+        eff_timeout = timeout_sec or effort_timeout(effort, self.config.timeout_sec)
+
+        if self.config.wire_api == "responses":
+            payload: dict[str, Any] = {"model": model, "input": prompt}
+            if effort and effort != "default":
+                payload["reasoning"] = {"effort": effort}
+            status, body, raw = safe_http_json(
+                "POST", base_url, "/v1/responses", headers=headers, body=payload, timeout_sec=eff_timeout
+            )
+            if "reasoning" in payload and self._is_unsupported_param_400(status, body, "reasoning"):
+                payload.pop("reasoning", None)
+                status, body, raw = safe_http_json(
+                    "POST", base_url, "/v1/responses", headers=headers, body=payload, timeout_sec=eff_timeout
+                )
+            if status != 200:
+                classify_error(f"HTTP {status} {raw[:300]}", self.provider_id, http_status=status)
+            text = self._extract_responses_text(body)
+            if not text:
+                classify_error("empty responses payload", self.provider_id)
+            actual = str((body or {}).get("model") or model)
+            return actual, text
+
+        chat_payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if effort and effort in ("low", "medium", "high"):
+            chat_payload["reasoning_effort"] = effort
+        status, body, raw = safe_http_json(
+            "POST", base_url, "/v1/chat/completions", headers=headers, body=chat_payload, timeout_sec=eff_timeout
+        )
+        if "reasoning_effort" in chat_payload and self._is_unsupported_param_400(status, body, "reasoning_effort"):
+            chat_payload.pop("reasoning_effort", None)
+            status, body, raw = safe_http_json(
+                "POST", base_url, "/v1/chat/completions", headers=headers, body=chat_payload, timeout_sec=eff_timeout
+            )
+        if status != 200:
+            classify_error(f"HTTP {status} {raw[:300]}", self.provider_id, http_status=status)
+        text = self._extract_chat_text(body)
+        if not text:
+            classify_error("empty chat completions payload", self.provider_id)
+        actual = str((body or {}).get("model") or model)
+        return actual, text

@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "default_leader": "cli",
+  "allow_paid_fallback": true,
+  "hud": {
+    "enabled": true,
+    "auto_launch": true,
+    "host": "127.0.0.1",
+    "port": 4299,
+    "overlay_mode": "auto",
+    "auto_collapse_sec": 15,
+    "language": "zh-CN"
+  },
+  "providers": [
+    {
+      "id": "anthropic",
+      "kind": "anthropic_compat",
+      "display_name": "Anthropic / Claude Relay",
+      "family": "claude",
+      "auth_mode": "api_key",
+      "base_url": "https://api.anthropic.com",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "wire_api": "messages",
+      "default_model": "claude-sonnet-4-5",
+      "enabled": true,
+      "priority": 10
+    },
+    {
+      "id": "gemini",
+      "kind": "gemini_api",
+      "display_name": "Google Gemini REST API",
+      "family": "gemini",
+      "auth_mode": "api_key",
+      "base_url": "https://generativelanguage.googleapis.com",
+      "api_key_env": "GEMINI_API_KEY",
+      "wire_api": "generate_content",
+      "default_model": "gemini-2.5-pro",
+      "enabled": true,
+      "priority": 15
+    }
+  ]
+}

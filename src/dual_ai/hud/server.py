@@ -1,0 +1,468 @@
+"""Secure localhost-only (127.0.0.1) HTTP + SSE server driving the Dual AI Swarm HUD.
+
+Security invariants:
+- Binds strictly to 127.0.0.1 (never 0.0.0.0).
+- Validates Host and Origin headers on every request (prevents DNS rebinding & CSRF).
+- Never emits wildcard CORS (`Access-Control-Allow-Origin: *`).
+- Requires random per-session `X-DualAI-Token` on all mutating routes.
+"""
+from __future__ import annotations
+
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import queue
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
+
+from dual_ai.config import bind_http_provider, get_hud_state_path, load_config, save_config
+from dual_ai.events import list_run_history, load_run_events
+from dual_ai.security import (
+    SecurityError,
+    generate_session_token,
+    is_safe_local_host,
+    is_safe_local_origin,
+    redact_obj,
+    validate_endpoint,
+)
+from dual_ai.types import ProviderConfig
+
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class HudBroker:
+    """In-memory event store and SSE fan-out broker for the local HUD daemon."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_window_cmd: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
+        self.token = token
+        self.on_event = on_event
+        self.on_window_cmd = on_window_cmd
+        self._lock = threading.Lock()
+        self._subscribers: set[queue.Queue[dict[str, Any]]] = set()
+        self._active_run_id: str | None = None
+        self._active_events: list[dict[str, Any]] = []
+        self._status_cache: dict[str, Any] | None = None
+        self._status_ts: float = 0.0
+
+    def subscribe(self) -> queue.Queue[dict[str, Any]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def publish(self, raw_event: dict[str, Any]) -> dict[str, Any]:
+        event = redact_obj(raw_event)
+        with self._lock:
+            run_id = str(event.get("run_id") or "")
+            if event.get("type") == "run.started" or (run_id and run_id != self._active_run_id):
+                self._active_run_id = run_id
+                self._active_events = [event]
+            else:
+                self._active_events.append(event)
+                if len(self._active_events) > 200:
+                    self._active_events = self._active_events[-200:]
+            subs = list(self._subscribers)
+
+        for q in subs:
+            try:
+                q.put_nowait(event)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(event)
+                except Exception:
+                    pass
+
+        if self.on_event is not None:
+            try:
+                self.on_event(event)
+            except Exception:
+                pass
+        return event
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active_run_id": self._active_run_id,
+                "events": list(self._active_events),
+                "history": list_run_history(limit=25),
+            }
+
+    def get_status(self, *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if not force and self._status_cache is not None and (now - self._status_ts) < 25.0:
+                return self._status_cache
+        from dual_ai.orchestrator import DualAIOrchestrator
+
+        cfg = load_config()
+        report = DualAIOrchestrator(cfg).build_status_report(leader=str(cfg.get("default_leader") or "cli"))
+        with self._lock:
+            self._status_cache = report
+            self._status_ts = time.monotonic()
+        return report
+
+    def invalidate_status(self) -> None:
+        with self._lock:
+            self._status_cache = None
+            self._status_ts = 0.0
+
+
+def _make_handler(broker: HudBroker, html_template: str):
+    class HudRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # Silence default stderr spam (critical when embedded or alongside MCP)
+            return
+
+        def _extract_token(self, query_str: str = "") -> str:
+            hdr_tok = self.headers.get("X-DualAI-Token", "").strip()
+            if hdr_tok:
+                return hdr_tok
+            if query_str:
+                qs = parse_qs(query_str, keep_blank_values=False)
+                vals = qs.get("token")
+                if vals:
+                    return str(vals[0]).strip()
+            return ""
+
+        def _check_local_security(self, *, require_token: bool = False, query_str: str = "") -> bool:
+            if not is_safe_local_host(self.headers.get("Host", "")):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden_host"}, close=True)
+                return False
+            if not is_safe_local_origin(self.headers.get("Origin", "")):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden_origin"}, close=True)
+                return False
+            if require_token:
+                tok = self._extract_token(query_str)
+                if not tok or tok != broker.token:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_session_token"}, close=True)
+                    return False
+            return True
+
+        def _send_json(self, status: int, payload: Any, *, close: bool = False) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json_body(self, max_bytes: int = 1024 * 1024) -> dict[str, Any]:
+            if self.headers.get("Transfer-Encoding"):
+                raise ValueError("transfer_encoding_not_supported")
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) != 1 or not str(cl_headers[0]).strip().isdigit():
+                raise ValueError("invalid_content_length")
+            length = int(str(cl_headers[0]).strip())
+            if length <= 0 or length > max_bytes:
+                raise ValueError("content_length_out_of_bounds")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("incomplete_request_body")
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("json_object_required")
+            return data
+
+        def do_GET(self) -> None:
+            parsed = urlsplit(self.path)
+            path = parsed.path
+
+            if path == "/api/health":
+                if not self._check_local_security(require_token=False):
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            # All HUD pages, SSE streams, history, status & config require the session token!
+            if not self._check_local_security(require_token=True, query_str=parsed.query):
+                return
+
+            if path in ("/", "/index.html"):
+                body = html_template.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/api/snapshot":
+                self._send_json(HTTPStatus.OK, broker.snapshot())
+                return
+
+            if path == "/api/status":
+                force = "refresh=1" in (parsed.query or "")
+                try:
+                    self._send_json(HTTPStatus.OK, broker.get_status(force=force))
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
+            if path == "/api/history":
+                self._send_json(HTTPStatus.OK, {"runs": list_run_history(limit=30)})
+                return
+
+            if path.startswith("/api/history/"):
+                run_id = path.split("/api/history/", 1)[1].strip("/")
+                self._send_json(HTTPStatus.OK, {"run_id": run_id, "events": load_run_events(run_id)})
+                return
+
+            if path == "/api/config":
+                cfg = load_config()
+                safe = {
+                    "default_leader": cfg.get("default_leader"),
+                    "allow_paid_fallback": cfg.get("allow_paid_fallback"),
+                    "hud": cfg.get("hud"),
+                    "providers": [p.to_dict() for p in (cfg.get("providers") or [])],
+                    "source": cfg.get("source"),
+                }
+                self._send_json(HTTPStatus.OK, redact_obj(safe))
+                return
+
+            if path == "/events":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                q = broker.subscribe()
+                try:
+                    init_frame = f"event: snapshot\ndata: {json.dumps(broker.snapshot(), ensure_ascii=False)}\n\n"
+                    self.wfile.write(init_frame.encode("utf-8"))
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            ev = q.get(timeout=15.0)
+                            frame = f"event: run_event\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                            self.wfile.write(frame.encode("utf-8"))
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    broker.unsubscribe(q)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+
+        def do_POST(self) -> None:
+            if not self._check_local_security(require_token=True):
+                return
+            path = urlsplit(self.path).path
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, close=True)
+                return
+
+            if path == "/api/event":
+                ev = broker.publish(body)
+                self._send_json(HTTPStatus.OK, {"ok": True, "seq": ev.get("seq")})
+                return
+
+            if path == "/api/window/command":
+                action = str(body.get("action") or "").strip()
+                if broker.on_window_cmd is not None:
+                    res = broker.on_window_cmd(action, body)
+                    self._send_json(HTTPStatus.OK, {"ok": True, **(res or {})})
+                else:
+                    self._send_json(HTTPStatus.OK, {"ok": True, "noop": True})
+                return
+
+            if path == "/api/providers":
+                try:
+                    pid = str(body.get("id") or "").strip()
+                    kind = str(body.get("kind") or "").strip()
+                    if not pid or not kind:
+                        raise ValueError("id 和 kind 不能为空。")
+                    base_url = str(body.get("base_url") or "").strip()
+                    if kind in ("openai_compat", "anthropic_compat", "gemini_api"):
+                        validate_endpoint(base_url, allow_path=True)
+                    new_prov = ProviderConfig(
+                        id=pid,
+                        kind=kind,
+                        display_name=str(body.get("display_name") or pid).strip(),
+                        family=str(body.get("family") or "custom").strip(),
+                        auth_mode=str(body.get("auth_mode") or ("api_key" if body.get("api_key_env") else "local_gateway")),
+                        base_url=base_url,
+                        api_key_env=str(body.get("api_key_env") or "").strip(),
+                        wire_api=str(body.get("wire_api") or "chat_completions").strip(),
+                        default_model=str(body.get("default_model") or "").strip(),
+                        usage_path=str(body.get("usage_path") or "").strip(),
+                        enabled=bool(body.get("enabled", True)),
+                    )
+                    cfg = load_config()
+                    provs: list[ProviderConfig] = [p for p in (cfg.get("providers") or []) if p.id != pid]
+                    provs.append(new_prov)
+                    cfg["providers"] = provs
+                    save_config(cfg)
+                    fp = bind_http_provider(new_prov) if base_url else None
+                    broker.invalidate_status()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "provider_id": pid, "fingerprint": fp[:12] if fp else None})
+                except (ValueError, SecurityError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/dispatch":
+                brief = str(body.get("brief") or "").strip()
+                workflow = str(body.get("workflow") or "consult").strip().lower()
+                mode = str(body.get("mode") or "auto").strip().lower()
+                target = str(body.get("target") or "").strip() or None
+                effort = str(body.get("effort") or "").strip() or None
+                if not brief:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请输入任务描述。"})
+                    return
+
+                def _run_bg() -> None:
+                    from dual_ai.orchestrator import DualAIOrchestrator
+
+                    orch = DualAIOrchestrator(load_config())
+                    try:
+                        if workflow == "debate":
+                            orch.debate(brief, leader="hud", requested_effort=effort, emit_hud=True)
+                        elif workflow == "swarm":
+                            orch.swarm(brief, leader="hud", requested_effort=effort, emit_hud=True)
+                        else:
+                            orch.consult(brief, mode=mode, leader="hud", target=target, requested_effort=effort, emit_hud=True)
+                    except Exception as exc:
+                        broker.publish(
+                            {
+                                "run_id": f"err_{int(time.time())}",
+                                "seq": 1,
+                                "ts": time.time(),
+                                "elapsed_sec": 0.0,
+                                "type": "run.error",
+                                "phase": "verify",
+                                "node": "hub",
+                                "summary": str(exc),
+                                "files": [],
+                                "payload": {},
+                            }
+                        )
+
+                threading.Thread(target=_run_bg, name="HudDispatchWorker", daemon=True).start()
+                self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "dispatched": True})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+
+    return HudRequestHandler
+
+
+class HudServer:
+    """Manages the localhost HTTP/SSE daemon lifecycle and ~/.dual-ai/hud.state.json."""
+
+    def __init__(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 4299,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_window_cmd: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
+        if host not in ("127.0.0.1", "localhost"):
+            raise SecurityError("HUD 服务仅允许绑定本机回环地址 127.0.0.1。")
+        self.host = host
+        self.port = int(port)
+        self.token = generate_session_token()
+        self.broker = HudBroker(token=self.token, on_event=on_event, on_window_cmd=on_window_cmd)
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    @property
+    def tokenized_url(self) -> str:
+        return f"{self.url}/?token={self.token}"
+
+    def _load_html(self) -> str:
+        html_path = STATIC_DIR / "index.html"
+        return html_path.read_text(encoding="utf-8")
+
+    def _write_state(self) -> None:
+        state_path = get_hud_state_path()
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "host": self.host,
+            "port": self.port,
+            "pid": os.getpid(),
+            "token": self.token,
+            "started_at": time.time(),
+        }
+        state_path.write_text(json.dumps(payload, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+        try:
+            if os.name != "nt":
+                os.chmod(state_path, 0o600)
+        except OSError:
+            pass
+
+    def _clear_state(self) -> None:
+        state_path = get_hud_state_path()
+        try:
+            if state_path.is_file():
+                data = json.loads(state_path.read_text(encoding="utf-8"))
+                if data.get("pid") == os.getpid():
+                    state_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def start(self) -> HudServer:
+        handler_cls = _make_handler(self.broker, self._load_html())
+        self._httpd = ThreadingHTTPServer((self.host, self.port), handler_cls)
+        self._httpd.daemon_threads = True
+        self.port = int(self._httpd.server_address[1])
+        self._write_state()
+        self._thread = threading.Thread(target=self._httpd.serve_forever, name="DualAIHudHTTP", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            except Exception:
+                pass
+            self._httpd = None
+        self._clear_state()
+
+
+def start_hud_server(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 4299,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_window_cmd: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+) -> HudServer:
+    return HudServer(host=host, port=port, on_event=on_event, on_window_cmd=on_window_cmd).start()

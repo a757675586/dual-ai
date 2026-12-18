@@ -1,0 +1,256 @@
+"""Unified CLI entrypoint for Dual AI Swarm (backwards-compatible with consult.py)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import Any
+
+from dual_ai import __version__
+from dual_ai.config import (
+    bind_http_provider,
+    build_config_from_preset,
+    load_config,
+    save_config,
+)
+from dual_ai.discovery import ALIAS_FAMILY
+from dual_ai.installer import ALL_TARGETS, install_hosts, uninstall_hosts
+from dual_ai.orchestrator import DualAIOrchestrator
+from dual_ai.router import ROUTES
+from dual_ai.types import EFFORT_LEVELS
+
+
+KNOWN_ALIASES = (*sorted(ALIAS_FAMILY.keys()), "codex")
+WORKFLOW_MODES = ("auto", "status", "debate", "swarm", *ROUTES.keys())
+MANAGEMENT_COMMANDS = ("init", "bind", "hud", "install", "uninstall", "mcp", "models")
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, ensure_ascii=False))
+
+
+def _handle_init(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="dual-ai init", description="初始化 Dual AI Swarm 配置文件。")
+    parser.add_argument(
+        "--preset",
+        choices=("auto", "cli", "openai-relay", "anthropic-relay", "ollama"),
+        default="auto",
+        help="快速预设（auto 自动检测本机 CLI 与 API Key）",
+    )
+    parser.add_argument("--provider-id", default="", help="自定义渠道 ID")
+    parser.add_argument("--base-url", default="", help="中转站 / 本地服务地址（HTTPS 或 127.0.0.1）")
+    parser.add_argument("--api-key-env", default="", help="API Key 环境变量名（不存明文密钥）")
+    parser.add_argument("--wire-api", choices=("chat_completions", "responses", "messages"), default="")
+    parser.add_argument("--default-model", default="", help="兜底默认模型（可选，默认自动发现）")
+    parser.add_argument("--overlay", choices=("auto", "pywebview", "app_window", "browser", "off"), default="auto")
+    opts = parser.parse_args(argv)
+
+    cfg = build_config_from_preset(
+        opts.preset,
+        base_url=opts.base_url,
+        api_key_env=opts.api_key_env,
+        default_model=opts.default_model,
+        provider_id=opts.provider_id,
+        wire_api=opts.wire_api,
+    )
+    cfg["hud"]["overlay_mode"] = opts.overlay
+    saved_path = save_config(cfg)
+    bound: dict[str, str] = {}
+    for prov in cfg["providers"]:
+        if prov.base_url:
+            bound[prov.id] = bind_http_provider(prov)[:12]
+    _print_json(
+        {
+            "ok": True,
+            "config_path": str(saved_path),
+            "preset": opts.preset,
+            "providers": [p.id for p in cfg["providers"]],
+            "bound_fingerprints": bound,
+            "hud": cfg["hud"],
+        }
+    )
+    return 0
+
+
+def _handle_bind(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="dual-ai bind", description="为配置中的 HTTP 中转站渠道写入安全指纹绑定。")
+    parser.add_argument("provider_id", nargs="?", default="", help="渠道 ID（留空则绑定全部配置了 base_url 的 HTTP 渠道）")
+    opts = parser.parse_args(argv)
+    cfg = load_config()
+    bound: dict[str, str] = {}
+    for prov in cfg.get("providers") or []:
+        if opts.provider_id and prov.id != opts.provider_id:
+            continue
+        if prov.base_url:
+            bound[prov.id] = bind_http_provider(prov)[:12]
+    if opts.provider_id and opts.provider_id not in bound:
+        _print_json({"ok": False, "error": f"未找到可绑定的 HTTP 渠道：{opts.provider_id}"})
+        return 1
+    _print_json({"ok": True, "bound_fingerprints": bound})
+    return 0
+
+
+def _handle_hud(argv: list[str]) -> int:
+    from dual_ai.hud.overlay import main as hud_main
+
+    hud_main(argv)
+    return 0
+
+
+def _handle_install(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="dual-ai install", description="将 Dual AI 技能与 MCP 配置安全安装到各宿主工具。")
+    parser.add_argument(
+        "--targets",
+        default=",".join(ALL_TARGETS),
+        help=f"逗号分隔的安装目标（默认全部：{','.join(ALL_TARGETS)}）",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="仅预览变更清单，不写入文件")
+    opts = parser.parse_args(argv)
+    targets = [t.strip().lower() for t in opts.targets.split(",") if t.strip()]
+    res = install_hosts(targets, dry_run=opts.dry_run)
+    _print_json(res)
+    return 0
+
+
+def _handle_uninstall(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="dual-ai uninstall", description="卸载或回滚 Dual AI 安装的宿主配置。")
+    parser.add_argument("--no-rollback", action="store_true", help="仅删除安装文件，不恢复备份")
+    opts = parser.parse_args(argv)
+    res = uninstall_hosts(rollback=not opts.no_rollback)
+    _print_json(res)
+    return 0 if res.get("ok") else 1
+
+
+def _handle_models(argv: list[str]) -> int:
+    orch = DualAIOrchestrator(load_config())
+    report = orch.build_status_report(leader="cli")
+    _print_json(
+        {
+            "provider_count": report["provider_count"],
+            "model_count": report["model_count"],
+            "providers": report["providers"],
+            "notices": report["notices"],
+        }
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
+    if os.environ.get("DUAL_AI_WORKER"):
+        sys.exit("协作者不能递归分配任务。")
+
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] in ("-V", "--version"):
+        print(f"dual-ai-swarm {__version__}")
+        return
+
+    if args and args[0] in MANAGEMENT_COMMANDS:
+        sub = args[0]
+        rest = args[1:]
+        if sub == "init":
+            sys.exit(_handle_init(rest))
+        if sub == "bind":
+            sys.exit(_handle_bind(rest))
+        if sub == "hud":
+            sys.exit(_handle_hud(rest))
+        if sub == "install":
+            sys.exit(_handle_install(rest))
+        if sub == "uninstall":
+            sys.exit(_handle_uninstall(rest))
+        if sub == "models":
+            sys.exit(_handle_models(rest))
+        if sub == "mcp":
+            from dual_ai.mcp_server import serve_mcp_stdio
+
+            serve_mcp_stdio()
+            return
+
+    parser = argparse.ArgumentParser(
+        prog="dual-ai",
+        description="Dual AI Swarm — 开源多模型智能协作与实时置顶星图 HUD（支持 CLI / 中转站 / 账号授权 / MCP）。",
+    )
+    parser.add_argument(
+        "mode",
+        nargs="?",
+        default="auto",
+        help="任务模式 (status|auto|ask|extract|research|architecture|build|debug|review|verify|write|debate|swarm) 或协作者别名，亦支持子命令 init|hud|install|uninstall|mcp|models",
+    )
+    parser.add_argument("--model", help="指定协作者别名、家族或自定义渠道 ID（如 codex|gemini|claude|neon|carbon|opus|ollama）")
+    parser.add_argument("--exact-model", help="显式指定已发现的具体模型 ID（如 gpt-6.3-astra / gemini-4-neon-xhigh）")
+    parser.add_argument("--effort", choices=EFFORT_LEVELS, help="显式覆盖自动思考强度")
+    parser.add_argument("--current", help="当前负责人别名（用于排除自审）")
+    parser.add_argument("--leader", default=default_leader, help="当前调用入口名称（antigravity|codex|claude|gemini|cli）")
+    parser.add_argument("--exclude", action="append", default=[], help="排除指定协作者（可重复）")
+    parser.add_argument("--file", action="append", default=[], help="附加项目内相对路径 UTF-8 文件（可重复，总计 ≤512 KiB）")
+    parser.add_argument("--max-members", type=int, default=3, help="debate 模式最多并行家族数")
+    parser.add_argument("--dry-run", action="store_true", help="仅预览路由、型号与思考强度，不发送正文")
+    parser.add_argument("--allow-paid", action="store_true", help="本次允许自动回退到已授权的付费 API 渠道")
+    parser.add_argument("--no-hud", action="store_true", help="本次调用不推送/拉起悬浮窗 HUD")
+    opts = parser.parse_args(args)
+
+    cfg = load_config()
+    if opts.allow_paid:
+        cfg["allow_paid_fallback"] = True
+    orch = DualAIOrchestrator(cfg)
+
+    try:
+        mode = opts.mode
+        target = opts.model
+        if mode == "status":
+            _print_json(orch.build_status_report(leader=opts.leader))
+            return
+
+        brief = sys.stdin.read().strip()
+        if mode == "debate":
+            report = orch.debate(
+                brief,
+                leader=opts.leader,
+                current=opts.current,
+                excluded=opts.exclude,
+                file_names=opts.file,
+                requested_effort=opts.effort,
+                max_members=opts.max_members,
+                dry_run=opts.dry_run,
+                emit_hud=not opts.no_hud,
+            )
+        elif mode == "swarm":
+            report = orch.swarm(
+                brief,
+                leader=opts.leader,
+                current=opts.current,
+                excluded=opts.exclude,
+                file_names=opts.file,
+                requested_effort=opts.effort,
+                dry_run=opts.dry_run,
+                emit_hud=not opts.no_hud,
+            )
+        else:
+            if mode not in ROUTES and mode != "auto":
+                # Treat positional token as collaborator alias / provider id (backwards-compatible!)
+                if target and target != mode:
+                    raise ValueError("请只指定一个协作者。")
+                target, mode = mode, "auto"
+            report = orch.consult(
+                brief,
+                mode=mode,
+                leader=opts.leader,
+                current=opts.current,
+                target=target,
+                excluded=opts.exclude,
+                file_names=opts.file,
+                requested_effort=opts.effort,
+                exact_model=opts.exact_model,
+                dry_run=opts.dry_run,
+                emit_hud=not opts.no_hud,
+            )
+    except Exception as exc:
+        sys.exit(str(exc))
+
+    _print_json(report)
+    if report.get("error"):
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "default_leader": "cli",
+  "allow_paid_fallback": false,
+  "hud": {
+    "enabled": true,
+    "auto_launch": true,
+    "host": "127.0.0.1",
+    "port": 4299,
+    "overlay_mode": "auto",
+    "auto_collapse_sec": 15,
+    "language": "zh-CN"
+  },
+  "providers": [
+    {
+      "id": "codex",
+      "kind": "codex_cli",
+      "display_name": "Codex CLI (ChatGPT OAuth / Custom Relay)",
+      "family": "codex",
+      "auth_mode": "auto",
+      "enabled": true,
+      "priority": 10
+    },
+    {
+      "id": "antigravity",
+      "kind": "antigravity_cli",
+      "display_name": "Antigravity CLI (Google / Claude OAuth)",
+      "family": "gemini",
+      "auth_mode": "oauth",
+      "enabled": true,
+      "priority": 10
+    },
+    {
+      "id": "claude-cli",
+      "kind": "claude_cli",
+      "display_name": "Claude Code CLI (Pro / Max OAuth)",
+      "family": "claude",
+      "auth_mode": "oauth",
+      "enabled": true,
+      "priority": 20
+    },
+    {
+      "id": "gemini-cli",
+      "kind": "gemini_cli",
+      "display_name": "Gemini CLI (Google OAuth)",
+      "family": "gemini",
+      "auth_mode": "oauth",
+      "enabled": true,
+      "priority": 25
+    }
+  ]
+}

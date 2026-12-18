@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "dual-ai": {
+      "command": "dual-ai",
+      "args": ["mcp"]
+    }
+  }
+}
