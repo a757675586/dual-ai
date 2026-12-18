@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import tempfile
@@ -15,6 +16,7 @@ from typing import Any
 
 from dual_ai.security import SecurityError, build_safe_env, redact_secrets, validate_endpoint
 from dual_ai.types import ProviderConfig, ProviderStatus
+from dual_ai.vault import load_secret
 
 
 class ProviderUnavailable(RuntimeError):
@@ -159,8 +161,8 @@ def safe_http_json(
     port = parsed.port
     base_path = parsed.path.rstrip("/")
     rel_path = path if path.startswith("/") else f"/{path}"
-    # Avoid duplicating /v1 if base_url already ends with /v1 and rel_path starts with /v1/
-    if base_path.endswith("/v1") and (rel_path == "/v1" or rel_path.startswith("/v1/")):
+    # Avoid duplicating version prefix (e.g. /v1, /v4, /api/v3) when rel_path starts with /v1/
+    if re.search(r"/v\d+$", base_path) and (rel_path == "/v1" or rel_path.startswith("/v1/")):
         full_path = base_path + rel_path[3:]
     elif base_path.endswith("/v1beta") and rel_path.startswith("/v1beta/"):
         full_path = base_path + rel_path[7:]
@@ -197,11 +199,50 @@ def safe_http_json(
         conn.close()
 
 
+def resolve_provider_api_key(
+    config: ProviderConfig,
+    *,
+    default_env: str = "",
+    transient_key: str = "",
+    required: bool = True,
+) -> str:
+    """Resolve an API key from transient probe input, OS Vault, or environment variable."""
+    if transient_key.strip():
+        return transient_key.strip()
+    if config.secret_ref.startswith("vault:"):
+        stored = load_secret(config.id)
+        if stored:
+            return stored.strip()
+        if not config.api_key_env:
+            if required:
+                raise ProviderUnavailable(f"渠道 {config.id} 的安全密钥库凭据缺失，请重新录入 API Key。")
+            return ""
+    env_name = config.api_key_env or default_env
+    if env_name:
+        key = os.environ.get(env_name, "").strip()
+        if key:
+            return key
+        if required:
+            raise ProviderUnavailable(f"缺少环境变量 {env_name}。")
+        return ""
+    if required and config.auth_mode not in ("local_gateway", "oauth", "auto"):
+        raise ProviderUnavailable(f"渠道 {config.id} 未配置 API Key 或环境变量。")
+    return ""
+
+
 class ProviderAdapter(ABC):
     """Unified read-only adapter contract for CLI, OAuth subscription, and HTTP API relays."""
 
-    def __init__(self, config: ProviderConfig) -> None:
+    def __init__(
+        self,
+        config: ProviderConfig,
+        *,
+        verify_binding: bool = True,
+        transient_api_key: str = "",
+    ) -> None:
         self.config = config
+        self._verify_binding = verify_binding
+        self._transient_api_key = str(transient_api_key or "").strip()
 
     @property
     def provider_id(self) -> str:

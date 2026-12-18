@@ -34,6 +34,7 @@ dual-ai-hud = "dual_ai.hud.overlay:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"dual_ai" = ["assets/*"]
 "dual_ai.hud" = ["static/*"]
 
 [tool.pytest.ini_options]

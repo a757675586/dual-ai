@@ -1,7 +1,7 @@
 """Google Gemini REST API adapter (`/v1beta/models` via header auth, never query-string keys)."""
 from __future__ import annotations
 
-import os
+import time
 from typing import Any
 
 from dual_ai.config import get_bindings_dir, provider_binding_settings
@@ -11,6 +11,7 @@ from dual_ai.providers.base import (
     ProviderUnavailable,
     classify_error,
     effort_timeout,
+    resolve_provider_api_key,
     safe_http_json,
 )
 from dual_ai.security import LOCAL_HOSTS, SecurityError, validate_endpoint, verify_provider_binding
@@ -32,23 +33,26 @@ class GeminiAPIAdapter(ProviderAdapter):
     def _verify_channel(self) -> str:
         try:
             parsed = validate_endpoint(self.config.base_url, allow_path=True)
-            is_local = (parsed.hostname or "").lower() in LOCAL_HOSTS
-            binding_file = get_bindings_dir() / f"{self.provider_id}.sha256"
-            verify_provider_binding(
-                binding_file,
-                self.provider_id,
-                provider_binding_settings(self.config),
-                require_binding=not is_local,
-            )
+            if self._verify_binding:
+                is_local = (parsed.hostname or "").lower() in LOCAL_HOSTS
+                binding_file = get_bindings_dir() / f"{self.provider_id}.sha256"
+                verify_provider_binding(
+                    binding_file,
+                    self.provider_id,
+                    provider_binding_settings(self.config),
+                    require_binding=not is_local,
+                )
         except SecurityError as exc:
             raise ProviderUnavailable(str(exc)) from None
         return self.config.base_url.rstrip("/")
 
     def _headers(self) -> dict[str, str]:
-        env_name = self.config.api_key_env or "GEMINI_API_KEY"
-        key = os.environ.get(env_name, "").strip()
-        if not key:
-            raise ProviderUnavailable(f"缺少环境变量 {env_name}。")
+        key = resolve_provider_api_key(
+            self.config,
+            default_env="GEMINI_API_KEY",
+            transient_key=self._transient_api_key,
+            required=True,
+        )
         # Strictly send key in HTTP header, NEVER in URL query params!
         headers = {"x-goog-api-key": key}
         headers.update(self.config.extra_headers or {})
@@ -81,10 +85,12 @@ class GeminiAPIAdapter(ProviderAdapter):
             return None
 
     def check_status(self) -> ProviderStatus:
+        t0 = time.monotonic()
         try:
             base_url = self._verify_channel()
             headers = self._headers()
             live_ids = self._fetch_models(base_url, headers)
+            latency_ms = int((time.monotonic() - t0) * 1000)
             caps, flagship, fast, large_ctx, source = build_ranked_catalog(
                 live_ids,
                 provider_id=self.provider_id,
@@ -98,7 +104,8 @@ class GeminiAPIAdapter(ProviderAdapter):
                 kind=self.config.kind,
                 display_name=self.config.display_name or "Gemini REST API",
                 available=bool(caps),
-                auth_mode="api_key",
+                auth_mode=self.config.auth_mode or "api_key",
+                latency_ms=latency_ms,
                 discovery_source=source,
                 models=caps,
                 flagship=flagship,
@@ -111,6 +118,7 @@ class GeminiAPIAdapter(ProviderAdapter):
                 kind=self.config.kind,
                 display_name=self.config.display_name or "Gemini REST API",
                 available=False,
+                latency_ms=int((time.monotonic() - t0) * 1000),
                 error=str(exc),
                 notices=[str(exc)],
             )

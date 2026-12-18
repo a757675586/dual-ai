@@ -1,9 +1,9 @@
 mod autostart;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,20 +49,94 @@ fn live_events_file() -> PathBuf {
     dual_ai_home().join("events").join("live.jsonl")
 }
 
+fn current_run_file() -> PathBuf {
+    dual_ai_home().join("events").join("current_run.json")
+}
+
 fn history_dir() -> PathBuf {
     dual_ai_home().join("history")
 }
 
-fn read_jsonl_file(path: &PathBuf, limit: usize) -> Vec<Value> {
-    let Ok(text) = fs::read_to_string(path) else {
+fn safe_run_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect()
+}
+
+fn read_jsonl_file(path: &PathBuf, limit: Option<usize>) -> Vec<Value> {
+    let Ok(file) = fs::File::open(path) else {
         return Vec::new();
     };
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = lines.len().saturating_sub(limit);
-    lines[start..]
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            out.push(v);
+        }
+    }
+    if let Some(lim) = limit {
+        if lim > 0 && out.len() > lim {
+            let head = if out[0].get("type").and_then(|v| v.as_str()) == Some("run.started") {
+                Some(out[0].clone())
+            } else {
+                None
+            };
+            let start = out.len().saturating_sub(lim);
+            let mut sliced = out[start..].to_vec();
+            if let Some(h) = head {
+                if sliced.first().and_then(|v| v.get("seq")) != h.get("seq") {
+                    sliced[0] = h;
+                }
+            }
+            return sliced;
+        }
+    }
+    out
+}
+
+fn read_current_pointer() -> Option<(u64, String)> {
+    let text = fs::read_to_string(current_run_file()).ok()?;
+    let v = serde_json::from_str::<Value>(&text).ok()?;
+    let run_id = v.get("run_id").and_then(|x| x.as_str())?.trim().to_string();
+    if run_id.is_empty() {
+        return None;
+    }
+    let gen = v.get("generation").and_then(|x| x.as_u64()).unwrap_or(0);
+    Some((gen, run_id))
+}
+
+fn read_active_run_events() -> (u64, String, Vec<Value>) {
+    if let Some((gen, run_id)) = read_current_pointer() {
+        let safe_id = safe_run_id(&run_id);
+        if !safe_id.is_empty() {
+            let hist = history_dir().join(format!("{safe_id}.jsonl"));
+            if hist.is_file() {
+                let evs = read_jsonl_file(&hist, None);
+                return (gen, run_id, evs);
+            }
+        }
+    }
+    let raw = read_jsonl_file(&live_events_file(), None);
+    if raw.is_empty() {
+        return (0, String::new(), Vec::new());
+    }
+    let latest_id = raw
         .iter()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect()
+        .rev()
+        .find(|ev| ev.get("type").and_then(|v| v.as_str()) == Some("run.started"))
+        .and_then(|ev| ev.get("run_id").and_then(|v| v.as_str()))
+        .or_else(|| raw.last().and_then(|ev| ev.get("run_id").and_then(|v| v.as_str())))
+        .unwrap_or("")
+        .to_string();
+    let filtered: Vec<Value> = raw
+        .into_iter()
+        .filter(|ev| latest_id.is_empty() || ev.get("run_id").and_then(|v| v.as_str()) == Some(latest_id.as_str()))
+        .collect();
+    (0, latest_id, filtered)
 }
 
 fn list_history_summaries(limit: usize) -> Vec<Value> {
@@ -86,12 +160,33 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
 
     let mut out = Vec::new();
     for (_, path) in files {
-        let evs = read_jsonl_file(&path, 500);
-        if evs.is_empty() {
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let reader = BufReader::new(file);
+        let mut first_line = String::new();
+        let mut last_line = String::new();
+        let mut count: usize = 0;
+        for ln in reader.lines().map_while(Result::ok) {
+            let t = ln.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if first_line.is_empty() {
+                first_line = t.to_string();
+            }
+            last_line = t.to_string();
+            count += 1;
+        }
+        if first_line.is_empty() {
             continue;
         }
-        let first = &evs[0];
-        let last = &evs[evs.len() - 1];
+        let Ok(first) = serde_json::from_str::<Value>(&first_line) else {
+            continue;
+        };
+        let Ok(last) = serde_json::from_str::<Value>(&last_line) else {
+            continue;
+        };
         let payload = first.get("payload").and_then(|v| v.as_object());
         let run_id = first
             .get("run_id")
@@ -103,6 +198,12 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
                     .unwrap_or("")
                     .to_string()
             });
+        let last_type = last.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let status = match last_type {
+            "run.error" => "error",
+            "run.completed" => "completed",
+            _ => "running",
+        };
         out.push(json!({
             "run_id": run_id,
             "ts": first.get("ts"),
@@ -110,8 +211,8 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
             "mode": payload.and_then(|p| p.get("mode")).and_then(|v| v.as_str()).unwrap_or("consult"),
             "leader": payload.and_then(|p| p.get("leader")).and_then(|v| v.as_str()).unwrap_or("cli"),
             "brief": payload.and_then(|p| p.get("brief")).and_then(|v| v.as_str()).unwrap_or("").chars().take(120).collect::<String>(),
-            "status": if last.get("type").and_then(|v| v.as_str()) == Some("run.error") { "error" } else { "completed" },
-            "event_count": evs.len(),
+            "status": status,
+            "event_count": count,
         }));
     }
     out
@@ -179,8 +280,13 @@ fn apply_collapse(app: &AppHandle) {
     }
 }
 
-fn run_dual_ai_cli(args: &[&str], stdin_payload: Option<&str>) -> Result<String, String> {
-    // Try `dual-ai` console script first, then `python -m dual_ai` / `python3 -m dual_ai`
+struct CliOutput {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_dual_ai_cli_raw(args: &[&str], stdin_payload: Option<&str>) -> Result<CliOutput, String> {
     let candidates: Vec<(&str, Vec<&str>)> = vec![
         ("dual-ai", args.to_vec()),
         ("python", [vec!["-B", "-X", "utf8", "-m", "dual_ai"], args.to_vec()].concat()),
@@ -209,12 +315,11 @@ fn run_dual_ai_cli(args: &[&str], stdin_payload: Option<&str>) -> Result<String,
                     }
                 }
                 let output = child.wait_with_output().map_err(|e| e.to_string())?;
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if output.status.success() || !stdout.is_empty() {
-                    return Ok(stdout);
-                }
-                last_err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(if last_err.is_empty() { "dual-ai 执行失败".into() } else { last_err });
+                return Ok(CliOutput {
+                    code: output.status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                });
             }
             Err(e) => {
                 last_err = e.to_string();
@@ -224,56 +329,75 @@ fn run_dual_ai_cli(args: &[&str], stdin_payload: Option<&str>) -> Result<String,
     Err(last_err)
 }
 
+fn run_dual_ai_cli_json(args: &[&str], stdin_payload: Option<&str>, allow_code_2: bool) -> Result<Value, String> {
+    let res = run_dual_ai_cli_raw(args, stdin_payload)?;
+    if res.code == 0 || (allow_code_2 && res.code == 2 && !res.stdout.is_empty()) {
+        return serde_json::from_str::<Value>(&res.stdout)
+            .map_err(|e| format!("JSON 解析失败: {e}"));
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(&res.stdout) {
+        if let Some(err_msg) = v.get("error").and_then(|x| x.as_str()) {
+            return Err(err_msg.to_string());
+        }
+    }
+    if !res.stderr.is_empty() {
+        return Err(res.stderr);
+    }
+    if !res.stdout.is_empty() {
+        return Err(res.stdout);
+    }
+    Err(format!("dual-ai 执行失败 (exit code {})", res.code))
+}
+
 fn spawn_live_event_watcher(app: AppHandle) {
     thread::spawn(move || {
-        let path = live_events_file();
-        let mut last_line_count: usize = read_jsonl_file(&path, 500).len();
-        let mut last_run_id: String = read_jsonl_file(&path, 500)
-            .first()
-            .and_then(|v| v.get("run_id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let (mut last_gen, mut last_run_id, init_evs) = read_active_run_events();
+        let mut last_seq: u64 = init_evs
+            .iter()
+            .filter_map(|e| e.get("seq").and_then(|v| v.as_u64()))
+            .max()
+            .unwrap_or(0);
 
         loop {
             thread::sleep(Duration::from_millis(120));
-            let evs = read_jsonl_file(&path, 500);
+            let (cur_gen, cur_run_id, evs) = read_active_run_events();
             if evs.is_empty() {
-                last_line_count = 0;
                 continue;
             }
-            let cur_run_id = evs
-                .first()
-                .and_then(|v| v.get("run_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let start_idx = if cur_run_id != last_run_id || evs.len() < last_line_count {
+            let new_run = cur_gen != last_gen || cur_run_id != last_run_id;
+            if new_run {
+                last_gen = cur_gen;
                 last_run_id = cur_run_id;
-                0
-            } else if evs.len() > last_line_count {
-                last_line_count
-            } else {
-                continue;
-            };
+                last_seq = 0;
+            }
 
-            for ev in &evs[start_idx..] {
+            let mut max_seen = last_seq;
+            for ev in &evs {
+                let seq = ev.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                if !new_run && seq <= last_seq {
+                    continue;
+                }
                 if ev.get("type").and_then(|v| v.as_str()) == Some("run.started") {
-                    // Auto-wake & expand on the current monitor WITHOUT stealing typing focus!
                     apply_expand(&app, false);
                 }
                 let _ = app.emit("dual-ai-event", ev);
+                if seq > max_seen {
+                    max_seen = seq;
+                }
             }
-            last_line_count = evs.len();
+            if max_seen > last_seq {
+                last_seq = max_seen;
+            }
         }
     });
 }
 
 #[tauri::command]
 fn get_snapshot() -> Value {
+    let (gen, run_id, events) = read_active_run_events();
     json!({
-        "events": read_jsonl_file(&live_events_file(), 200),
+        "active_run": { "generation": gen, "run_id": run_id },
+        "events": events,
         "history": list_history_summaries(30),
         "autostart": autostart::is_enabled(),
     })
@@ -281,25 +405,40 @@ fn get_snapshot() -> Value {
 
 #[tauri::command]
 fn load_run_history(run_id: String) -> Value {
-    let safe_id: String = run_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
+    let safe_id = safe_run_id(&run_id);
     if safe_id.is_empty() {
         return json!({ "run_id": "", "events": [] });
     }
     let path = history_dir().join(format!("{safe_id}.jsonl"));
     json!({
         "run_id": safe_id,
-        "events": read_jsonl_file(&path, 500),
+        "events": read_jsonl_file(&path, None),
     })
 }
 
 #[tauri::command]
 async fn get_status() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let out = run_dual_ai_cli(&["status"], None)?;
-        serde_json::from_str::<Value>(&out).map_err(|e| format!("status JSON 解析失败: {e}"))
+    tauri::async_runtime::spawn_blocking(|| run_dual_ai_cli_json(&["status"], None, false))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_presets() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| run_dual_ai_cli_json(&["provider", "presets"], None, false))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn discover_providers(import_missing: Option<bool>) -> Result<Value, String> {
+    let do_import = import_missing.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut args = vec!["provider", "discover"];
+        if do_import {
+            args.push("--import-missing");
+        }
+        run_dual_ai_cli_json(&args, None, false)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -319,7 +458,7 @@ fn dispatch_run(args: DispatchArgs) -> Result<Value, String> {
         return Err("请输入任务说明".into());
     }
     let workflow = args.workflow.unwrap_or_else(|| "consult".into()).to_lowercase();
-    let allow_paid = args.allow_paid.unwrap_or(true);
+    let allow_paid = args.allow_paid.unwrap_or(false);
 
     thread::spawn(move || {
         let mut cli_args: Vec<&str> = match workflow.as_str() {
@@ -330,47 +469,46 @@ fn dispatch_run(args: DispatchArgs) -> Result<Value, String> {
         if allow_paid {
             cli_args.push("--allow-paid");
         }
-        let _ = run_dual_ai_cli(&cli_args, Some(&brief));
+        let _ = run_dual_ai_cli_raw(&cli_args, Some(&brief));
     });
 
     Ok(json!({ "ok": true, "dispatched": true }))
 }
 
-#[derive(Deserialize, Serialize)]
-struct SaveProviderArgs {
-    id: String,
-    kind: String,
-    base_url: String,
-    api_key_env: String,
-    default_model: Option<String>,
+#[tauri::command]
+async fn save_provider(args: Value) -> Result<Value, String> {
+    let body = serde_json::to_string(&args).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["provider", "upsert"], Some(&body), false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn save_provider(args: SaveProviderArgs) -> Result<Value, String> {
+async fn toggle_provider(id: String, enabled: bool) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let preset = match args.kind.as_str() {
-            "anthropic_compat" => "anthropic-relay",
-            "openai_compat" if args.base_url.contains("11434") => "ollama",
-            _ => "openai-relay",
-        };
-        let mut cli_args = vec![
-            "init",
-            "--preset",
-            preset,
-            "--provider-id",
-            &args.id,
-            "--base-url",
-            &args.base_url,
-            "--api-key-env",
-            &args.api_key_env,
-        ];
-        let dm = args.default_model.unwrap_or_default();
-        if !dm.is_empty() {
-            cli_args.push("--default-model");
-            cli_args.push(&dm);
-        }
-        let out = run_dual_ai_cli(&cli_args, None)?;
-        Ok::<Value, String>(serde_json::from_str::<Value>(&out).unwrap_or_else(|_| json!({ "ok": true, "raw": out })))
+        let en = if enabled { "true" } else { "false" };
+        run_dual_ai_cli_json(&["provider", "toggle", &id, "--enabled", en], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_provider(id: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["provider", "delete", &id], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn test_provider(args: Value) -> Result<Value, String> {
+    let body = serde_json::to_string(&args).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["provider", "test"], Some(&body), true)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -449,7 +587,6 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
 
-            // Build native cross-platform OS system tray menu
             let show_i = MenuItem::with_id(app, "show", "打开星图悬浮窗 (Show Swarm)", true, None::<&str>)?;
             let pill_i = MenuItem::with_id(app, "pill", "折叠为角落胶囊 (Mini Capsule)", true, None::<&str>)?;
             let next_screen_i = MenuItem::with_id(app, "next_screen", "切换到下一显示器 (Next Screen)", true, None::<&str>)?;
@@ -502,7 +639,6 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
-            // Hide to system tray instead of exiting when clicking window close
             if let Some(win) = app.get_webview_window("main") {
                 if let Some(mon) = current_or_primary_monitor(&win) {
                     position_on_monitor(&win, &mon, false);
@@ -523,8 +659,13 @@ pub fn run() {
             get_snapshot,
             load_run_history,
             get_status,
+            get_presets,
+            discover_providers,
             dispatch_run,
             save_provider,
+            toggle_provider,
+            delete_provider,
+            test_provider,
             collapse_to_pill,
             expand_full,
             hide_to_tray,

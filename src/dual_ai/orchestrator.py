@@ -10,6 +10,7 @@ from typing import Any
 
 from dual_ai.config import load_config
 from dual_ai.events import RunEventBus
+from dual_ai.provider_store import describe_provider_credentials
 from dual_ai.providers import ProviderAdapter, ProviderLimitReached, ProviderUnavailable, build_adapters
 from dual_ai.router import (
     ROLE_META,
@@ -19,7 +20,7 @@ from dual_ai.router import (
     select_diverse_debate_panel,
 )
 from dual_ai.security import load_safe_materials, redact_secrets
-from dual_ai.types import ProviderStatus, RouteDecision, WorkerResult
+from dual_ai.types import ModelCapabilities, ProviderConfig, ProviderStatus, RouteDecision, WorkerResult
 
 
 def _build_worker_prompt(
@@ -57,6 +58,26 @@ class DualAIOrchestrator:
         self.config = config or load_config()
         self.adapters = adapters if adapters is not None else build_adapters(self.config.get("providers") or [])
 
+    def _enrich_status(self, st: ProviderStatus) -> ProviderStatus:
+        cfg = next((p for p in (self.config.get("providers") or []) if p.id == st.provider_id), None)
+        if cfg is None and st.provider_id in self.adapters:
+            cfg = self.adapters[st.provider_id].config
+        if cfg is not None:
+            cred = describe_provider_credentials(cfg)
+            st.enabled = bool(cfg.enabled)
+            st.base_url = cfg.base_url
+            st.api_key_env = cfg.api_key_env
+            st.wire_api = cfg.wire_api
+            st.usage_path = cfg.usage_path
+            st.priority = int(cfg.priority)
+            st.allow_paid_fallback = bool(cfg.allow_paid_fallback)
+            st.default_model = cfg.default_model
+            st.family = cfg.family
+            st.has_key = bool(cred["has_key"])
+            st.key_source = str(cred["key_source"])
+            st.key_hint = str(cred["key_hint"])
+        return st
+
     def check_all_status(self, *, provider_filter: set[str] | None = None) -> list[ProviderStatus]:
         selected = {
             pid: adapter
@@ -71,15 +92,17 @@ class DualAIOrchestrator:
             for fut in concurrent.futures.as_completed(futs):
                 pid = futs[fut]
                 try:
-                    results.append(fut.result())
+                    results.append(self._enrich_status(fut.result()))
                 except Exception as exc:
                     results.append(
-                        ProviderStatus(
-                            provider_id=pid,
-                            kind=self.adapters[pid].config.kind,
-                            available=False,
-                            error=redact_secrets(str(exc)),
-                            notices=[redact_secrets(str(exc))],
+                        self._enrich_status(
+                            ProviderStatus(
+                                provider_id=pid,
+                                kind=self.adapters[pid].config.kind,
+                                available=False,
+                                error=redact_secrets(str(exc)),
+                                notices=[redact_secrets(str(exc))],
+                            )
                         )
                     )
         order = {pid: i for i, pid in enumerate(selected.keys())}
@@ -88,13 +111,33 @@ class DualAIOrchestrator:
 
     def build_status_report(self, *, leader: str = "cli") -> dict[str, Any]:
         statuses = self.check_all_status()
+        seen_ids = {st.provider_id for st in statuses}
+        all_statuses = list(statuses)
+        for cfg in self.config.get("providers") or []:
+            if isinstance(cfg, ProviderConfig) and cfg.id not in seen_ids and not cfg.enabled:
+                all_statuses.append(
+                    self._enrich_status(
+                        ProviderStatus(
+                            provider_id=cfg.id,
+                            kind=cfg.kind,
+                            display_name=cfg.display_name or cfg.id,
+                            available=False,
+                            enabled=False,
+                            auth_mode=cfg.auth_mode,
+                            discovery_source="disabled",
+                        )
+                    )
+                )
+
         notices: list[str] = []
+        if self.config.get("config_error"):
+            notices.append(str(self.config["config_error"]))
         available_aliases: set[str] = set()
         google_models: dict[str, Any] = {}
         remaining_percent: dict[str, Any] = {}
         codex_api: dict[str, Any] | None = None
 
-        for st in statuses:
+        for st in all_statuses:
             notices.extend(st.notices)
             if st.available:
                 for cap in st.models:
@@ -125,48 +168,102 @@ class DualAIOrchestrator:
 
         total_models = sum(len(st.models) for st in statuses if st.available)
         active_providers = sum(1 for st in statuses if st.available)
+        roster = self._build_roster_snapshot(all_statuses)
         report: dict[str, Any] = {
             "leader": leader,
+            "revision": int(self.config.get("revision") or 0),
+            "corrupted": bool(self.config.get("corrupted", False)),
+            "config_error": self.config.get("config_error"),
             "available": sorted(available_aliases),
             "provider_count": active_providers,
             "model_count": total_models,
             "remaining_percent": remaining_percent,
             "google_models": google_models,
-            "providers": [st.to_public_dict() for st in statuses],
+            "providers": [st.to_public_dict() for st in all_statuses],
+            "roster": roster,
             "notices": list(dict.fromkeys(notices)),
         }
         if codex_api is not None:
             report["codex_api"] = codex_api
         return report
 
+    def _pick_representative_cap(self, st: ProviderStatus, alias: str) -> ModelCapabilities | None:
+        alias_caps = [c for c in st.models if c.alias == alias]
+        if not alias_caps:
+            return None
+        if st.flagship:
+            for c in alias_caps:
+                if c.slug == st.flagship:
+                    return c
+        return alias_caps[0]
+
     def _build_roster_snapshot(self, statuses: list[ProviderStatus]) -> list[dict[str, Any]]:
-        """Generate ordered 6-slot (plus custom) HUD roster snapshot from live discovered models."""
+        """Generate deterministic ordered 6-core + custom HUD roster snapshot from live discovered models."""
         preferred_slots = ("codex", "carbon", "neon", "hydrogen", "sonnet", "opus")
-        by_alias: dict[str, dict[str, Any]] = {}
-        for st in statuses:
-            for cap in st.models:
-                if cap.alias in by_alias and by_alias[cap.alias]["available"]:
-                    continue
-                meta = ROLE_META.get(cap.alias, {"tag": "COLLAB", "label_zh": "扩展协作者", "label_en": "Collaborator"})
-                by_alias[cap.alias] = {
-                    "id": cap.alias,
-                    "provider_id": st.provider_id,
-                    "provider_label": st.display_name or st.provider_id,
-                    "family": cap.family,
-                    "model": st.flagship if cap.alias == "codex" and st.flagship else cap.slug,
-                    "display_name": cap.display_name or cap.slug,
-                    "role_tag": meta["tag"],
-                    "role_zh": meta["label_zh"],
-                    "role_en": meta["label_en"],
-                    "available": st.available,
-                    "auth_mode": st.auth_mode,
-                    "efforts": list(cap.supported_efforts),
-                }
+        ordered_statuses = sorted(
+            statuses,
+            key=lambda s: (0 if (s.enabled and s.available) else (1 if s.enabled else 2), int(s.priority or 50), s.provider_id),
+        )
+        by_slot: dict[str, dict[str, Any]] = {}
+
+        for st in ordered_statuses:
+            if st.models:
+                seen_aliases: list[str] = []
+                for cap in st.models:
+                    if cap.alias not in seen_aliases:
+                        seen_aliases.append(cap.alias)
+                for alias in seen_aliases:
+                    rep = self._pick_representative_cap(st, alias)
+                    if rep is None:
+                        continue
+                    slot_id = alias
+                    existing = by_slot.get(slot_id)
+                    if existing is not None and existing["available"]:
+                        if alias in preferred_slots or existing["provider_id"] == st.provider_id:
+                            continue
+                        slot_id = f"{st.provider_id}:{alias}"
+                    if existing is not None and not st.available:
+                        continue
+                    meta = ROLE_META.get(alias, {"tag": "RELAY" if st.kind in ("openai_compat", "anthropic_compat", "gemini_api") else "COLLAB", "label_zh": "扩展渠道", "label_en": "Custom Provider"})
+                    rep_model = st.flagship if alias == "codex" and st.flagship else rep.slug
+                    rep_display = rep.display_name or rep_model
+                    by_slot[slot_id] = {
+                        "id": slot_id,
+                        "provider_id": st.provider_id,
+                        "provider_label": st.display_name or st.provider_id,
+                        "family": rep.family,
+                        "model": rep_model,
+                        "display_name": rep_display,
+                        "role_tag": meta["tag"],
+                        "role_zh": meta["label_zh"],
+                        "role_en": meta["label_en"],
+                        "available": bool(st.enabled and st.available),
+                        "auth_mode": st.auth_mode,
+                        "efforts": list(rep.supported_efforts),
+                    }
+            elif st.kind in ("openai_compat", "anthropic_compat", "gemini_api") and st.provider_id not in preferred_slots:
+                by_slot.setdefault(
+                    st.provider_id,
+                    {
+                        "id": st.provider_id,
+                        "provider_id": st.provider_id,
+                        "provider_label": st.display_name or st.provider_id,
+                        "family": st.family or "custom",
+                        "model": st.default_model or "not-ready",
+                        "display_name": st.display_name or st.provider_id,
+                        "role_tag": "RELAY",
+                        "role_zh": "扩展渠道",
+                        "role_en": "Custom Provider",
+                        "available": False,
+                        "auth_mode": st.auth_mode,
+                        "efforts": [],
+                    },
+                )
 
         roster: list[dict[str, Any]] = []
         for slot in preferred_slots:
-            if slot in by_alias:
-                roster.append(by_alias[slot])
+            if slot in by_slot:
+                roster.append(by_slot[slot])
             else:
                 meta = ROLE_META[slot]
                 roster.append(
@@ -185,8 +282,8 @@ class DualAIOrchestrator:
                         "efforts": [],
                     }
                 )
-        for alias, entry in by_alias.items():
-            if alias not in preferred_slots:
+        for slot_id, entry in by_slot.items():
+            if slot_id not in preferred_slots:
                 roster.append(entry)
         return roster
 
@@ -262,6 +359,8 @@ class DualAIOrchestrator:
         exact_model: str | None = None,
         dry_run: bool = False,
         emit_hud: bool = True,
+        wake_hud: bool | None = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         """Single smart-routed consultation with full 4-phase HUD telemetry."""
         self._guard_recursion()
@@ -272,13 +371,15 @@ class DualAIOrchestrator:
 
         files = load_safe_materials(list(file_names), brief)
         resolved_mode = classify_intent(brief, files) if mode == "auto" else mode
-        run_id = f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        resolved_run_id = run_id or f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         bus = RunEventBus(
-            run_id,
+            resolved_run_id,
             hud_config=self.config.get("hud"),
             persist_history=not dry_run,
             emit_hud=emit_hud and not dry_run,
+            wake_hud=wake_hud if wake_hud is not None else (emit_hud and not dry_run),
         )
+        run_id = resolved_run_id
         file_list = list(files.keys())
 
         bus.emit(
@@ -423,6 +524,8 @@ class DualAIOrchestrator:
         max_members: int = 3,
         dry_run: bool = False,
         emit_hud: bool = True,
+        wake_hud: bool | None = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         """Blind parallel multi-family debate: workers answer independently without seeing each other."""
         self._guard_recursion()
@@ -430,12 +533,13 @@ class DualAIOrchestrator:
             raise ValueError("请提供三方讨论的问题说明。")
         files = load_safe_materials(list(file_names), brief)
         file_list = list(files.keys())
-        run_id = f"debate_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        run_id = run_id or f"debate_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         bus = RunEventBus(
             run_id,
             hud_config=self.config.get("hud"),
             persist_history=not dry_run,
             emit_hud=emit_hud and not dry_run,
+            wake_hud=wake_hud if wake_hud is not None else (emit_hud and not dry_run),
         )
         bus.emit(
             "run.started",
@@ -445,7 +549,10 @@ class DualAIOrchestrator:
             files=file_list,
             payload={"mode": "debate", "leader": leader, "brief": brief, "workflow": "debate"},
         )
-        statuses = self.check_all_status()
+        provider_filter: set[str] | None = None
+        if leader == "codex":
+            provider_filter = {pid for pid, a in self.adapters.items() if a.config.kind != "codex_cli"}
+        statuses = self.check_all_status(provider_filter=provider_filter)
         notices = list(dict.fromkeys(n for st in statuses for n in st.notices))
         roster = self._build_roster_snapshot(statuses)
         panel = select_diverse_debate_panel(
@@ -550,6 +657,8 @@ class DualAIOrchestrator:
         requested_effort: str | None = None,
         dry_run: bool = False,
         emit_hud: bool = True,
+        wake_hud: bool | None = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         """Multi-stage Swarm pipeline: 01 PLAN -> 02 IMPLEMENT/ANALYZE -> 03 INDEPENDENT REVIEW -> 04 VERIFY."""
         self._guard_recursion()
@@ -557,12 +666,13 @@ class DualAIOrchestrator:
             raise ValueError("请提供 Swarm 协作任务说明。")
         files = load_safe_materials(list(file_names), brief)
         file_list = list(files.keys())
-        run_id = f"swarm_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        run_id = run_id or f"swarm_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         bus = RunEventBus(
             run_id,
             hud_config=self.config.get("hud"),
             persist_history=not dry_run,
             emit_hud=emit_hud and not dry_run,
+            wake_hud=wake_hud if wake_hud is not None else (emit_hud and not dry_run),
         )
         bus.emit(
             "run.started",
@@ -572,7 +682,10 @@ class DualAIOrchestrator:
             files=file_list,
             payload={"mode": "swarm", "leader": leader, "brief": brief, "workflow": "swarm"},
         )
-        statuses = self.check_all_status()
+        provider_filter: set[str] | None = None
+        if leader == "codex":
+            provider_filter = {pid for pid, a in self.adapters.items() if a.config.kind != "codex_cli"}
+        statuses = self.check_all_status(provider_filter=provider_filter)
         notices = list(dict.fromkeys(n for st in statuses for n in st.notices))
         roster = self._build_roster_snapshot(statuses)
 

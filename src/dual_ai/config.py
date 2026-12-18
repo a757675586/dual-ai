@@ -5,16 +5,23 @@ Reads ~/.codex/config.toml read-only when present without ever mutating it.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import sys
-from typing import Any
+import time
+from typing import Any, Iterator
 
 from dual_ai.security import compute_provider_fingerprint, validate_endpoint, write_provider_binding
 from dual_ai.types import ProviderConfig
+
+if sys.platform == "win32":
+    import msvcrt
+else:  # pragma: no cover - POSIX file lock
+    import fcntl
 
 if sys.version_info >= (3, 11):
     import tomllib  # type: ignore[import-not-found]
@@ -49,6 +56,44 @@ def get_history_dir() -> Path:
 
 def get_hud_state_path() -> Path:
     return get_dual_ai_home() / "hud.state.json"
+
+
+@contextmanager
+def cross_process_lock(lock_path: Path, *, timeout_sec: float = 5.0) -> Iterator[None]:
+    """Acquire an advisory cross-process file lock with bounded wait and cleanup."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+b")
+    locked = False
+    deadline = time.monotonic() + timeout_sec
+    try:
+        while True:
+            try:
+                if sys.platform == "win32":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:  # pragma: no cover
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"获取文件锁超时：{lock_path.name}") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        if locked:
+            try:
+                if sys.platform == "win32":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:  # pragma: no cover
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 
 def parse_toml_minimal(text: str) -> dict[str, Any]:
@@ -231,77 +276,129 @@ def auto_detect_providers() -> list[ProviderConfig]:
 
 
 def load_config(config_path: Path | None = None) -> dict[str, Any]:
-    """Load ~/.dual-ai/config.json merged with defaults and auto-detected providers."""
+    """Load ~/.dual-ai/config.json safely, distinguishing missing, explicit-empty, and corrupted configs."""
     path = config_path or get_config_path()
     hud = default_hud_config()
     if path.is_file():
         try:
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            raw = {}
+        except Exception as exc:
+            return {
+                "version": 1,
+                "revision": 0,
+                "default_leader": "cli",
+                "allow_paid_fallback": False,
+                "hud": hud,
+                "providers": auto_detect_providers(),
+                "dismissed_providers": [],
+                "source": "corrupted",
+                "corrupted": True,
+                "config_error": f"配置文件 JSON 解析失败（已只读保留原文件未覆盖）：{exc}",
+            }
         if isinstance(raw, dict):
             hud.update({k: v for k, v in (raw.get("hud") or {}).items() if k in hud})
+            has_providers_key = "providers" in raw and isinstance(raw.get("providers"), list)
             raw_providers = raw.get("providers")
-            if isinstance(raw_providers, list) and raw_providers:
-                providers = [ProviderConfig.from_dict(p) for p in raw_providers if isinstance(p, dict) and p.get("id")]
+            if has_providers_key:
+                # Honor explicit list (including explicit empty list `[]` when user deleted all providers!)
+                providers = [
+                    ProviderConfig.from_dict(p)
+                    for p in raw_providers
+                    if isinstance(p, dict) and p.get("id")
+                ]
             else:
                 providers = auto_detect_providers()
+            dismissed = [
+                str(item).strip()
+                for item in (raw.get("dismissed_providers") or [])
+                if str(item).strip()
+            ]
             return {
                 "version": int(raw.get("version") or 1),
+                "revision": int(raw.get("revision") or 0),
                 "default_leader": str(raw.get("default_leader") or "cli"),
                 "allow_paid_fallback": bool(raw.get("allow_paid_fallback", False)),
                 "hud": hud,
                 "providers": providers,
+                "dismissed_providers": dismissed,
                 "source": str(path),
+                "corrupted": False,
+                "config_error": None,
             }
+        return {
+            "version": 1,
+            "revision": 0,
+            "default_leader": "cli",
+            "allow_paid_fallback": False,
+            "hud": hud,
+            "providers": auto_detect_providers(),
+            "dismissed_providers": [],
+            "source": "corrupted",
+            "corrupted": True,
+            "config_error": "配置文件根节点必须是 JSON 对象（已保留原文件未覆盖）。",
+        }
 
     return {
         "version": 1,
+        "revision": 0,
         "default_leader": "cli",
         "allow_paid_fallback": False,
         "hud": hud,
         "providers": auto_detect_providers(),
+        "dismissed_providers": [],
         "source": "auto_detected",
+        "corrupted": False,
+        "config_error": None,
     }
 
 
-def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
+def save_config(cfg: dict[str, Any], config_path: Path | None = None, *, force: bool = False) -> Path:
     path = config_path or get_config_path()
+    if cfg.get("corrupted") and not force:
+        raise ValueError(str(cfg.get("config_error") or "配置文件已损坏，已阻止自动覆盖，请先修复或备份恢复。"))
     path.parent.mkdir(parents=True, exist_ok=True)
+    next_rev = int(cfg.get("revision") or 0) + 1
     serialized = {
         "version": int(cfg.get("version") or 1),
+        "revision": next_rev,
         "default_leader": str(cfg.get("default_leader") or "cli"),
         "allow_paid_fallback": bool(cfg.get("allow_paid_fallback", False)),
         "hud": cfg.get("hud") or default_hud_config(),
+        "dismissed_providers": list(dict.fromkeys(str(x) for x in (cfg.get("dismissed_providers") or []) if str(x).strip())),
         "providers": [
             p.to_dict() if isinstance(p, ProviderConfig) else dict(p)
             for p in (cfg.get("providers") or [])
         ],
     }
-    path.write_text(json.dumps(serialized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(serialized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(path)
+    cfg["revision"] = next_rev
     return path
 
 
 def bind_http_provider(provider: ProviderConfig) -> str:
     """Create/update the model-agnostic provider fingerprint for an HTTP relay provider."""
     validate_endpoint(provider.base_url, allow_path=True)
-    settings = {
-        "kind": provider.kind,
-        "base_url": provider.base_url.rstrip("/"),
-        "api_key_env": provider.api_key_env,
-        "wire_api": provider.wire_api,
-    }
+    settings = provider_binding_settings(provider)
     binding_file = get_bindings_dir() / f"{provider.id}.sha256"
     return write_provider_binding(binding_file, provider.id, settings)
 
 
 def provider_binding_settings(provider: ProviderConfig) -> dict[str, Any]:
-    return {
+    settings: dict[str, Any] = {
         "kind": provider.kind,
         "base_url": provider.base_url.rstrip("/"),
         "api_key_env": provider.api_key_env,
         "wire_api": provider.wire_api,
     }
+    if provider.secret_ref:
+        settings["secret_ref"] = provider.secret_ref
+    if provider.usage_path:
+        settings["usage_path"] = provider.usage_path
+    if provider.extra_headers:
+        settings["extra_headers"] = dict(sorted(provider.extra_headers.items()))
+    return settings
 
 
 def build_config_from_preset(

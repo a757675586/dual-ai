@@ -18,18 +18,27 @@ import threading
 import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
+import uuid
 
-from dual_ai.config import bind_http_provider, get_hud_state_path, load_config, save_config
-from dual_ai.events import list_run_history, load_run_events
+from dual_ai.config import get_hud_state_path, load_config
+from dual_ai.events import list_run_history, load_run_events, read_current_run, read_live_events
+from dual_ai.provider_store import (
+    delete_provider,
+    discover_local_providers,
+    list_presets,
+    list_providers_public,
+    probe_provider,
+    toggle_provider,
+    upsert_provider,
+)
 from dual_ai.security import (
     SecurityError,
     generate_session_token,
     is_safe_local_host,
     is_safe_local_origin,
     redact_obj,
-    validate_endpoint,
+    redact_secrets,
 )
-from dual_ai.types import ProviderConfig
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -53,6 +62,7 @@ class HudBroker:
         self._subscribers: set[queue.Queue[dict[str, Any]]] = set()
         self._active_run_id: str | None = None
         self._active_events: list[dict[str, Any]] = []
+        self._seen_keys: set[tuple[str, int]] = set()
         self._status_cache: dict[str, Any] | None = None
         self._status_ts: float = 0.0
 
@@ -80,13 +90,20 @@ class HudBroker:
         event = redact_obj(raw_event)
         with self._lock:
             run_id = str(event.get("run_id") or "")
+            seq = int(event.get("seq") or 0)
+            key = (run_id, seq)
+            if seq > 0 and key in self._seen_keys:
+                return event
             if event.get("type") == "run.started" or (run_id and run_id != self._active_run_id):
                 self._active_run_id = run_id
                 self._active_events = [event]
+                self._seen_keys = {key} if seq > 0 else set()
             else:
+                if seq > 0:
+                    self._seen_keys.add(key)
                 self._active_events.append(event)
-                if len(self._active_events) > 200:
-                    self._active_events = self._active_events[-200:]
+                if len(self._active_events) > 2000:
+                    self._active_events = [self._active_events[0], *self._active_events[-1999:]]
             subs = list(self._subscribers)
 
         for q in subs:
@@ -106,9 +123,27 @@ class HudBroker:
                 pass
         return event
 
+    def sync_from_disk(self) -> None:
+        """Ingest unseen events from current_run/live.jsonl so CLI & MCP runs stream live to HUD."""
+        cur = read_current_run()
+        target_id = str(cur.get("run_id") or "") if cur else ""
+        if not target_id and not self._active_run_id:
+            evs = read_live_events(limit=None)
+        elif target_id:
+            with self._lock:
+                cur_id = self._active_run_id
+                max_seq = max((int(e.get("seq") or 0) for e in self._active_events), default=0) if cur_id == target_id else 0
+            evs = read_live_events(limit=None, run_id=target_id, since_seq=max_seq)
+        else:
+            return
+        for ev in evs:
+            self.publish(ev)
+
     def snapshot(self) -> dict[str, Any]:
+        self.sync_from_disk()
         with self._lock:
             return {
+                "active_run": read_current_run(),
                 "active_run_id": self._active_run_id,
                 "events": list(self._active_events),
                 "history": list_run_history(limit=25),
@@ -246,14 +281,22 @@ def _make_handler(broker: HudBroker, html_template: str):
 
             if path == "/api/config":
                 cfg = load_config()
+                pub = list_providers_public()
                 safe = {
                     "default_leader": cfg.get("default_leader"),
                     "allow_paid_fallback": cfg.get("allow_paid_fallback"),
                     "hud": cfg.get("hud"),
-                    "providers": [p.to_dict() for p in (cfg.get("providers") or [])],
+                    "revision": pub.get("revision", 0),
+                    "corrupted": pub.get("corrupted", False),
+                    "config_error": pub.get("config_error"),
+                    "providers": pub.get("providers", []),
                     "source": cfg.get("source"),
                 }
                 self._send_json(HTTPStatus.OK, redact_obj(safe))
+                return
+
+            if path == "/api/presets":
+                self._send_json(HTTPStatus.OK, redact_obj(list_presets()))
                 return
 
             if path == "/events":
@@ -313,36 +356,46 @@ def _make_handler(broker: HudBroker, html_template: str):
 
             if path == "/api/providers":
                 try:
-                    pid = str(body.get("id") or "").strip()
-                    kind = str(body.get("kind") or "").strip()
-                    if not pid or not kind:
-                        raise ValueError("id 和 kind 不能为空。")
-                    base_url = str(body.get("base_url") or "").strip()
-                    if kind in ("openai_compat", "anthropic_compat", "gemini_api"):
-                        validate_endpoint(base_url, allow_path=True)
-                    new_prov = ProviderConfig(
-                        id=pid,
-                        kind=kind,
-                        display_name=str(body.get("display_name") or pid).strip(),
-                        family=str(body.get("family") or "custom").strip(),
-                        auth_mode=str(body.get("auth_mode") or ("api_key" if body.get("api_key_env") else "local_gateway")),
-                        base_url=base_url,
-                        api_key_env=str(body.get("api_key_env") or "").strip(),
-                        wire_api=str(body.get("wire_api") or "chat_completions").strip(),
-                        default_model=str(body.get("default_model") or "").strip(),
-                        usage_path=str(body.get("usage_path") or "").strip(),
-                        enabled=bool(body.get("enabled", True)),
-                    )
-                    cfg = load_config()
-                    provs: list[ProviderConfig] = [p for p in (cfg.get("providers") or []) if p.id != pid]
-                    provs.append(new_prov)
-                    cfg["providers"] = provs
-                    save_config(cfg)
-                    fp = bind_http_provider(new_prov) if base_url else None
+                    res = upsert_provider(body)
                     broker.invalidate_status()
-                    self._send_json(HTTPStatus.OK, {"ok": True, "provider_id": pid, "fingerprint": fp[:12] if fp else None})
+                    self._send_json(HTTPStatus.OK, redact_obj(res))
                 except (ValueError, SecurityError) as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/providers/toggle":
+                try:
+                    res = toggle_provider(str(body.get("id") or ""), bool(body.get("enabled", True)))
+                    broker.invalidate_status()
+                    self._send_json(HTTPStatus.OK, redact_obj(res))
+                except (ValueError, SecurityError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/providers/delete":
+                try:
+                    res = delete_provider(str(body.get("id") or ""))
+                    broker.invalidate_status()
+                    self._send_json(HTTPStatus.OK, redact_obj(res))
+                except (ValueError, SecurityError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/providers/test":
+                try:
+                    res = probe_provider(body)
+                    self._send_json(HTTPStatus.OK, redact_obj(res))
+                except (ValueError, SecurityError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/providers/discover":
+                try:
+                    res = discover_local_providers(import_missing=bool(body.get("import_missing", True)))
+                    broker.invalidate_status()
+                    self._send_json(HTTPStatus.OK, redact_obj(res))
+                except (ValueError, SecurityError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/dispatch":
@@ -351,39 +404,45 @@ def _make_handler(broker: HudBroker, html_template: str):
                 mode = str(body.get("mode") or "auto").strip().lower()
                 target = str(body.get("target") or "").strip() or None
                 effort = str(body.get("effort") or "").strip() or None
+                allow_paid = bool(body.get("allow_paid", False))
                 if not brief:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请输入任务描述。"})
                     return
+                prefix = "debate" if workflow == "debate" else ("swarm" if workflow == "swarm" else "run")
+                run_id = f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
 
                 def _run_bg() -> None:
                     from dual_ai.orchestrator import DualAIOrchestrator
 
-                    orch = DualAIOrchestrator(load_config())
+                    c = load_config()
+                    if allow_paid:
+                        c["allow_paid_fallback"] = True
+                    orch = DualAIOrchestrator(c)
                     try:
                         if workflow == "debate":
-                            orch.debate(brief, leader="hud", requested_effort=effort, emit_hud=True)
+                            orch.debate(brief, leader="hud", requested_effort=effort, emit_hud=True, run_id=run_id)
                         elif workflow == "swarm":
-                            orch.swarm(brief, leader="hud", requested_effort=effort, emit_hud=True)
+                            orch.swarm(brief, leader="hud", requested_effort=effort, emit_hud=True, run_id=run_id)
                         else:
-                            orch.consult(brief, mode=mode, leader="hud", target=target, requested_effort=effort, emit_hud=True)
+                            orch.consult(brief, mode=mode, leader="hud", target=target, requested_effort=effort, emit_hud=True, run_id=run_id)
                     except Exception as exc:
                         broker.publish(
                             {
-                                "run_id": f"err_{int(time.time())}",
-                                "seq": 1,
+                                "run_id": run_id,
+                                "seq": 999999,
                                 "ts": time.time(),
                                 "elapsed_sec": 0.0,
                                 "type": "run.error",
                                 "phase": "verify",
                                 "node": "hub",
-                                "summary": str(exc),
+                                "summary": redact_secrets(str(exc)),
                                 "files": [],
                                 "payload": {},
                             }
                         )
 
                 threading.Thread(target=_run_bg, name="HudDispatchWorker", daemon=True).start()
-                self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "dispatched": True})
+                self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "dispatched": True, "run_id": run_id})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
@@ -410,6 +469,7 @@ class HudServer:
         self.broker = HudBroker(token=self.token, on_event=on_event, on_window_cmd=on_window_cmd)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._watcher_thread: threading.Thread | None = None
 
     @property
     def url(self) -> str:
@@ -450,6 +510,13 @@ class HudServer:
         except Exception:
             pass
 
+    def _disk_watch_loop(self) -> None:
+        while not self.broker._stop_event.wait(0.2):
+            try:
+                self.broker.sync_from_disk()
+            except Exception:
+                pass
+
     def start(self) -> HudServer:
         handler_cls = _make_handler(self.broker, self._load_html())
         self._httpd = ThreadingHTTPServer((self.host, self.port), handler_cls)
@@ -458,6 +525,8 @@ class HudServer:
         self._write_state()
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="DualAIHudHTTP", daemon=True)
         self._thread.start()
+        self._watcher_thread = threading.Thread(target=self._disk_watch_loop, name="DualAIHudDiskWatch", daemon=True)
+        self._watcher_thread.start()
         return self
 
     def stop(self) -> None:

@@ -17,13 +17,23 @@ from dual_ai.config import (
 from dual_ai.discovery import ALIAS_FAMILY
 from dual_ai.installer import ALL_TARGETS, install_hosts, uninstall_hosts
 from dual_ai.orchestrator import DualAIOrchestrator
+from dual_ai.provider_store import (
+    delete_provider,
+    discover_local_providers,
+    list_presets,
+    list_providers_public,
+    probe_provider,
+    toggle_provider,
+    upsert_provider,
+)
 from dual_ai.router import ROUTES
+from dual_ai.security import redact_obj, redact_secrets
 from dual_ai.types import EFFORT_LEVELS
 
 
 KNOWN_ALIASES = (*sorted(ALIAS_FAMILY.keys()), "codex")
 WORKFLOW_MODES = ("auto", "status", "debate", "swarm", *ROUTES.keys())
-MANAGEMENT_COMMANDS = ("init", "bind", "hud", "install", "uninstall", "mcp", "models")
+MANAGEMENT_COMMANDS = ("init", "bind", "provider", "hud", "install", "uninstall", "mcp", "models")
 
 
 def _print_json(data: Any) -> None:
@@ -91,6 +101,50 @@ def _handle_bind(argv: list[str]) -> int:
     return 0
 
 
+def _handle_provider(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="dual-ai provider", description="安全管理渠道配置、秘钥库与连通性探测。")
+    parser.add_argument("action", choices=("presets", "list", "discover", "upsert", "toggle", "delete", "test"))
+    parser.add_argument("provider_id", nargs="?", default="")
+    parser.add_argument("--import-missing", action="store_true", help="自动导入新发现的本机 CLI/本地服务")
+    parser.add_argument("--enabled", choices=("true", "false"), default="true")
+    opts = parser.parse_args(argv)
+    try:
+        if opts.action == "presets":
+            _print_json(redact_obj(list_presets()))
+            return 0
+        if opts.action == "list":
+            _print_json(redact_obj(list_providers_public()))
+            return 0
+        if opts.action == "discover":
+            res = discover_local_providers(import_missing=opts.import_missing)
+            _print_json(redact_obj(res))
+            return 0
+        if opts.action == "toggle":
+            res = toggle_provider(opts.provider_id, opts.enabled == "true")
+            _print_json(redact_obj(res))
+            return 0
+        if opts.action == "delete":
+            res = delete_provider(opts.provider_id)
+            _print_json(redact_obj(res))
+            return 0
+        raw_stdin = sys.stdin.read().strip()
+        payload = json.loads(raw_stdin) if raw_stdin else {}
+        if not isinstance(payload, dict):
+            raise ValueError("stdin 需要 JSON 对象。")
+        if opts.action == "upsert":
+            res = upsert_provider(payload)
+            _print_json(redact_obj(res))
+            return 0
+        if opts.action == "test":
+            res = probe_provider(payload)
+            _print_json(redact_obj(res))
+            return 0 if res.get("ok") else 2
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+    return 1
+
+
 def _handle_hud(argv: list[str]) -> int:
     from dual_ai.hud.overlay import main as hud_main
 
@@ -152,6 +206,8 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             sys.exit(_handle_init(rest))
         if sub == "bind":
             sys.exit(_handle_bind(rest))
+        if sub == "provider":
+            sys.exit(_handle_provider(rest))
         if sub == "hud":
             sys.exit(_handle_hud(rest))
         if sub == "install":

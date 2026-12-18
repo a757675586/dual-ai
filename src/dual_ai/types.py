@@ -66,6 +66,7 @@ class ProviderConfig:
     extra_headers: dict[str, str] = field(default_factory=dict)
     cli_path: str = ""
     usage_path: str = ""
+    secret_ref: str = ""
     allow_paid_fallback: bool = False
     timeout_sec: int = 200
     priority: int = 50
@@ -100,22 +101,48 @@ class ProviderStatus:
     notices: list[str] = field(default_factory=list)
     error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    enabled: bool = True
+    latency_ms: int | None = None
+    has_key: bool = False
+    key_source: str = ""
+    key_hint: str = ""
+    base_url: str = ""
+    api_key_env: str = ""
+    wire_api: str = ""
+    usage_path: str = ""
+    priority: int = 50
+    allow_paid_fallback: bool = False
+    default_model: str = ""
+    family: str = ""
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "provider_id": self.provider_id,
             "kind": self.kind,
             "display_name": self.display_name or self.provider_id,
+            "enabled": self.enabled,
             "available": self.available,
             "auth_mode": self.auth_mode,
             "remaining_percent": self.remaining_percent,
             "balance_usd": self.balance_usd,
+            "latency_ms": self.latency_ms,
+            "has_key": self.has_key,
+            "key_source": self.key_source,
+            "key_hint": self.key_hint,
+            "base_url": self.base_url,
+            "api_key_env": self.api_key_env,
+            "wire_api": self.wire_api,
+            "usage_path": self.usage_path,
+            "priority": self.priority,
+            "allow_paid_fallback": self.allow_paid_fallback,
+            "default_model": self.default_model,
+            "family": self.family,
             "discovery_source": self.discovery_source,
             "flagship": self.flagship,
             "fast": self.fast,
             "large_context": self.large_context,
             "model_count": len(self.models),
-            "models": [m.to_public_dict() for m in self.models[:16]],
+            "models": [m.to_public_dict() for m in self.models[:32]],
             "notices": list(self.notices),
             "error": self.error,
         }

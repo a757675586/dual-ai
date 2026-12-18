@@ -6,6 +6,7 @@ passes through this module so no adapter can bypass channel locks or leak secret
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,20 @@ from urllib.parse import SplitResult, urlsplit
 
 MAX_MATERIAL_BYTES = 512 * 1024
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+RESERVED_PROVIDER_NAMES = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+FORBIDDEN_ENV_VARS = frozenset({
+    "PATH", "PATHEXT", "HOME", "USERPROFILE", "USERNAME", "APPDATA", "LOCALAPPDATA",
+    "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PYTHONPATH", "PYTHONHOME",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "DUAL_AI_HOME",
+    "DUAL_AI_WORKER", "DUAL_AI_MCP_APP_HTML",
+})
 
 SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?-----END [\w ]*PRIVATE KEY-----"),
@@ -99,6 +114,10 @@ def redact_obj(obj: Any) -> Any:
             key_low = str(k).lower()
             if any(tok in key_low for tok in ("api_key", "secret", "password", "token", "authorization")) and key_low not in (
                 "api_key_env",
+                "secret_ref",
+                "key_hint",
+                "key_source",
+                "has_key",
                 "token_count",
                 "input_tokens",
                 "output_tokens",
@@ -158,6 +177,37 @@ def load_safe_materials(
     return content
 
 
+def validate_provider_id(provider_id: str) -> str:
+    """Enforce strict safe characters & length for provider IDs used in config/bindings/vault paths."""
+    pid = str(provider_id or "").strip().lower()
+    if not pid or not PROVIDER_ID_RE.fullmatch(pid):
+        raise SecurityError("Provider ID 仅支持 1-48 位小写字母、数字、点、下划线或短横线，且须以字母或数字开头。")
+    if pid in RESERVED_PROVIDER_NAMES or ".." in pid:
+        raise SecurityError(f"Provider ID 不能使用保留名称或连续点号：{pid}")
+    return pid
+
+
+def validate_env_var_name(env_name: str) -> str:
+    """Validate optional environment variable reference name and block dangerous system env names."""
+    cleaned = str(env_name or "").strip()
+    if not cleaned:
+        return ""
+    if not ENV_VAR_RE.fullmatch(cleaned) or cleaned in FORBIDDEN_ENV_VARS:
+        raise SecurityError(f"非法的环境变量名称：{cleaned}")
+    return cleaned
+
+
+def mask_secret_hint(secret: str) -> str:
+    """Return a non-reversible masked hint for display without ever exposing plaintext."""
+    raw = str(secret or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= 8:
+        return "••••"
+    prefix = raw[:3] if raw[:3].isalpha() or raw.startswith("sk-") else ""
+    return f"{prefix}••••{raw[-4:]}"
+
+
 def validate_endpoint(base_url: str, *, allow_path: bool = True) -> SplitResult:
     """Validate and normalize a provider endpoint URL (HTTPS remote, HTTP loopback-only)."""
     raw = str(base_url or "").strip().rstrip("/")
@@ -169,6 +219,12 @@ def validate_endpoint(base_url: str, *, allow_path: bool = True) -> SplitResult:
     host = (parsed.hostname or "").lower()
     if not host:
         raise SecurityError("服务地址缺少主机名。")
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            raise SecurityError("不允许访问链路本地、多播或未指定 IP 地址。")
+    except ValueError:
+        pass
     if parsed.scheme == "http":
         if host not in LOCAL_HOSTS:
             raise SecurityError("非本机回环地址必须使用 HTTPS 协议。")

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-import os
+import time
 from typing import Any
 
 from dual_ai.config import get_bindings_dir, provider_binding_settings
@@ -12,6 +12,7 @@ from dual_ai.providers.base import (
     ProviderUnavailable,
     classify_error,
     effort_timeout,
+    resolve_provider_api_key,
     safe_http_json,
 )
 from dual_ai.security import LOCAL_HOSTS, SecurityError, validate_endpoint, verify_provider_binding
@@ -24,24 +25,28 @@ class OpenAICompatAdapter(ProviderAdapter):
     def _verify_channel(self) -> str:
         try:
             parsed = validate_endpoint(self.config.base_url, allow_path=True)
-            is_local = (parsed.hostname or "").lower() in LOCAL_HOSTS
-            binding_file = get_bindings_dir() / f"{self.provider_id}.sha256"
-            verify_provider_binding(
-                binding_file,
-                self.provider_id,
-                provider_binding_settings(self.config),
-                require_binding=not is_local,
-            )
+            if self._verify_binding:
+                is_local = (parsed.hostname or "").lower() in LOCAL_HOSTS
+                binding_file = get_bindings_dir() / f"{self.provider_id}.sha256"
+                verify_provider_binding(
+                    binding_file,
+                    self.provider_id,
+                    provider_binding_settings(self.config),
+                    require_binding=not is_local,
+                )
         except SecurityError as exc:
             raise ProviderUnavailable(str(exc)) from None
         return self.config.base_url.rstrip("/")
 
     def _headers(self) -> dict[str, str]:
         headers = dict(self.config.extra_headers or {})
-        if self.config.api_key_env:
-            key = os.environ.get(self.config.api_key_env, "").strip()
-            if not key:
-                raise ProviderUnavailable(f"缺少环境变量 {self.config.api_key_env}。")
+        need_key = bool(self.config.secret_ref or self.config.api_key_env or self._transient_api_key)
+        key = resolve_provider_api_key(
+            self.config,
+            transient_key=self._transient_api_key,
+            required=need_key,
+        )
+        if key:
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
@@ -75,9 +80,16 @@ class OpenAICompatAdapter(ProviderAdapter):
             status, body, _ = safe_http_json("GET", base_url, usage_path, headers=headers, timeout_sec=8)
             if status != 200 or not isinstance(body, dict):
                 return None
-            amt = body.get("balance")
-            if isinstance(amt, (int, float)) and math.isfinite(amt):
-                return float(amt)
+            candidates = [
+                body.get("balance"),
+                body.get("remaining_balance"),
+                body.get("total_available"),
+                (body.get("data") or {}).get("balance") if isinstance(body.get("data"), dict) else None,
+                (body.get("data") or {}).get("total_available") if isinstance(body.get("data"), dict) else None,
+            ]
+            for amt in candidates:
+                if isinstance(amt, (int, float)) and math.isfinite(amt):
+                    return float(amt)
         except SecurityError as exc:
             raise ProviderUnavailable(str(exc)) from None
         except Exception:
@@ -85,10 +97,12 @@ class OpenAICompatAdapter(ProviderAdapter):
         return None
 
     def check_status(self) -> ProviderStatus:
+        t0 = time.monotonic()
         try:
             base_url = self._verify_channel()
             headers = self._headers()
             live_ids = self._fetch_models(base_url, headers)
+            latency_ms = int((time.monotonic() - t0) * 1000)
             balance = self._fetch_balance(base_url, headers)
             caps, flagship, fast, large_ctx, source = build_ranked_catalog(
                 live_ids,
@@ -111,8 +125,9 @@ class OpenAICompatAdapter(ProviderAdapter):
                 kind=self.config.kind,
                 display_name=self.config.display_name or self.provider_id,
                 available=available,
-                auth_mode=self.config.auth_mode or ("api_key" if self.config.api_key_env else "local_gateway"),
+                auth_mode=self.config.auth_mode or ("api_key" if (self.config.secret_ref or self.config.api_key_env) else "local_gateway"),
                 balance_usd=balance,
+                latency_ms=latency_ms,
                 discovery_source=source,
                 models=caps,
                 flagship=flagship,
@@ -126,6 +141,7 @@ class OpenAICompatAdapter(ProviderAdapter):
                 kind=self.config.kind,
                 display_name=self.config.display_name or self.provider_id,
                 available=False,
+                latency_ms=int((time.monotonic() - t0) * 1000),
                 error=str(exc),
                 notices=[str(exc)],
             )

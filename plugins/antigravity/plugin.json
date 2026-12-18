@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "homepage": "https://github.com/a757675586/dual-ai",
   "repository": "https://github.com/a757675586/dual-ai",
-  "logo": "assets/logo.svg",
+  "logo": "assets/logo.png",
   "suggestedPrompts": [
     "打开 Dual AI Swarm 星图面板查看当前可用模型与额度",
     "用 Dual AI 对当前架构方案发起跨模型并行盲评 (debate)",

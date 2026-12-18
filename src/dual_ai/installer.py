@@ -54,6 +54,13 @@ def _render_skill_md(host: str, router_rel_expr: str) -> str:
     }
     title, desc = titles.get(host, ("Dual AI Swarm", "多模型协作技能。"))
     current_hint = " `--current neon`" if host == "antigravity" else ""
+    extra_mcp_note = ""
+    if host == "antigravity":
+        extra_mcp_note = (
+            "\n### MCP 实时星图联动（Dual AI Swarm 面板）\n"
+            "- 已挂载 `dual-ai-swarm_swarm` MCP 服务时，调用 `dual_ai_consult` / `dual_ai_debate` / `dual_ai_swarm`（或运行上方 `consult.py`）均会实时写入 `~/.dual-ai/events/current_run.json` 与 `history/<run_id>.jsonl`，自动点亮右侧星图（`PLAN → ROUTE → REVIEW → VERIFY`）。\n"
+            "- 如需打开或聚焦面板，可调用 `dual_ai_open_swarm`。\n"
+        )
     return f"""---
 name: dual-ai
 description: "{desc} 支持 CLI、中转站、订阅账号授权、自动动态选型与实时置顶星图悬浮窗。"
@@ -77,7 +84,7 @@ $router = {router_rel_expr}
 - 单次智能路由：`auto` / `ask` / `extract` / `research` / `architecture` / `build` / `debug` / `review` / `verify` / `write`
 - 多模型协作：`debate`（多家族并行盲评）、`swarm`（`PLAN → ROUTE → REVIEW → VERIFY` 多节点接力流水线）
 - 状态与可视化：`status`（查看所有 CLI/中转站/OAuth 发现模型与余量）、`hud`（手动拉起/置顶悬浮星图）
-
+{extra_mcp_note}
 ### 动态选型与安全约定
 - 自动发现最新可用模型，按任务复杂度和附件体积动态调整思考强度（`low`/`medium`/`high`/`xhigh`），不改写 `~/.codex/config.toml`。
 - 可选覆盖参数：`--model <alias|family|provider>`、`--effort low|medium|high|xhigh|max`、`--exact-model <model-id>`、`--dry-run`、`--no-hud`。
@@ -109,7 +116,7 @@ def _render_antigravity_plugin_json() -> str:
             "version": "1.0.0",
             "homepage": "https://github.com/a757675586/dual-ai",
             "repository": "https://github.com/a757675586/dual-ai",
-            "logo": "assets/logo.svg",
+            "logo": "assets/logo.png",
             "suggestedPrompts": [
                 "打开 Dual AI Swarm 星图面板查看当前可用模型与额度",
                 "用 Dual AI 对当前架构方案发起跨模型并行盲评 (debate)",
@@ -139,25 +146,37 @@ def _render_antigravity_mcp_config(src_dir: Path) -> str:
     ) + "\n"
 
 
+def _load_asset_bytes(filename: str) -> bytes | None:
+    for candidate in (
+        _package_src_dir() / "dual_ai" / "assets" / filename,
+        _package_src_dir().parent / "plugins" / "antigravity" / "assets" / filename,
+    ):
+        if candidate.is_file():
+            return candidate.read_bytes()
+    return None
+
+
 def _render_logo_svg() -> str:
+    svg_bytes = _load_asset_bytes("logo.svg")
+    if svg_bytes:
+        return svg_bytes.decode("utf-8")
     return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
-        '<defs><linearGradient id="g1" x1="0%" y1="0%" x2="100%" y2="100%">'
-        '<stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#2dd4bf"/></linearGradient></defs>'
-        '<rect x="2" y="2" width="60" height="60" rx="14" fill="#0b1020" stroke="url(#g1)" stroke-width="2.5"/>'
-        '<circle cx="32" cy="32" r="20" fill="none" stroke="#6366f1" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="4 4"/>'
-        '<circle cx="32" cy="32" r="8" fill="#0f172a" stroke="#2dd4bf" stroke-width="2.5"/>'
-        '<circle cx="32" cy="12" r="3.5" fill="#2dd4bf"/><circle cx="49" cy="22" r="3.5" fill="#6366f1"/>'
-        '<circle cx="49" cy="42" r="3.5" fill="#38bdf8"/><circle cx="32" cy="52" r="3.5" fill="#84cc16"/>'
-        '<circle cx="15" cy="42" r="3.5" fill="#a78bfa"/><circle cx="15" cy="22" r="3.5" fill="#f59e0b"/>'
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">'
+        '<rect x="14" y="14" width="100" height="100" rx="24" fill="#090D1A" stroke="#38BDF8" stroke-width="3.5"/>'
+        '<circle cx="64" cy="64" r="30" stroke="#818CF8" stroke-opacity="0.45" stroke-width="2.2" stroke-dasharray="6 5"/>'
+        '<circle cx="64" cy="34" r="6.5" fill="#2DD4BF"/><circle cx="90" cy="49" r="6.5" fill="#6366F1"/>'
+        '<circle cx="90" cy="79" r="6.5" fill="#38BDF8"/><circle cx="64" cy="94" r="6.5" fill="#84CC16"/>'
+        '<circle cx="38" cy="79" r="6.5" fill="#A78BFA"/><circle cx="38" cy="49" r="6.5" fill="#F59E0B"/>'
+        '<circle cx="64" cy="64" r="14" fill="#0F172A" stroke="#2DD4BF" stroke-width="3.5"/>'
+        '<circle cx="64" cy="64" r="5" fill="#E0F2FE"/>'
         "</svg>\n"
     )
 
 
-def _plan_host_files(targets: list[str], *, home: Path | None = None) -> list[tuple[str, Path, str]]:
+def _plan_host_files(targets: list[str], *, home: Path | None = None) -> list[tuple[str, Path, str | bytes]]:
     user_home = home or Path.home()
     src_dir = _package_src_dir()
-    plan: list[tuple[str, Path, str]] = []
+    plan: list[tuple[str, Path, str | bytes]] = []
 
     if "antigravity" in targets:
         base = user_home / ".gemini" / "config" / "skills" / "dual-ai"
@@ -169,6 +188,9 @@ def _plan_host_files(targets: list[str], *, home: Path | None = None) -> list[tu
         plan.append(("antigravity-plugin", pbase / "plugin.json", _render_antigravity_plugin_json()))
         plan.append(("antigravity-plugin", pbase / "mcp_config.json", _render_antigravity_mcp_config(src_dir)))
         plan.append(("antigravity-plugin", pbase / "assets" / "logo.svg", _render_logo_svg()))
+        logo_png = _load_asset_bytes("logo.png")
+        if logo_png is not None:
+            plan.append(("antigravity-plugin", pbase / "assets" / "logo.png", logo_png))
 
     if "codex" in targets:
         base = user_home / ".codex" / "skills" / "dual-ai"
@@ -213,7 +235,7 @@ def install_hosts(
                     "target": tgt,
                     "path": str(path),
                     "action": "overwrite_with_backup" if path.is_file() else "create",
-                    "bytes": len(content.encode("utf-8")),
+                    "bytes": len(content) if isinstance(content, bytes) else len(content.encode("utf-8")),
                 }
                 for tgt, path, content in planned
             ],
@@ -245,11 +267,23 @@ def install_hosts(
 
     mpath = _manifest_path()
     mpath.parent.mkdir(parents=True, exist_ok=True)
+    # Merge with prior manifest records for non-overlapping paths so incremental target installs don't lose history
+    merged_records: list[dict[str, Any]] = []
+    new_paths = {rec["path"] for rec in records}
+    if mpath.is_file():
+        try:
+            prev = json.loads(mpath.read_text(encoding="utf-8"))
+            for prev_rec in prev.get("records") or ():
+                if isinstance(prev_rec, dict) and prev_rec.get("path") not in new_paths:
+                    merged_records.append(prev_rec)
+        except Exception:
+            pass
+    merged_records.extend(records)
     manifest = {
         "installed_at": stamp,
         "status": "in_progress",
         "targets": valid,
-        "records": records,
+        "records": merged_records,
     }
     mpath.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -261,8 +295,12 @@ def install_hosts(
             fd, tmp_name = tempfile.mkstemp(prefix=".dualai_", suffix=".tmp", dir=str(path.parent))
             tmp_path = Path(tmp_name)
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(content)
+                if isinstance(content, bytes):
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(content)
+                else:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(content)
                 tmp_path.replace(path)
             except Exception:
                 tmp_path.unlink(missing_ok=True)
