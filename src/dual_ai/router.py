@@ -250,7 +250,11 @@ def select_candidates(
             if alias not in requested:
                 requested.append(alias)
 
-    blocked = {b for b in (*excluded, current, leader) if b}
+    # Host wrappers like "antigravity"/"cli"/"hud"/"mcp" host multiple distinct models;
+    # exclude self via `current` (model alias) rather than blocking the entire host provider.
+    non_model_hosts = {"antigravity", "cli", "hud", "mcp"}
+    leader_block = None if leader in non_model_hosts else leader
+    blocked = {b for b in (*excluded, current, leader_block) if b}
     decisions: list[tuple[tuple[int, int, int], RouteDecision]] = []
     seen_provider_model: set[tuple[str, str]] = set()
 

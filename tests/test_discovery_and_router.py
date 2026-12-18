@@ -156,6 +156,14 @@ def test_router_respects_quota_paid_guard_and_diverse_debate():
     auto_cands = select_candidates("build", "实现函数", {}, [unknown_paid, agy_status], leader="cli", allow_paid_fallback=False)
     assert all(c.provider_id != "paid-relay" for c in auto_cands)
 
-    # Self-exclusion cannot be bypassed via provider_id alias when current="neon"
+    # Self-exclusion cannot be bypassed via provider_id alias when current="neon",
+    # while host label leader="antigravity" MUST still allow other models (e.g. carbon) on antigravity!
     no_self = select_candidates("research", "分析对比", {}, [agy_status], leader="antigravity", current="neon")
     assert all(c.alias != "neon" for c in no_self)
+    assert any(c.alias == "carbon" for c in no_self)
+
+    # Debate launched from Antigravity with current="neon" selects BOTH carbon (gemini) and codex!
+    agy_debate = select_diverse_debate_panel(
+        "架构选型权衡", {}, [codex_status, agy_status], leader="antigravity", current="neon", allow_paid_fallback=True
+    )
+    assert {p.alias for p in agy_debate} == {"carbon", "codex"}
