@@ -21,7 +21,13 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from dual_ai.config import get_hud_state_path, load_config
-from dual_ai.events import list_run_history, load_run_events, read_current_run, read_live_events
+from dual_ai.events import (
+    compute_run_metrics,
+    list_run_history,
+    load_run_events,
+    read_current_run,
+    read_live_events,
+)
 from dual_ai.provider_store import (
     delete_provider,
     discover_local_providers,
@@ -141,12 +147,14 @@ class HudBroker:
 
     def snapshot(self) -> dict[str, Any]:
         self.sync_from_disk()
+        history = list_run_history(limit=50)
         with self._lock:
             return {
                 "active_run": read_current_run(),
                 "active_run_id": self._active_run_id,
                 "events": list(self._active_events),
-                "history": list_run_history(limit=25),
+                "history": history[:30],
+                "metrics": compute_run_metrics(history),
             }
 
     def get_status(self, *, force: bool = False) -> dict[str, Any]:
@@ -212,8 +220,11 @@ def _make_handler(broker: HudBroker, html_template: str):
             if close:
                 self.send_header("Connection", "close")
                 self.close_connection = True
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
 
         def _read_json_body(self, max_bytes: int = 1024 * 1024) -> dict[str, Any]:
             if self.headers.get("Transfer-Encoding"):

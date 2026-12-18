@@ -607,5 +607,70 @@ def test_emit_session_event_chains_with_consult_and_mcp(monkeypatch, tmp_path: P
     assert evs[-1]["type"] == "run.completed"
 
 
+def test_run_metrics_reroute_and_error_counts(monkeypatch, tmp_path: Path):
+    from dual_ai.events import compute_run_metrics, list_run_history
+
+    monkeypatch.setenv("DUAL_AI_HOME", str(tmp_path))
+    save_config({"providers": [], "hud": {"enabled": False}})
+
+    # Run 1: worker.failed followed by fallback worker.started -> 1 reroute, 0 errors
+    b1 = RunEventBus("run_reroute_01", persist_history=True, emit_hud=False)
+    b1.emit("run.started", phase="plan", summary="start 1", payload={"brief": "b1", "mode": "review", "leader": "cli"})
+    b1.emit("worker.started", phase="review", node="opus", summary="try 1")
+    b1.emit("worker.failed", phase="review", node="opus", summary="429 rate limit")
+    b1.emit("worker.started", phase="review", node="codex", summary="fallback try 2")
+    b1.emit("worker.completed", phase="verify", node="codex", summary="done 2")
+    b1.emit("run.completed", phase="verify", summary="ok")
+
+    # Run 2: terminal worker.failed with NO subsequent fallback -> 0 reroutes, 1 error
+    b2 = RunEventBus("run_err_02", persist_history=True, emit_hud=False)
+    b2.emit("run.started", phase="plan", summary="start 2", payload={"brief": "b2", "mode": "review", "leader": "cli"})
+    b2.emit("worker.started", phase="review", node="opus", summary="try 1")
+    b2.emit("worker.failed", phase="review", node="opus", summary="offline")
+    b2.emit("run.error", phase="verify", summary="all failed")
+
+    hist = list_run_history(limit=20)
+    by_id = {h["run_id"]: h for h in hist}
+    assert by_id["run_reroute_01"]["reroutes"] == 1
+    assert by_id["run_reroute_01"]["status"] == "completed"
+    assert by_id["run_err_02"]["reroutes"] == 0
+    assert by_id["run_err_02"]["status"] == "error"
+
+    metrics = compute_run_metrics(hist)
+    assert metrics["requests"] == 2
+    assert metrics["reroutes"] == 1
+    assert metrics["errors"] == 1
+    assert metrics["last_error_run_id"] == "run_err_02"
+
+    snap_resp = handle_mcp_request(
+        {"jsonrpc": "2.0", "id": 301, "method": "tools/call", "params": {"name": "dual_ai_app_snapshot", "arguments": {}}}
+    )
+    sc = snap_resp["result"]["structuredContent"]
+    assert sc["metrics"]["requests"] == 2
+    assert sc["metrics"]["reroutes"] == 1
+    assert sc["metrics"]["errors"] == 1
+
+
+def test_three_liquid_glass_html_targets_clean_and_safe():
+    root = Path(__file__).resolve().parent.parent
+    targets = [
+        root / "src" / "dual_ai" / "hud" / "static" / "mcp_app.html",
+        root / "desktop" / "dist" / "index.html",
+        root / "src" / "dual_ai" / "hud" / "static" / "index.html",
+    ]
+    for path in targets:
+        html = path.read_text(encoding="utf-8")
+        assert "\ufffd" not in html
+        assert 'data-theme="dark"' in html
+        assert "backdrop-filter" in html
+        assert "等待请求" in html
+        assert "还没有请求" in html
+        assert "Agent 收到的错误" in html
+        assert "innerHTML" not in html
+        assert "账号打码" not in html
+        assert "SIMULATION" not in html
+
+
+
 
 

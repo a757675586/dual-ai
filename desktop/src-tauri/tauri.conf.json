@@ -12,14 +12,16 @@
       {
         "label": "main",
         "title": "Dual AI · SWARM",
-        "width": 1080,
-        "height": 760,
+        "width": 780,
+        "height": 540,
+        "minWidth": 420,
+        "minHeight": 380,
         "resizable": true,
         "decorations": false,
         "alwaysOnTop": true,
         "center": true,
         "visible": true,
-        "backgroundColor": "#07090f"
+        "backgroundColor": "#eef2f8"
       }
     ],
     "security": {

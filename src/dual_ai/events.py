@@ -356,6 +356,8 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
             first_line = ""
             last_line = ""
             count = 0
+            reroutes = 0
+            saw_fail = False
             with path.open("r", encoding="utf-8", errors="replace") as fh:
                 for raw in fh:
                     s = raw.strip()
@@ -363,6 +365,11 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
                         continue
                     if not first_line:
                         first_line = s
+                    if '"worker.failed"' in s:
+                        saw_fail = True
+                    elif saw_fail and '"worker.started"' in s:
+                        reroutes += 1
+                        saw_fail = False
                     last_line = s
                     count += 1
             if not first_line:
@@ -385,11 +392,32 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
                     "brief": (first.get("payload") or {}).get("brief", "")[:120],
                     "status": status,
                     "event_count": count,
+                    "reroutes": reroutes,
                 }
             )
         except Exception:
             continue
     return summaries
+
+
+def compute_run_metrics(history: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Compute aggregate routing KPIs (requests, reroutes, errors, last_error_run_id)."""
+    runs = history if history is not None else list_run_history(limit=200)
+    requests = len(runs)
+    reroutes = sum(int(r.get("reroutes") or 0) for r in runs)
+    errors = 0
+    last_error_run_id = ""
+    for r in runs:
+        if str(r.get("status") or "") == "error":
+            errors += 1
+            if not last_error_run_id:
+                last_error_run_id = str(r.get("run_id") or "")
+    return {
+        "requests": requests,
+        "reroutes": reroutes,
+        "errors": errors,
+        "last_error_run_id": last_error_run_id,
+    }
 
 
 _SAFE_RUN_ID_RE = __import__("re").compile(r"[^A-Za-z0-9._-]+")

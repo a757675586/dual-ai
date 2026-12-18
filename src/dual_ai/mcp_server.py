@@ -21,6 +21,7 @@ import uuid
 from dual_ai import __version__
 from dual_ai.config import get_history_dir, load_config
 from dual_ai.events import (
+    compute_run_metrics,
     emit_session_event,
     list_run_history,
     load_run_events,
@@ -481,20 +482,22 @@ def _get_cached_status(
     return data
 
 
-def _get_cached_history(limit: int = 25) -> list[dict[str, Any]]:
+def _get_cached_history(limit: int = 30, active_sig: tuple[str, str, int] = ("", "", 0)) -> list[dict[str, Any]]:
     hist_dir = get_history_dir()
     try:
         mtime = hist_dir.stat().st_mtime if hist_dir.is_dir() else 0.0
     except OSError:
         mtime = 0.0
+    cache_key = (mtime, active_sig[0], active_sig[1], active_sig[2])
     with _HISTORY_CACHE_LOCK:
-        if _HISTORY_CACHE["mtime"] == mtime and _HISTORY_CACHE["runs"]:
+        if _HISTORY_CACHE.get("key") == cache_key and _HISTORY_CACHE["runs"]:
             return list(_HISTORY_CACHE["runs"][:limit])
-    runs = list_run_history(limit=limit)
+    runs = list_run_history(limit=max(limit, 50))
     with _HISTORY_CACHE_LOCK:
         _HISTORY_CACHE["mtime"] = mtime
+        _HISTORY_CACHE["key"] = cache_key
         _HISTORY_CACHE["runs"] = runs
-    return runs
+    return runs[:limit]
 
 
 def _build_snapshot_payload(
@@ -513,7 +516,14 @@ def _build_snapshot_payload(
         effective_run = str(active_run.get("run_id") or "")
         effective_since = 0
     live_events = read_live_events(limit=None, run_id=effective_run, since_seq=effective_since)
-    history = _get_cached_history(limit=25)
+    last_live_seq = max((int(e.get("seq") or 0) for e in live_events), default=since_seq)
+    active_sig = (
+        str((active_run or {}).get("run_id") or ""),
+        str((active_run or {}).get("status") or ""),
+        last_live_seq,
+    )
+    history = _get_cached_history(limit=50, active_sig=active_sig)
+    metrics = compute_run_metrics(history)
     try:
         status = _get_cached_status(orch, refresh=refresh_status, non_blocking=non_blocking and not refresh_status)
     except Exception:
@@ -524,7 +534,8 @@ def _build_snapshot_payload(
         "active_run": active_run,
         "since_seq": since_seq,
         "events": live_events,
-        "history": history,
+        "history": history[:30],
+        "metrics": metrics,
         "status": status,
     }
 

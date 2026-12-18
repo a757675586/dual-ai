@@ -1,0 +1,110 @@
+import { mountDualAIGlassUI } from "./ui_core.js";
+
+const APP_ICON_SVG = typeof __APP_ICON_SVG_URI__ === "string" ? __APP_ICON_SVG_URI__ : "";
+const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
+
+function authHeaders(extra = {}) {
+  const h = { ...extra };
+  if (TOKEN) h["X-DualAI-Token"] = TOKEN;
+  return h;
+}
+
+function withToken(path) {
+  if (!TOKEN) return path;
+  return path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(TOKEN);
+}
+
+async function apiGet(path) {
+  const resp = await fetch(withToken(path), { headers: authHeaders() });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+async function apiPost(path, body = {}) {
+  const resp = await fetch(withToken(path), {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+const ui = mountDualAIGlassUI({
+  platform: "hud",
+  hubSubtitle: `${window.location.host || "127.0.0.1:4299"}`,
+  iconSvgUri: APP_ICON_SVG,
+  defaultHostTheme:
+    window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
+
+  async getSnapshot() {
+    return apiGet("/api/snapshot");
+  },
+  async refreshStatus() {
+    return apiGet("/api/status?refresh=1");
+  },
+  async loadRunHistory(runId) {
+    return apiGet(`/api/history/${encodeURIComponent(runId)}`);
+  },
+  async getPresets() {
+    return apiGet("/api/presets");
+  },
+  async discoverProviders(importMissing = true) {
+    return apiPost("/api/providers/discover", { import_missing: Boolean(importMissing) });
+  },
+  async saveProvider(payload) {
+    return apiPost("/api/providers", payload);
+  },
+  async toggleProvider(id, enabled) {
+    return apiPost("/api/providers/toggle", { id, enabled: Boolean(enabled) });
+  },
+  async deleteProvider(id) {
+    return apiPost("/api/providers/delete", { id });
+  },
+  async testProvider(payload) {
+    return apiPost("/api/providers/test", payload);
+  },
+});
+
+window.__DUAL_AI_UI__ = ui;
+
+async function bootHud() {
+  try {
+    const snap = await apiGet("/api/snapshot");
+    if (snap) ui.applySnapshot(snap, { coldStart: true });
+  } catch {}
+
+  apiGet("/api/status")
+    .then((st) => {
+      if (st) ui.applyStatusReport(st);
+    })
+    .catch(() => {});
+
+  if (typeof EventSource === "undefined" || window.location.protocol === "file:") return;
+  try {
+    const es = new EventSource(withToken("/events"));
+    es.addEventListener("snapshot", (msg) => {
+      try {
+        const snap = JSON.parse(msg.data);
+        ui.applySnapshot(snap, { coldStart: false });
+      } catch {}
+    });
+    es.addEventListener("run_event", (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        ui.ingestLiveEvent(ev);
+        if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started") {
+          apiGet("/api/snapshot")
+            .then((snap) => {
+              if (snap) ui.applySnapshot({ history: snap.history, metrics: snap.metrics }, { metadataOnly: true });
+            })
+            .catch(() => {});
+        }
+      } catch {}
+    });
+  } catch {}
+}
+
+bootHud();

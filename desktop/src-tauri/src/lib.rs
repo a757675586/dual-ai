@@ -22,10 +22,10 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const FULL_W_LOGICAL: f64 = 1080.0;
-const FULL_H_LOGICAL: f64 = 760.0;
-const PILL_W_LOGICAL: f64 = 276.0;
-const PILL_H_LOGICAL: f64 = 56.0;
+const FULL_W_LOGICAL: f64 = 780.0;
+const FULL_H_LOGICAL: f64 = 540.0;
+const PILL_W_LOGICAL: f64 = 268.0;
+const PILL_H_LOGICAL: f64 = 54.0;
 const MARGIN_LOGICAL: f64 = 20.0;
 
 struct AppState {
@@ -167,6 +167,8 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
         let mut first_line = String::new();
         let mut last_line = String::new();
         let mut count: usize = 0;
+        let mut reroutes: usize = 0;
+        let mut saw_fail = false;
         for ln in reader.lines().map_while(Result::ok) {
             let t = ln.trim();
             if t.is_empty() {
@@ -174,6 +176,12 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
             }
             if first_line.is_empty() {
                 first_line = t.to_string();
+            }
+            if t.contains("\"worker.failed\"") {
+                saw_fail = true;
+            } else if saw_fail && t.contains("\"worker.started\"") {
+                reroutes += 1;
+                saw_fail = false;
             }
             last_line = t.to_string();
             count += 1;
@@ -213,6 +221,7 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
             "brief": payload.and_then(|p| p.get("brief")).and_then(|v| v.as_str()).unwrap_or("").chars().take(120).collect::<String>(),
             "status": status,
             "event_count": count,
+            "reroutes": reroutes,
         }));
     }
     out
@@ -403,10 +412,35 @@ fn spawn_live_event_watcher(app: AppHandle) {
 #[tauri::command]
 fn get_snapshot() -> Value {
     let (gen, run_id, events) = read_active_run_events();
+    let history_all = list_history_summaries(80);
+    let requests = history_all.len();
+    let reroutes: u64 = history_all
+        .iter()
+        .filter_map(|h| h.get("reroutes").and_then(|v| v.as_u64()))
+        .sum();
+    let mut errors: usize = 0;
+    let mut last_error_run_id = String::new();
+    for h in &history_all {
+        if h.get("status").and_then(|v| v.as_str()) == Some("error") {
+            errors += 1;
+            if last_error_run_id.is_empty() {
+                if let Some(id) = h.get("run_id").and_then(|v| v.as_str()) {
+                    last_error_run_id = id.to_string();
+                }
+            }
+        }
+    }
+    let history: Vec<Value> = history_all.into_iter().take(30).collect();
     json!({
         "active_run": { "generation": gen, "run_id": run_id },
         "events": events,
-        "history": list_history_summaries(30),
+        "history": history,
+        "metrics": {
+            "requests": requests,
+            "reroutes": reroutes,
+            "errors": errors,
+            "last_error_run_id": last_error_run_id,
+        },
         "autostart": autostart::is_enabled(),
     })
 }

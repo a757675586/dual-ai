@@ -1,0 +1,118 @@
+import { mountDualAIGlassUI } from "./ui_core.js";
+
+const APP_ICON_SVG = typeof __APP_ICON_SVG_URI__ === "string" ? __APP_ICON_SVG_URI__ : "";
+
+function getTauriCore() {
+  return window.__TAURI__ && window.__TAURI__.core ? window.__TAURI__.core : null;
+}
+
+function getTauriEvent() {
+  return window.__TAURI__ && window.__TAURI__.event ? window.__TAURI__.event : null;
+}
+
+async function invoke(cmd, args = {}) {
+  const core = getTauriCore();
+  if (!core || typeof core.invoke !== "function") {
+    throw new Error("Tauri runtime unavailable");
+  }
+  return core.invoke(cmd, args);
+}
+
+const ui = mountDualAIGlassUI({
+  platform: "desktop",
+  hubSubtitle: "桌面中枢 · 本机监听",
+  iconSvgUri: APP_ICON_SVG,
+  defaultHostTheme: "light",
+
+  async getSnapshot() {
+    return invoke("get_snapshot");
+  },
+  async refreshStatus() {
+    return invoke("get_status");
+  },
+  async loadRunHistory(runId) {
+    return invoke("load_run_history", { runId });
+  },
+  async getPresets() {
+    return invoke("get_presets");
+  },
+  async discoverProviders(importMissing = true) {
+    return invoke("discover_providers", { importMissing: Boolean(importMissing) });
+  },
+  async saveProvider(payload) {
+    return invoke("save_provider", { args: payload });
+  },
+  async toggleProvider(id, enabled) {
+    return invoke("toggle_provider", { id, enabled: Boolean(enabled) });
+  },
+  async deleteProvider(id) {
+    return invoke("delete_provider", { id });
+  },
+  async testProvider(payload) {
+    return invoke("test_provider", { args: payload });
+  },
+  async setPinned(pinned) {
+    return invoke("set_pinned", { pinned: Boolean(pinned) });
+  },
+  async setAutostart(enabled) {
+    return invoke("set_autostart", { enabled: Boolean(enabled) });
+  },
+  async moveToNextMonitor() {
+    return invoke("move_to_next_monitor");
+  },
+  async collapseToPill() {
+    return invoke("collapse_to_pill");
+  },
+  async expandFull() {
+    return invoke("expand_full");
+  },
+  async hideToTray() {
+    return invoke("hide_to_tray");
+  },
+});
+
+async function bootDesktop() {
+  if (!getTauriCore()) {
+    // Allow browser visual inspection outside Tauri
+    window.__DUAL_AI_UI__ = ui;
+    return;
+  }
+  try {
+    const snap = await invoke("get_snapshot");
+    if (snap) ui.applySnapshot(snap, { coldStart: true });
+  } catch {}
+
+  // Fetch provider status asynchronously without blocking initial paint
+  invoke("get_status")
+    .then((st) => {
+      if (st) ui.applyStatusReport(st);
+    })
+    .catch(() => {});
+
+  const evApi = getTauriEvent();
+  if (evApi && typeof evApi.listen === "function") {
+    await evApi.listen("dual-ai-event", (event) => {
+      const ev = event && event.payload;
+      if (!ev) return;
+      ui.ingestLiveEvent(ev);
+      if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started") {
+        invoke("get_snapshot")
+          .then((snap) => {
+            if (snap) {
+              ui.applySnapshot({ history: snap.history, metrics: snap.metrics }, { metadataOnly: true });
+            }
+          })
+          .catch(() => {});
+      }
+    });
+
+    await evApi.listen("dual-ai-ui-state", (event) => {
+      const p = event && event.payload;
+      if (p && typeof p.collapsed === "boolean") {
+        ui.setCollapsed(p.collapsed);
+      }
+    });
+  }
+}
+
+bootDesktop();
