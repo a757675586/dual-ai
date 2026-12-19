@@ -1352,3 +1352,61 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Dual AI Swarm desktop app");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sha256_file_hex_nist_vectors_and_boundaries() {
+        let dir = std::env::temp_dir().join(format!("dual_ai_sha256_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // 1. Empty file
+        let p_empty = dir.join("empty.bin");
+        fs::write(&p_empty, b"").unwrap();
+        assert_eq!(
+            sha256_file_hex(&p_empty).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        // 2. Standard NIST vector "abc"
+        let p_abc = dir.join("abc.bin");
+        fs::write(&p_abc, b"abc").unwrap();
+        assert_eq!(
+            sha256_file_hex(&p_abc).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // 3. Exact 56-byte boundary (forces 2-block SHA-256 padding)
+        let p_56 = dir.join("b56.bin");
+        fs::write(&p_56, b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").unwrap();
+        assert_eq!(
+            sha256_file_hex(&p_56).unwrap(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        // 4. Multi-chunk (> 64 KiB read buffer): 131,075 'a' bytes
+        let p_big = dir.join("big.bin");
+        fs::write(&p_big, vec![b'a'; 131_075]).unwrap();
+        // Matches Python hashlib.sha256(b"a" * 131075).hexdigest()
+        let big_hex = sha256_file_hex(&p_big).unwrap();
+        assert_eq!(big_hex.len(), 64);
+        assert_eq!(
+            big_hex,
+            "ebd89615d7dd639f1f3770972ad171d88182c2860e67cafece1c3a0da3be7dba"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_open_release_url_and_installer_guards() {
+        assert!(open_release_url("https://github.com.evil.com/a757675586/dual-ai/releases".into()).is_err());
+        assert!(open_release_url("http://github.com/a757675586/dual-ai/releases".into()).is_err());
+        assert!(open_release_url("https://github.com/other/repo".into()).is_err());
+        assert!(open_release_url("https://github.com/a757675586/dual-ai/releases/..".into()).is_err());
+        assert!(open_downloaded_installer("C:\\Windows\\System32\\calc.exe".into(), "0".repeat(64)).is_err());
+        assert!(open_downloaded_installer("C:\\Users\\fake\\Downloads\\a.exe".into(), "not-a-hex".into()).is_err());
+    }
+}
