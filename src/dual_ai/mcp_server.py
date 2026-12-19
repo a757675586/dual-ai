@@ -912,8 +912,10 @@ def handle_mcp_request(
         }
 
     if method == "tools/list":
+        # Static tool JSON Schemas contain parameter names like "api_key" / "clear_secret"
+        # (never live secrets); bypass redact_obj so schema objects aren't corrupted into "[REDACTED]".
         if not _supports_icons(proto):
-            return ok({"tools": TOOLS})
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
         tools_with_icons = []
         primary_icons = _get_mcp_icons(include_svg=True)
         compact_icons = _get_mcp_icons(include_svg=False)
@@ -924,7 +926,7 @@ def handle_mcp_request(
             else:
                 item["icons"] = compact_icons
             tools_with_icons.append(item)
-        return ok({"tools": tools_with_icons})
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools_with_icons}}
 
     if method == "tools/call":
         name = str(params.get("name") or "")

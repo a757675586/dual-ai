@@ -113,6 +113,17 @@ def test_mcp_server_initialize_list_and_status(monkeypatch, tmp_path: Path):
     assert tools["dual_ai_open_swarm"]["_meta"]["ui"]["resourceUri"] == "ui://dual-ai/swarm.html"
     assert len(tools["dual_ai_open_swarm"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]) == 2
     assert tools["dual_ai_app_snapshot"]["_meta"]["ui"]["visibility"] == ["app"]
+    # Regression guard: tools/list MUST NEVER redact parameter schema definitions (e.g. api_key / clear_secret)
+    for tname, tdef in tools.items():
+        props = (tdef.get("inputSchema") or {}).get("properties") or {}
+        assert isinstance(props, dict), f"{tname} inputSchema.properties must be dict"
+        for pname, pschema in props.items():
+            assert isinstance(pschema, dict) and "type" in pschema, (
+                f"{tname}.inputSchema.properties.{pname} corrupted: {pschema!r}"
+            )
+    assert tools["dual_ai_app_save_provider"]["inputSchema"]["properties"]["api_key"]["type"] == "string"
+    assert tools["dual_ai_app_save_provider"]["inputSchema"]["properties"]["clear_secret"]["type"] == "boolean"
+    assert tools["dual_ai_app_test_provider"]["inputSchema"]["properties"]["api_key"]["type"] == "string"
 
     orch = DualAIOrchestrator({"hud": {"enabled": False}, "providers": []}, adapters={})
     call_resp = handle_mcp_request(
