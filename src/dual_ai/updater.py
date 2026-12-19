@@ -153,12 +153,15 @@ def select_platform_assets(assets: list[dict[str, Any]], *, platform_key: str | 
             continue
 
         score = -1
-        if pkey == "windows-x64":
-            if low.endswith("-setup.exe"):
+        if pkey in ("windows-x64", "windows-arm64"):
+            is_arm_asset = "arm64" in low or "aarch64" in low
+            if pkey == "windows-arm64" and is_arm_asset and low.endswith((".exe", ".msi")):
+                score = 110 if low.endswith("-setup.exe") else (90 if low.endswith(".msi") else 70)
+            elif low.endswith("-setup.exe") and not is_arm_asset:
                 score = 100
-            elif low.endswith(".msi"):
+            elif low.endswith(".msi") and not is_arm_asset:
                 score = 80
-            elif low.endswith("-portable.exe") or low.endswith(".exe"):
+            elif (low.endswith("-portable.exe") or low.endswith(".exe")) and not is_arm_asset:
                 score = 60
         elif pkey == "macos-arm64":
             if low.endswith(".dmg") and ("aarch64" in low or "arm64" in low):

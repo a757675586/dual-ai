@@ -117,6 +117,10 @@ def _get_title_cache_path() -> Path:
     return get_events_dir() / "title_cache.json"
 
 
+def _get_title_cache_lock_path() -> Path:
+    return get_events_dir() / "title_cache.lock"
+
+
 def _load_title_cache() -> dict[str, dict[str, Any]]:
     path = _get_title_cache_path()
     if not path.is_file():
@@ -126,6 +130,23 @@ def _load_title_cache() -> dict[str, dict[str, Any]]:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _upsert_title_cache_entries(entries: dict[str, dict[str, Any]]) -> None:
+    if not entries:
+        return
+    cache_path = _get_title_cache_path()
+    with cross_process_lock(_get_title_cache_lock_path(), timeout_sec=1.0):
+        cache = _load_title_cache()
+        cache.update(entries)
+        if len(cache) > 250:
+            keep = sorted(
+                cache.items(),
+                key=lambda kv: float((kv[1] or {}).get("updated_at") or 0.0) if isinstance(kv[1], dict) else 0.0,
+                reverse=True,
+            )[:250]
+            cache = dict(keep)
+        _atomic_write_text(cache_path, json.dumps(cache, ensure_ascii=False) + "\n")
 
 
 def _read_transcript_opening_title(conv_id: str) -> str:
@@ -201,7 +222,7 @@ def sync_antigravity_titles(*, force: bool = False) -> dict[str, Any]:
         if not isinstance(convs, list):
             return {"ok": False, "synced": 0, "reason": "invalid_response"}
 
-        cache = _load_title_cache()
+        new_entries: dict[str, dict[str, Any]] = {}
         synced = 0
         title_map: dict[str, str] = {}
         for item in convs:
@@ -221,19 +242,11 @@ def sync_antigravity_titles(*, force: bool = False) -> dict[str, Any]:
             p_cid = str(meta.get("parentConversationId") or "").strip()
             if p_cid:
                 entry["parent_conv_id"] = p_cid
-            cache[cid] = entry
+            new_entries[cid] = entry
             title_map[cid] = safe_title
             synced += 1
 
-        # Keep bounded cache (most recent 250 conversations)
-        if len(cache) > 250:
-            keep = sorted(
-                cache.items(),
-                key=lambda kv: float((kv[1] or {}).get("updated_at") or 0.0) if isinstance(kv[1], dict) else 0.0,
-                reverse=True,
-            )[:250]
-            cache = dict(keep)
-        _atomic_write_text(cache_path, json.dumps(cache, ensure_ascii=False) + "\n")
+        _upsert_title_cache_entries(new_entries)
 
         # Immediately upgrade any open hook_sessions & active_runs entries to official titles
         updated_runs = 0
@@ -337,6 +350,14 @@ def _fetch_antigravity_conversation_meta(conv_id: str) -> dict[str, str]:
                         if root_id:
                             out["root_conv_id"] = root_id
                         if out:
+                            if out.get("title"):
+                                try:
+                                    c_entry: dict[str, Any] = {"title": out["title"], "updated_at": time.time()}
+                                    if out.get("parent_conv_id"):
+                                        c_entry["parent_conv_id"] = out["parent_conv_id"]
+                                    _upsert_title_cache_entries({cid: c_entry})
+                                except Exception:
+                                    pass
                             return out
             except Exception:
                 pass
@@ -518,10 +539,31 @@ def _save_sessions_unlocked(path: Path, data: dict[str, Any]) -> None:
 
 
 def _is_run_closed_on_disk(run_id: str) -> bool:
-    evs = load_run_events(run_id, limit=5)
-    if not evs:
+    from dual_ai.config import get_history_dir
+
+    safe_id = sanitize_run_id(run_id)
+    if not safe_id:
         return False
-    return str(evs[-1].get("type") or "") in ("run.completed", "run.error")
+    p = get_history_dir() / f"{safe_id}.jsonl"
+    if not p.is_file():
+        return False
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as fh:
+            fh.seek(max(0, size - 8192))
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+        for ln in reversed(lines[-20:]):
+            s = ln.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                if str(json.loads(s).get("type") or "") in ("run.completed", "run.error"):
+                    return True
+            except Exception:
+                continue
+    except OSError:
+        return False
+    return False
 
 
 def _sanitize_brief(raw_input: str, *, cwd: str = "", workspace_paths: list[str] | None = None, host: str = "antigravity") -> str:
@@ -581,7 +623,17 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
     if os.environ.get("DUAL_AI_WORKER") == "1":
         return response
     raw_user_in = str(payload.get("lastUserInput") or "")
+    conv_id = str(payload.get("conversationId") or "").strip() or f"{host}-default"
+    sessions_path = get_hook_sessions_path()
+    lock_path = get_events_dir() / "hooks.lock"
     if raw_user_in.lstrip().startswith("[DUAL_AI_WORKER]"):
+        try:
+            with cross_process_lock(lock_path, timeout_sec=1.0):
+                s_map = _load_sessions_unlocked(sessions_path)
+                s_map[conv_id] = {"ignored_worker": True, "updated_ts": time.time(), "closed": True}
+                _save_sessions_unlocked(sessions_path, s_map)
+        except Exception:
+            pass
         return response
 
     cfg = load_config()
@@ -591,10 +643,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
     if host == "gemini-cli" and not bool(sync_cfg.get("gemini_cli_hooks", True)):
         return response
 
-    conv_id = str(payload.get("conversationId") or "").strip() or f"{host}-default"
     model_info = resolve_hook_model(str(payload.get("modelName") or ""), host=host)
-    sessions_path = get_hook_sessions_path()
-    lock_path = get_events_dir() / "hooks.lock"
     hud_cfg = cfg.get("hud") or {}
     hud_enabled = bool(hud_cfg.get("enabled", True))
     pending_hud_events: list[dict[str, Any]] = []
@@ -614,9 +663,14 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
         official_title = str(conv_meta.get("title") or "").strip()
         meta_parent_cid = str(conv_meta.get("parent_conv_id") or "").strip()
 
-        with cross_process_lock(lock_path, timeout_sec=1.5):
+        with cross_process_lock(lock_path, timeout_sec=3.0):
             sessions = _load_sessions_unlocked(sessions_path)
             existing = sessions.get(conv_id) if isinstance(sessions.get(conv_id), dict) else None
+            if existing and bool(existing.get("ignored_worker")):
+                existing["updated_ts"] = now
+                sessions[conv_id] = existing
+                _save_sessions_unlocked(sessions_path, sessions)
+                return response
 
             # If this conversation is already attached as a subagent under a parent run, keep parent alive & fresh
             if existing and existing.get("attached_parent_run_id"):
@@ -647,15 +701,28 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                         post_hud_event(ev)
                 return response
 
-            # If parent was waiting on active subagents and just woke up, seamlessly resume its existing run!
+            # If parent was waiting on active subagents (or in 25s post-subagent grace period) and woke up,
+            # seamlessly resume its existing run — unless user explicitly submitted a brand-new prompt (inv_num == 0 with distinct text)!
+            is_distinct_new_prompt = (
+                inv_num == 0
+                and bool(raw_input.strip())
+                and existing is not None
+                and bool(existing.get("raw_brief"))
+                and raw_input.strip() != str(existing.get("raw_brief") or "").strip()
+            )
+            sub_fin_ts = float((existing or {}).get("subagents_finished_ts") or 0.0)
+            within_grace = sub_fin_ts <= 0.0 or (now - sub_fin_ts) <= 30.0
             if (
                 existing is not None
                 and bool(existing.get("parent_waiting_subagents"))
                 and not bool(existing.get("closed"))
+                and within_grace
+                and not is_distinct_new_prompt
                 and has_run_history(str(existing.get("run_id") or ""))
                 and not _is_run_closed_on_disk(str(existing.get("run_id") or ""))
             ):
                 existing["parent_waiting_subagents"] = False
+                existing.pop("subagents_finished_ts", None)
                 existing["updated_ts"] = now
                 existing["last_hb_ts"] = now
                 existing["node"] = model_info["node"]
@@ -690,9 +757,13 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
 
             # Start a fresh run on invocationNum == 0 (new user turn) or when no open run exists
             if inv_num == 0 or not is_fresh_open:
-                # Auto-close any prior unclosed turn for this conversation so no ghost "running" entries remain
+                # Auto-close any prior unclosed turn (and its orphaned attached subagents) for this conversation
                 if existing is not None and not bool(existing.get("closed")):
                     prev_id = str(existing.get("run_id") or "")
+                    for s_k, s_v in sessions.items():
+                        if not s_k.startswith("__") and isinstance(s_v, dict) and str(s_v.get("attached_parent_run_id") or "") == prev_id:
+                            s_v["closed"] = True
+                            s_v["updated_ts"] = now
                     if prev_id and has_run_history(prev_id) and not _is_run_closed_on_disk(prev_id):
                         prev_dur = max(1, int((now - float(existing.get("started_ts") or now)) * 1000))
                         prev_bus = RunEventBus(
@@ -704,21 +775,25 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                             attach_existing=True,
                         )
                         prev_model = str(existing.get("model") or model_info["display_model"])
-                        prev_bus.emit(
-                            "worker.completed",
-                            phase="verify",
-                            node=str(existing.get("node") or model_info["node"]),
-                            model=prev_model,
-                            summary="回合已结束",
-                            payload={"duration_ms": prev_dur, "i18n": {"key": "chat.done", "model": prev_model}},
+                        pending_hud_events.append(
+                            prev_bus.emit(
+                                "worker.completed",
+                                phase="verify",
+                                node=str(existing.get("node") or model_info["node"]),
+                                model=prev_model,
+                                summary="回合已结束",
+                                payload={"duration_ms": prev_dur, "i18n": {"key": "chat.done", "model": prev_model}},
+                            )
                         )
-                        prev_bus.emit(
-                            "run.completed",
-                            phase="verify",
-                            node="hub",
-                            model=prev_model,
-                            summary="回合已结束",
-                            payload={"i18n": {"key": "chat.done", "model": prev_model}},
+                        pending_hud_events.append(
+                            prev_bus.emit(
+                                "run.completed",
+                                phase="verify",
+                                node="hub",
+                                model=prev_model,
+                                summary="回合已结束",
+                                payload={"i18n": {"key": "chat.done", "model": prev_model}},
+                            )
                         )
 
                 ws_name = ""
@@ -936,6 +1011,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                         "workspace_path": ws_norm,
                         "dialog_title": dialog_title,
                         "title_is_official": title_is_official,
+                        "raw_brief": raw_input.strip()[:240],
                         "is_subagent": is_subagent,
                         "subagent_role": subagent_role,
                         "is_auto": bool(model_info["is_auto"]),
@@ -968,7 +1044,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                             model=str(existing.get("model") or model_info["display_model"]),
                             effort=str(existing.get("effort") or model_info["effort"]),
                             summary="同步对话标题",
-                            payload={"dialog_title": official_title, "title_is_official": True},
+                            payload={"dialog_title": official_title, "title_is_official": True, "silent_title_sync": True},
                         )
                     )
                 # Upgrade placeholder "Auto" display name once concrete modelName is reported
@@ -1030,10 +1106,10 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
         )
         now = time.time()
 
-        with cross_process_lock(lock_path, timeout_sec=1.5):
+        with cross_process_lock(lock_path, timeout_sec=3.0):
             sessions = _load_sessions_unlocked(sessions_path)
             existing = sessions.get(conv_id) if isinstance(sessions.get(conv_id), dict) else None
-            if not existing or bool(existing.get("closed")):
+            if not existing or bool(existing.get("closed")) or bool(existing.get("ignored_worker")):
                 return response
             run_id = str(existing.get("run_id") or "")
             if not run_id or _is_run_closed_on_disk(run_id):
@@ -1180,10 +1256,10 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
         err_text = redact_secrets(str(payload.get("error") or "").strip())
         now = time.time()
 
-        with cross_process_lock(lock_path, timeout_sec=1.5):
+        with cross_process_lock(lock_path, timeout_sec=3.0):
             sessions = _load_sessions_unlocked(sessions_path)
             existing = sessions.get(conv_id) if isinstance(sessions.get(conv_id), dict) else None
-            if not existing or bool(existing.get("closed")):
+            if not existing or bool(existing.get("closed")) or bool(existing.get("ignored_worker")):
                 return response
             run_id = str(existing.get("run_id") or "")
             is_attached_sub = bool(existing.get("attached_parent_run_id"))
@@ -1281,18 +1357,21 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     and not bool(p_sess.get("closed"))
                     and not _has_open_subagents_for_parent(sessions, p_cid, run_id, now, exclude_conv_id=conv_id)
                 ):
-                    p_sess["closed"] = True
-                    p_sess["parent_waiting_subagents"] = False
+                    # Give parent a bounded 25s RESUME_PENDING grace window so Antigravity's reactive wakeup
+                    # seamlessly continues the SAME run_id; if no wakeup occurs, readers deterministically close it!
+                    grace_deadline = now + 25.0
+                    p_sess["subagents_finished_ts"] = now
                     p_sess["updated_ts"] = now
                     sessions[p_cid] = p_sess
                     _save_sessions_unlocked(sessions_path, sessions)
                     pending_hud_events.append(
                         bus.emit(
-                            "run.completed",
+                            "phase.changed",
                             phase="verify",
                             node="hub",
                             model=str(p_sess.get("model") or disp_model),
-                            summary="子代理已全部完成",
+                            summary="子代理已全部完成，等待主控汇总…",
+                            payload={"resume_deadline_ts": grace_deadline},
                         )
                     )
             elif err_text or term_reason == "ERROR":

@@ -26,7 +26,16 @@ from typing import Any
 
 from dual_ai.config import cross_process_lock, get_dual_ai_home, load_config
 from dual_ai.types import TokenUsage
-from dual_ai.usage_store import commit_watcher_batch, get_reset_epoch_ts, get_usage_summary, load_watcher_cursor
+from dual_ai.usage_store import (
+    commit_watcher_batch,
+    get_meta_value,
+    get_reset_epoch_ts,
+    get_usage_summary,
+    list_watcher_cursor_keys,
+    load_watcher_cursor,
+    refresh_compact_sidecar,
+    set_meta_value,
+)
 
 
 _MAX_LIVE_CHUNK_BYTES = 2 * 1024 * 1024
@@ -96,11 +105,10 @@ def _iter_transcript_files(brain_dir: Path) -> list[tuple[str, Path]]:
     return out
 
 
-def _is_dual_ai_worker_transcript(path: Path) -> bool:
-    """Return True ONLY if the transcript's first USER_INPUT content starts with [DUAL_AI_WORKER].
+def _is_dual_ai_worker_transcript(path: Path) -> bool | None:
+    """Tri-state check: True if first USER_INPUT starts with [DUAL_AI_WORKER], False if not, None if not written yet.
 
-    Checking the structured first USER_INPUT prevents false positives when a normal user
-    conversation mentions or discusses `[DUAL_AI_WORKER]` in prose or code!
+    Returning None when no USER_INPUT exists yet prevents caching a premature False on brand-new worker files!
     """
     try:
         with path.open("rb") as fh:
@@ -118,8 +126,48 @@ def _is_dual_ai_worker_transcript(path: Path) -> bool:
                     content = str(ev.get("content") or "").lstrip()
                     return content.startswith("[DUAL_AI_WORKER]")
     except OSError:
-        return False
-    return False
+        return None
+    return None
+
+
+_OVERSIZED_INT_RE = {
+    "step_index": re.compile(r'"step_index"\s*:\s*(\d+)'),
+    "input_tokens": re.compile(r'"input_tokens"\s*:\s*(\d+)'),
+    "cache_read_tokens": re.compile(r'"cache_read_tokens"\s*:\s*(\d+)'),
+    "output_tokens": re.compile(r'"output_tokens"\s*:\s*(\d+)'),
+    "thinking_tokens": re.compile(r'"(?:thinking_tokens|thought_tokens|reasoning_tokens)"\s*:\s*(\d+)'),
+}
+_OVERSIZED_STR_RE = {
+    "created_at": re.compile(r'"created_at"\s*:\s*"([^"]{10,40})"'),
+    "model": re.compile(r'"model"\s*:\s*"([^"]{2,120})"'),
+}
+
+
+def _extract_oversized_planner_fields(
+    head_bytes: bytes,
+    tail_bytes: bytes,
+    mid_bytes: bytes = b"",
+) -> dict[str, Any] | None:
+    """Extract strictly whitelisted numeric/metadata fields from >512KiB PLANNER_RESPONSE lines."""
+    sample = (head_bytes[:4096] + b"\n" + mid_bytes[:8192] + b"\n" + tail_bytes[-4096:]).decode(
+        "utf-8", errors="replace"
+    )
+    if '"PLANNER_RESPONSE"' not in sample:
+        return None
+    out: dict[str, Any] = {"type": "PLANNER_RESPONSE"}
+    for k, pat in _OVERSIZED_STR_RE.items():
+        m = pat.search(sample)
+        if m:
+            out[k] = m.group(1)
+    for k, pat in _OVERSIZED_INT_RE.items():
+        m = pat.search(sample)
+        if m:
+            out[k] = int(m.group(1))
+    if not out.get("created_at"):
+        return None
+    if not (out.get("input_tokens") or out.get("cache_read_tokens") or out.get("output_tokens")):
+        return None
+    return out
 
 
 def _parse_bounded_transcript_chunk(
@@ -149,6 +197,18 @@ def _parse_bounded_transcript_chunk(
                 if not raw_line:
                     break
                 if len(raw_line) > _MAX_LINE_BYTES and not raw_line.endswith(b"\n"):
+                    head_slice = raw_line[:4096]
+                    tail_slice = raw_line[-4096:]
+                    mid_parts: list[bytes] = []
+                    mid_len = 0
+                    prev_overlap = raw_line[-512:]
+                    if any(tok in raw_line for tok in (b'"input_tokens"', b'"output_tokens"', b'"cache_read_tokens"')):
+                        for tok in (b'"input_tokens"', b'"output_tokens"', b'"cache_read_tokens"'):
+                            idx = raw_line.find(tok)
+                            if idx >= 0 and mid_len < 8192:
+                                frag = raw_line[max(0, idx - 256) : idx + 512]
+                                mid_parts.append(frag)
+                                mid_len += len(frag)
                     rem = 0
                     found_nl = False
                     while rem < 16 * 1024 * 1024:
@@ -156,6 +216,18 @@ def _parse_bounded_transcript_chunk(
                         if not ch:
                             break
                         rem += len(ch)
+                        scan_buf = prev_overlap + ch
+                        if mid_len < 8192 and any(
+                            tok in scan_buf for tok in (b'"input_tokens"', b'"output_tokens"', b'"cache_read_tokens"', b'"created_at"')
+                        ):
+                            for tok in (b'"input_tokens"', b'"output_tokens"', b'"cache_read_tokens"', b'"created_at"'):
+                                idx = scan_buf.find(tok)
+                                if idx >= 0 and mid_len < 8192:
+                                    frag = scan_buf[max(0, idx - 256) : idx + 512]
+                                    mid_parts.append(frag)
+                                    mid_len += len(frag)
+                        prev_overlap = scan_buf[-512:]
+                        tail_slice = (tail_slice + ch)[-4096:]
                         if ch.endswith(b"\n"):
                             found_nl = True
                             break
@@ -163,6 +235,11 @@ def _parse_bounded_transcript_chunk(
                         break
                     new_offset = fh.tell()
                     bytes_read = new_offset - offset
+                    mid_slice = b"\n".join(mid_parts)
+                    if b'"PLANNER_RESPONSE"' in head_slice or b'"PLANNER_RESPONSE"' in tail_slice or b'"PLANNER_RESPONSE"' in mid_slice:
+                        extracted = _extract_oversized_planner_fields(head_slice, tail_slice, mid_slice)
+                        if extracted is not None:
+                            records.append(extracted)
                     continue
                 if not raw_line.endswith(b"\n"):
                     break
@@ -197,6 +274,7 @@ def _records_to_usage_events(conv_id: str, records: list[dict[str, Any]]) -> lis
         fresh_in = max(0, int(ev.get("input_tokens") or 0))
         cache_read = max(0, int(ev.get("cache_read_tokens") or 0))
         out_tok = max(0, int(ev.get("output_tokens") or 0))
+        rea_tok = max(0, int(ev.get("thinking_tokens") or ev.get("thought_tokens") or ev.get("reasoning_tokens") or 0))
         total_in = fresh_in + cache_read
         if total_in <= 0 and out_tok <= 0:
             continue
@@ -218,7 +296,7 @@ def _records_to_usage_events(conv_id: str, records: list[dict[str, Any]]) -> lis
                 "usage": TokenUsage(
                     input_tokens=total_in,
                     output_tokens=out_tok,
-                    reasoning_tokens=0,
+                    reasoning_tokens=min(rea_tok, out_tok) if out_tok > 0 else rea_tok,
                     cached_tokens=cache_read,
                     total_tokens=total_in + out_tok,
                     estimated=False,
@@ -281,14 +359,20 @@ class AntigravityTranscriptWatcher:
             except OSError:
                 continue
             if cid not in self._worker_skip_cache:
-                self._worker_skip_cache[cid] = _is_dual_ai_worker_transcript(path)
+                verdict = _is_dual_ai_worker_transcript(path)
+                if verdict is None:
+                    # USER_INPUT not flushed yet; defer without caching premature False
+                    continue
+                if len(self._worker_skip_cache) > 512:
+                    self._worker_skip_cache.clear()
+                self._worker_skip_cache[cid] = verdict
             if self._worker_skip_cache[cid]:
                 continue
 
             file_key = f"agy:{cid}"
             cursor = load_watcher_cursor(file_key, db_path=self._db_path)
             if cursor is None:
-                start_off = 0 if (now - st.st_mtime) <= _NEW_FILE_FROM_ZERO_SEC and st.st_size < 256 * 1024 else int(st.st_size)
+                start_off = 0 if (now - st.st_mtime) <= _NEW_FILE_FROM_ZERO_SEC and st.st_size < 4 * 1024 * 1024 else int(st.st_size)
                 init_cursor = {
                     "file_key": file_key,
                     "session_id": cid,
@@ -386,51 +470,64 @@ def import_antigravity_history(
             except OSError:
                 continue
             files_scanned += 1
-            if _is_dual_ai_worker_transcript(path):
+            if _is_dual_ai_worker_transcript(path) is True:
                 files_skipped_worker += 1
                 continue
             file_key = f"agy:{cid}"
             existing_cursor = load_watcher_cursor(file_key, db_path=db_path)
             offset = 0
             file_size = int(st.st_size)
+            last_fsize = file_size
+            last_fmtime = int(st.st_mtime_ns)
             while offset < file_size:
                 records, new_offset, fsize, fmtime = _parse_bounded_transcript_chunk(
                     path,
                     start_offset=offset,
                     max_bytes=_MAX_IMPORT_CHUNK_BYTES,
                 )
+                last_fsize = fsize
+                last_fmtime = fmtime
                 if new_offset <= offset:
                     break
                 offset = new_offset
                 tok_events = _records_to_usage_events(cid, records)
-                cursor_to_save = None
-                if offset >= fsize:
-                    prev_off = int(existing_cursor["byte_offset"]) if existing_cursor else 0
-                    cursor_to_save = {
-                        "file_key": file_key,
-                        "session_id": cid,
-                        "file_path": str(path),
-                        "byte_offset": max(prev_off, offset),
-                        "file_size": fsize,
-                        "mtime_ns": fmtime,
-                        "has_usage_records": True,
-                        "last_in": 0,
-                        "last_out": 0,
-                        "last_reason": 0,
-                        "last_cached": 0,
-                        "reset_epoch_ts": reset_epoch,
-                    }
-                if tok_events or cursor_to_save is not None:
+                if tok_events:
                     res = commit_watcher_batch(
                         events=tok_events,
-                        cursor=cursor_to_save,
+                        cursor=None,
                         db_path=db_path,
                         now_ts=now,
+                        refresh_sidecar=False,
                     )
                     events_inserted += int(res.get("inserted") or 0)
                     skipped_dup += int(res.get("skipped_dup") or 0)
                     skipped_reset += int(res.get("skipped_reset") or 0)
                     tokens_added += int(res.get("tokens_added") or 0)
+            prev_off = int(existing_cursor["byte_offset"]) if existing_cursor else 0
+            final_cursor = {
+                "file_key": file_key,
+                "session_id": cid,
+                "file_path": str(path),
+                "byte_offset": max(prev_off, offset),
+                "file_size": last_fsize,
+                "mtime_ns": last_fmtime,
+                "has_usage_records": True,
+                "last_in": 0,
+                "last_out": 0,
+                "last_reason": 0,
+                "last_cached": 0,
+                "reset_epoch_ts": reset_epoch,
+            }
+            commit_watcher_batch(
+                events=[],
+                cursor=final_cursor,
+                db_path=db_path,
+                now_ts=now,
+                refresh_sidecar=False,
+            )
+        set_meta_value("antigravity_history_imported_ts", str(now), db_path=db_path)
+    if events_inserted > 0:
+        refresh_compact_sidecar(db_path=db_path, now_ts=now)
 
     return {
         "ok": True,
@@ -454,15 +551,36 @@ def get_antigravity_usage_status(
     files = _iter_transcript_files(bdir)
     usage = get_usage_summary(db_path=db_path, source_filter="antigravity")
     agy_tokens = int((usage.get("source_totals") or {}).get("antigravity") or 0)
+    reset_epoch = get_reset_epoch_ts(db_path=db_path)
+    try:
+        imported_ts = float(get_meta_value("antigravity_history_imported_ts", db_path=db_path, default="0") or 0.0)
+    except ValueError:
+        imported_ts = 0.0
+    known_keys = list_watcher_cursor_keys("agy:", db_path=db_path)
+    unimported_count = 0
+    for cid, tp in files:
+        if f"agy:{cid}" in known_keys:
+            continue
+        if reset_epoch > 0.0:
+            try:
+                if tp.stat().st_mtime <= reset_epoch:
+                    continue
+            except OSError:
+                continue
+        unimported_count += 1
+    history_dismissed = bool(sync_cfg.get("antigravity_history_dismissed", False))
+    # Available whenever unindexed historical files exist (independent of whether live watcher already recorded 1 today turn!)
+    unimported_avail = (
+        unimported_count > 0
+        and imported_ts <= 0.0
+        and not history_dismissed
+    )
     return {
         "brain_dir_exists": bdir.is_dir(),
         "transcript_files_count": len(files),
+        "unimported_files_count": unimported_count,
         "antigravity_tokens_recorded": agy_tokens,
         "usage_sync_enabled": bool(sync_cfg.get("antigravity_usage_sync", True)),
-        "history_dismissed": bool(sync_cfg.get("antigravity_history_dismissed", False)),
-        "unimported_history_available": (
-            len(files) > 0
-            and agy_tokens == 0
-            and not bool(sync_cfg.get("antigravity_history_dismissed", False))
-        ),
+        "history_dismissed": history_dismissed,
+        "unimported_history_available": unimported_avail,
     }

@@ -52,104 +52,123 @@ def _source_where_clause(source_filter: str) -> tuple[str, tuple[Any, ...]]:
     return "1=1", ()
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
+_SCHEMA_LOCK = threading.Lock()
+_SCHEMA_INITIALIZED: set[str] = set()
+
+
+def _connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    is_new = not db_path.is_file()
+    key = str(db_path.resolve())
+    file_exists = db_path.is_file()
+    need_init = not file_exists
+    if not need_init:
+        with _SCHEMA_LOCK:
+            need_init = key not in _SCHEMA_INITIALIZED
+
     conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
     conn.execute("PRAGMA busy_timeout=5000;")
-    if is_new:
-        conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS daily_usage (
-            day TEXT NOT NULL,
-            provider_id TEXT NOT NULL,
-            model TEXT NOT NULL,
-            source TEXT NOT NULL,
-            requests INTEGER NOT NULL DEFAULT 0,
-            input_tokens INTEGER NOT NULL DEFAULT 0,
-            output_tokens INTEGER NOT NULL DEFAULT 0,
-            reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-            cached_tokens INTEGER NOT NULL DEFAULT 0,
-            estimated_requests INTEGER NOT NULL DEFAULT 0,
-            updated_ts REAL NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, provider_id, model, source)
-        )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_usage_day ON daily_usage(day)")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS effort_usage (
-            day TEXT NOT NULL,
-            effort TEXT NOT NULL,
-            tier TEXT NOT NULL,
-            requests INTEGER NOT NULL DEFAULT 0,
-            total_tokens INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, effort, tier)
-        )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_effort_usage_day ON effort_usage(day)")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS source_effort_usage (
-            day TEXT NOT NULL,
-            source TEXT NOT NULL,
-            effort TEXT NOT NULL,
-            tier TEXT NOT NULL,
-            requests INTEGER NOT NULL DEFAULT 0,
-            total_tokens INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, source, effort, tier)
-        )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_source_effort_day ON source_effort_usage(day)")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS ingested_events (
-            source TEXT NOT NULL,
-            dedup_key TEXT NOT NULL,
-            day TEXT NOT NULL,
-            total_tokens INTEGER NOT NULL DEFAULT 0,
-            ts REAL NOT NULL DEFAULT 0,
-            PRIMARY KEY (source, dedup_key)
-        )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_ingested_events_day ON ingested_events(day)")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS watcher_cursors (
-            file_key TEXT PRIMARY KEY,
-            session_id TEXT NOT NULL DEFAULT '',
-            file_path TEXT NOT NULL DEFAULT '',
-            byte_offset INTEGER NOT NULL DEFAULT 0,
-            file_size INTEGER NOT NULL DEFAULT 0,
-            mtime_ns INTEGER NOT NULL DEFAULT 0,
-            has_usage_records INTEGER NOT NULL DEFAULT 0,
-            last_in INTEGER NOT NULL DEFAULT 0,
-            last_out INTEGER NOT NULL DEFAULT 0,
-            last_reason INTEGER NOT NULL DEFAULT 0,
-            last_cached INTEGER NOT NULL DEFAULT 0,
-            reset_epoch_ts REAL NOT NULL DEFAULT 0,
-            updated_ts REAL NOT NULL DEFAULT 0
-        )
-        """
-    )
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
-        (str(SCHEMA_VERSION),),
-    )
+    if not need_init:
+        if read_only:
+            return conn
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
+    with _SCHEMA_LOCK:
+        if not db_path.is_file() or key not in _SCHEMA_INITIALIZED:
+            if not file_exists:
+                conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_usage (
+                    day TEXT NOT NULL,
+                    provider_id TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    requests INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    estimated_requests INTEGER NOT NULL DEFAULT 0,
+                    updated_ts REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (day, provider_id, model, source)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_usage_day ON daily_usage(day)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS effort_usage (
+                    day TEXT NOT NULL,
+                    effort TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    requests INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (day, effort, tier)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_effort_usage_day ON effort_usage(day)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS source_effort_usage (
+                    day TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    effort TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    requests INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (day, source, effort, tier)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_source_effort_day ON source_effort_usage(day)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ingested_events (
+                    source TEXT NOT NULL,
+                    dedup_key TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    ts REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (source, dedup_key)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ingested_events_day ON ingested_events(day)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS watcher_cursors (
+                    file_key TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    file_path TEXT NOT NULL DEFAULT '',
+                    byte_offset INTEGER NOT NULL DEFAULT 0,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    has_usage_records INTEGER NOT NULL DEFAULT 0,
+                    last_in INTEGER NOT NULL DEFAULT 0,
+                    last_out INTEGER NOT NULL DEFAULT 0,
+                    last_reason INTEGER NOT NULL DEFAULT 0,
+                    last_cached INTEGER NOT NULL DEFAULT 0,
+                    reset_epoch_ts REAL NOT NULL DEFAULT 0,
+                    updated_ts REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            _SCHEMA_INITIALIZED.add(key)
     return conn
 
 
@@ -169,7 +188,7 @@ def _refresh_compact_sidecar(db_path: Path, now_ts: float) -> None:
             tmp = sidecar.with_name(f".{sidecar.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps(counters, ensure_ascii=False) + "\n", encoding="utf-8")
             replaced = False
-            for attempt in range(4):
+            for attempt in range(8):
                 try:
                     tmp.replace(sidecar)
                     replaced = True
@@ -183,6 +202,74 @@ def _refresh_compact_sidecar(db_path: Path, now_ts: float) -> None:
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
+                pass
+
+
+def refresh_compact_sidecar(*, db_path: Path | None = None, now_ts: float | None = None) -> None:
+    path = db_path or get_usage_db_path()
+    _refresh_compact_sidecar(path, now_ts if now_ts is not None else time.time())
+
+
+def get_meta_value(key: str, *, db_path: Path | None = None, default: str = "") -> str:
+    path = db_path or get_usage_db_path()
+    if not path.is_file():
+        return default
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect(path, read_only=True)
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (str(key),)).fetchone()
+        return str(row[0]) if row else default
+    except Exception:
+        return default
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def set_meta_value(key: str, value: str, *, db_path: Path | None = None) -> None:
+    path = db_path or get_usage_db_path()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect(path)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (str(key), str(value)))
+        conn.execute("COMMIT")
+    except Exception:
+        if conn is not None:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def list_watcher_cursor_keys(prefix: str = "", *, db_path: Path | None = None) -> set[str]:
+    path = db_path or get_usage_db_path()
+    if not path.is_file():
+        return set()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect(path, read_only=True)
+        if prefix:
+            rows = conn.execute("SELECT file_key FROM watcher_cursors WHERE file_key LIKE ?", (f"{prefix}%",)).fetchall()
+        else:
+            rows = conn.execute("SELECT file_key FROM watcher_cursors").fetchall()
+        return {str(r[0]) for r in rows if r and r[0]}
+    except Exception:
+        return set()
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
                 pass
 
 
@@ -447,6 +534,8 @@ def commit_watcher_batch(
     cursor: dict[str, Any] | None = None,
     db_path: Path | None = None,
     now_ts: float | None = None,
+    refresh_sidecar: bool = True,
+    expected_reset_epoch: float | None = None,
 ) -> dict[str, int]:
     """Atomically commit deduplicated watcher token events + byte-offset cursor in one SQLite transaction.
 
@@ -458,14 +547,14 @@ def commit_watcher_batch(
     ts = now_ts if now_ts is not None else time.time()
     today_day = _today_str(ts)
     path = db_path or get_usage_db_path()
-    inserted = 0
-    skipped_dup = 0
-    skipped_reset = 0
-    tokens_added = 0
 
     deadline = time.monotonic() + 5.0
     attempt = 0
     while True:
+        inserted = 0
+        skipped_dup = 0
+        skipped_reset = 0
+        tokens_added = 0
         conn: sqlite3.Connection | None = None
         try:
             conn = _connect(path)
@@ -479,6 +568,18 @@ def commit_watcher_batch(
                     reset_epoch = 0.0
 
             cutoff_day = (datetime.fromtimestamp(ts) - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%d")
+
+            if expected_reset_epoch is not None and reset_epoch > float(expected_reset_epoch) + 1e-6:
+                # A concurrent reset_usage() occurred between watcher read and commit:
+                # abort committing stale pre-reset deltas so the next poll recomputes cleanly.
+                conn.rollback()
+                return {
+                    "inserted": 0,
+                    "skipped_dup": 0,
+                    "skipped_reset": len(events),
+                    "tokens_added": 0,
+                    "reset_race": 1,
+                }
 
             for ev in events:
                 ev_ts_raw = ev.get("event_ts")
@@ -600,7 +701,7 @@ def commit_watcher_batch(
             conn.execute("COMMIT")
             conn.close()
             conn = None
-            if inserted > 0:
+            if inserted > 0 and refresh_sidecar:
                 _refresh_compact_sidecar(path, ts)
             return {
                 "inserted": inserted,
@@ -1322,17 +1423,19 @@ def reset_usage(*, db_path: Path | None = None) -> dict[str, Any]:
         conn.execute("DELETE FROM effort_usage")
         conn.execute("DELETE FROM source_effort_usage")
         conn.execute("DELETE FROM ingested_events")
-        # Reset cumulative baselines while preserving byte offsets so pre-reset lines cannot resurrect
+        # Preserve cumulative last_* baselines & byte offsets so post-reset deltas (cur - last) are exact
+        # while preventing pre-reset lines from resurrecting!
         conn.execute(
             """
             UPDATE watcher_cursors
-            SET last_in = 0, last_out = 0, last_reason = 0, last_cached = 0,
-                reset_epoch_ts = ?, updated_ts = ?
+            SET reset_epoch_ts = ?, updated_ts = ?
             """,
             (now, now),
         )
         for key in _ARCHIVED_KEYS:
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '0')", (key,))
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('antigravity_history_imported_ts', '0')")
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('codex_history_imported_ts', '0')")
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('reset_epoch_ts', ?)", (str(now),))
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('updated_ts', ?)", (str(now),))
         conn.execute("COMMIT")

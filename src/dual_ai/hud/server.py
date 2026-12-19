@@ -447,6 +447,7 @@ def _make_handler(broker: HudBroker, html_template: str):
                     pass
                 finally:
                     broker.unsubscribe(q)
+                    self.close_connection = True
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
@@ -675,34 +676,18 @@ def _make_handler(broker: HudBroker, html_template: str):
                         else:
                             orch.consult(brief, mode=mode, leader="hud", target=target, requested_effort=effort, emit_hud=True, run_id=run_id)
                     except Exception as exc:
-                        broker.publish(
-                            {
-                                "run_id": run_id,
-                                "seq": 999999,
-                                "ts": time.time(),
-                                "elapsed_sec": 0.0,
-                                "type": "run.error",
-                                "phase": "verify",
-                                "node": "hub",
-                                "summary": redact_secrets(str(exc)),
-                                "files": [],
-                                "payload": {},
-                            }
+                        from dual_ai.events import emit_session_event
+
+                        emit_session_event(
+                            "error",
+                            run_id=run_id,
+                            summary=redact_secrets(str(exc)),
+                            emit_hud=True,
+                            wake_hud=False,
                         )
 
                 threading.Thread(target=_run_bg, name="HudDispatchWorker", daemon=True).start()
                 self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "dispatched": True, "run_id": run_id})
-                return
-
-            if path == "/api/codex/import-history":
-                try:
-                    imp = import_codex_history()
-                    stats = get_usage_summary()
-                    clink = get_codex_linkage_status()
-                    broker.invalidate_runtime()
-                    self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "import_result": imp, "usage": stats, "codex_linkage": clink}))
-                except Exception as exc:
-                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})

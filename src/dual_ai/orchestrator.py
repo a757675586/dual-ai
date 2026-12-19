@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import subprocess
 import time
 import uuid
 from typing import Any
@@ -27,7 +28,7 @@ from dual_ai.router import (
     select_candidates,
     select_diverse_debate_panel,
 )
-from dual_ai.security import load_safe_materials, redact_secrets
+from dual_ai.security import SecurityError, load_safe_materials, redact_secrets
 from dual_ai.types import InvokeResult, ModelCapabilities, ProviderConfig, ProviderStatus, RouteDecision, TokenUsage, WorkerResult
 from dual_ai.usage_store import record_usage
 
@@ -643,9 +644,17 @@ class DualAIOrchestrator:
 
         prompt = _build_worker_prompt(leader, resolved_mode, brief, files)
         restricted_families: set[str] = set()
+        budget_deadline = (time.monotonic() + float(timeout_cap_sec)) if timeout_cap_sec else None
         for decision in candidates:
             if decision.family in restricted_families:
                 continue
+            rem_cap = timeout_cap_sec
+            if budget_deadline is not None:
+                rem = int(budget_deadline - time.monotonic())
+                if rem < 8:
+                    notices.append("总超时预算已耗尽，停止继续改道。")
+                    break
+                rem_cap = rem
             if decision.clamped and requested_effort:
                 notices.append(
                     f"{decision.alias}({decision.model}) 不支持思考强度 {requested_effort}，已自动适配为 {decision.effort}。"
@@ -657,7 +666,7 @@ class DualAIOrchestrator:
                     stage="review",
                     bus=bus,
                     files=file_list,
-                    timeout_cap_sec=timeout_cap_sec,
+                    timeout_cap_sec=rem_cap,
                 )
                 bus.emit(
                     "phase.changed" if attached else "run.completed",
@@ -680,14 +689,21 @@ class DualAIOrchestrator:
                     usage=worker_res.usage,
                     response=worker_res.response,
                 )
-            except ProviderUnavailable as exc:
-                notices.append(f"{decision.alias} {exc}")
+            except SecurityError:
+                raise
+            except (ProviderUnavailable, subprocess.TimeoutExpired, OSError, RuntimeError) as exc:
+                err_txt = (
+                    f"执行超时（>{rem_cap or self.config.get('timeout_sec', 180)}s）"
+                    if isinstance(exc, subprocess.TimeoutExpired)
+                    else redact_secrets(str(exc))
+                )
+                notices.append(f"{decision.alias} {err_txt}")
                 bus.emit(
                     "worker.failed",
                     phase="review",
                     node=decision.alias,
                     model=decision.model,
-                    summary=str(exc),
+                    summary=err_txt[:180],
                     files=file_list,
                 )
                 if isinstance(exc, ProviderLimitReached):

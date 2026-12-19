@@ -155,6 +155,50 @@ async function bootDesktop() {
     })
     .catch(() => {});
 
+  // Throttled / coalesced metadata sync (prevents bursts of worker.completed or usage ticks from flooding invoke)
+  let lightRefreshInFlight = false;
+  let lightRefreshPending = false;
+  let lightRefreshTimer = null;
+
+  const runLightRefresh = () => {
+    if (lightRefreshInFlight) {
+      lightRefreshPending = true;
+      return;
+    }
+    lightRefreshInFlight = true;
+    invoke("get_snapshot")
+      .then((snap) => {
+        if (snap) {
+          ui.applySnapshot(
+            {
+              history: snap.history,
+              metrics: snap.metrics,
+              active_runs: snap.active_runs,
+              focused_run_id: snap.focused_run_id,
+              active_runs_revision: snap.active_runs_revision,
+            },
+            { metadataOnly: true }
+          );
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        lightRefreshInFlight = false;
+        if (lightRefreshPending) {
+          lightRefreshPending = false;
+          scheduleLightRefresh(120);
+        }
+      });
+  };
+
+  const scheduleLightRefresh = (delayMs = 250) => {
+    if (lightRefreshTimer) clearTimeout(lightRefreshTimer);
+    lightRefreshTimer = setTimeout(() => {
+      lightRefreshTimer = null;
+      runLightRefresh();
+    }, delayMs);
+  };
+
   const evApi = getTauriEvent();
   if (evApi && typeof evApi.listen === "function") {
     await evApi.listen("dual-ai-active-runs", (event) => {
@@ -164,27 +208,16 @@ async function bootDesktop() {
       }
     });
 
+    await evApi.listen("dual-ai-usage", () => {
+      scheduleLightRefresh(150);
+    });
+
     await evApi.listen("dual-ai-event", (event) => {
       const ev = event && event.payload;
       if (!ev) return;
       ui.ingestLiveEvent(ev);
       if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started" || ev.type === "worker.completed") {
-        invoke("get_snapshot")
-          .then((snap) => {
-            if (snap) {
-              ui.applySnapshot(
-                {
-                  history: snap.history,
-                  metrics: snap.metrics,
-                  active_runs: snap.active_runs,
-                  focused_run_id: snap.focused_run_id,
-                  active_runs_revision: snap.active_runs_revision,
-                },
-                { metadataOnly: true }
-              );
-            }
-          })
-          .catch(() => {});
+        scheduleLightRefresh(220);
       }
     });
 
@@ -228,29 +261,11 @@ async function bootDesktop() {
   }
 
   // Low-frequency metadata sync (30s) & tab-wakeup sync so midnight rollover / external CLI updates stay fresh
-  const lightRefresh = () => {
-    invoke("get_snapshot")
-      .then((snap) => {
-        if (snap) {
-          ui.applySnapshot(
-            {
-              history: snap.history,
-              metrics: snap.metrics,
-              active_runs: snap.active_runs,
-              focused_run_id: snap.focused_run_id,
-              active_runs_revision: snap.active_runs_revision,
-            },
-            { metadataOnly: true }
-          );
-        }
-      })
-      .catch(() => {});
-  };
   setInterval(() => {
-    if (!document.hidden) lightRefresh();
+    if (!document.hidden) runLightRefresh();
   }, 30000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) lightRefresh();
+    if (!document.hidden) runLightRefresh();
   });
 }
 

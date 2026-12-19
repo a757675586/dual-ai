@@ -11,6 +11,7 @@ Strict invariants:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import sys
 import threading
 import time
 from typing import Any
+import uuid
 
 from dual_ai.config import (
     DEFAULT_GATEWAY_PORT,
@@ -30,7 +32,16 @@ from dual_ai.config import (
 )
 from dual_ai.events import RunEventBus, post_hud_event, sanitize_run_id
 from dual_ai.types import TokenUsage
-from dual_ai.usage_store import commit_watcher_batch, get_reset_epoch_ts, get_usage_summary, load_watcher_cursor
+from dual_ai.usage_store import (
+    commit_watcher_batch,
+    get_meta_value,
+    get_reset_epoch_ts,
+    get_usage_summary,
+    list_watcher_cursor_keys,
+    load_watcher_cursor,
+    refresh_compact_sidecar,
+    set_meta_value,
+)
 
 
 _MAX_LIVE_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MiB cap per file per live tick
@@ -299,18 +310,16 @@ def _extract_usage_and_lifecycle(
     lifecycle_events: list[dict[str, Any]] = []
 
     sid = str(session_state.get("session_id") or "")
-    has_usage_records = bool(cursor_state.get("has_usage_records", False))
+    # Pre-scan batch so an earlier token_count never double-counts when token_usage_record is present in same chunk
+    has_usage_records = bool(cursor_state.get("has_usage_records", False)) or any(
+        ev.get("type") == "token_usage_record" for ev in records
+    )
     last_in = int(cursor_state.get("last_in") or 0)
     last_out = int(cursor_state.get("last_out") or 0)
     last_reason = int(cursor_state.get("last_reason") or 0)
     last_cached = int(cursor_state.get("last_cached") or 0)
-    cursor_reset = float(cursor_state.get("reset_epoch_ts") or 0.0)
+    cursor_reset = max(float(cursor_state.get("reset_epoch_ts") or 0.0), float(reset_epoch or 0.0))
     need_baseline = bool(establish_baseline_first)
-
-    if reset_epoch > 0.0 and reset_epoch > cursor_reset:
-        last_in = last_out = last_reason = last_cached = 0
-        need_baseline = True
-        cursor_reset = reset_epoch
 
     for ev in records:
         etype = ev.get("type")
@@ -450,6 +459,11 @@ def _extract_usage_and_lifecycle(
                     last_in, last_out, last_reason, last_cached = cur_in, cur_out, cur_rea, cur_cac
                     need_baseline = False
                     continue
+                if reset_epoch > 0.0 and ev_ts < reset_epoch:
+                    # Pre-reset cumulative record: advance baseline accurately without emitting pre-reset tokens
+                    if cur_in >= last_in and cur_out >= last_out:
+                        last_in, last_out, last_reason, last_cached = cur_in, cur_out, cur_rea, cur_cac
+                    continue
                 if cur_in < last_in or cur_out < last_out:
                     # Counter reset or rollover: re-establish baseline cleanly
                     last_in, last_out, last_reason, last_cached = cur_in, cur_out, cur_rea, cur_cac
@@ -570,8 +584,9 @@ class CodexSessionWatcher:
                 # Close prior unclosed turn cleanly
                 if active and not active.get("closed"):
                     self._close_turn(sid, active, hud_cfg, reason="done", duration_ms=0)
-                turn_id = str(lev.get("turn_id") or "")
-                run_id = sanitize_run_id(f"codex_{sid[:12]}_{turn_id[:6] or int(now)}")
+                turn_id = str(lev.get("turn_id") or "").strip()
+                turn_tag = hashlib.sha1(turn_id.encode("utf-8")).hexdigest()[:16] if turn_id else uuid.uuid4().hex[:12]
+                run_id = sanitize_run_id(f"codex_{sid[:12]}_{turn_tag}")
                 bus = RunEventBus(
                     run_id,
                     hud_config=hud_cfg,
@@ -758,8 +773,10 @@ class CodexSessionWatcher:
                 # First encounter in live-watch mode: start at EOF for existing files (>30s old),
                 # or offset 0 for brand-new files just created.
                 meta = _scan_header_metadata(path)
+                if len(self._session_meta_cache) > 512:
+                    self._session_meta_cache.clear()
                 self._session_meta_cache[file_key] = meta
-                start_off = 0 if (now - st.st_mtime) <= _NEW_FILE_FROM_ZERO_SEC and st.st_size < 256 * 1024 else int(st.st_size)
+                start_off = 0 if (now - st.st_mtime) <= _NEW_FILE_FROM_ZERO_SEC and st.st_size < 4 * 1024 * 1024 else int(st.st_size)
                 init_cursor = {
                     "file_key": file_key,
                     "session_id": meta["session_id"],
@@ -827,6 +844,7 @@ class CodexSessionWatcher:
                 cursor=updated_cursor,
                 db_path=self._db_path,
                 now_ts=now,
+                expected_reset_epoch=reset_epoch,
             )
             total_inserted += int(res.get("inserted") or 0)
             if watch_live and life_events:
@@ -909,12 +927,16 @@ def import_codex_history(
             }
             offset = 0
             file_size = int(st.st_size)
+            last_fsize = file_size
+            last_fmtime = int(st.st_mtime_ns)
             while offset < file_size:
                 records, new_offset, fsize, fmtime = _parse_bounded_jsonl_chunk(
                     path,
                     start_offset=offset,
                     max_bytes=_MAX_IMPORT_CHUNK_BYTES,
                 )
+                last_fsize = fsize
+                last_fmtime = fmtime
                 if new_offset <= offset:
                     break
                 offset = new_offset
@@ -926,35 +948,43 @@ def import_codex_history(
                     establish_baseline_first=False,
                     reset_epoch=reset_epoch,
                 )
-                # Preserve existing live-tail cursor offset if already further ahead; otherwise advance
-                cursor_to_save = None
-                if offset >= fsize:
-                    prev_off = int(existing_cursor["byte_offset"]) if existing_cursor else 0
-                    cursor_to_save = {
-                        "file_key": file_key,
-                        "session_id": sid,
-                        "file_path": str(path),
-                        "byte_offset": max(prev_off, offset),
-                        "file_size": fsize,
-                        "mtime_ns": fmtime,
-                        "has_usage_records": bool(temp_cursor["has_usage_records"]),
-                        "last_in": int(temp_cursor["last_in"]),
-                        "last_out": int(temp_cursor["last_out"]),
-                        "last_reason": int(temp_cursor["last_reason"]),
-                        "last_cached": int(temp_cursor["last_cached"]),
-                        "reset_epoch_ts": max(reset_epoch, float(temp_cursor["reset_epoch_ts"] or 0.0)),
-                    }
-                if tok_events or cursor_to_save is not None:
+                if tok_events:
                     res = commit_watcher_batch(
                         events=tok_events,
-                        cursor=cursor_to_save,
+                        cursor=None,
                         db_path=db_path,
                         now_ts=now,
+                        refresh_sidecar=False,
                     )
                     events_inserted += int(res.get("inserted") or 0)
                     skipped_dup += int(res.get("skipped_dup") or 0)
                     skipped_reset += int(res.get("skipped_reset") or 0)
                     tokens_added += int(res.get("tokens_added") or 0)
+            prev_off = int(existing_cursor["byte_offset"]) if existing_cursor else 0
+            final_cursor = {
+                "file_key": file_key,
+                "session_id": sid,
+                "file_path": str(path),
+                "byte_offset": max(prev_off, offset),
+                "file_size": last_fsize,
+                "mtime_ns": last_fmtime,
+                "has_usage_records": bool(temp_cursor["has_usage_records"]),
+                "last_in": int(temp_cursor["last_in"]),
+                "last_out": int(temp_cursor["last_out"]),
+                "last_reason": int(temp_cursor["last_reason"]),
+                "last_cached": int(temp_cursor["last_cached"]),
+                "reset_epoch_ts": max(reset_epoch, float(temp_cursor["reset_epoch_ts"] or 0.0)),
+            }
+            commit_watcher_batch(
+                events=[],
+                cursor=final_cursor,
+                db_path=db_path,
+                now_ts=now,
+                refresh_sidecar=False,
+            )
+        set_meta_value("codex_history_imported_ts", str(now), db_path=db_path)
+    if events_inserted > 0:
+        refresh_compact_sidecar(db_path=db_path, now_ts=now)
 
     return {
         "ok": True,
@@ -1003,6 +1033,26 @@ def get_codex_linkage_status(
 
     usage = get_usage_summary(db_path=db_path, source_filter="codex")
     codex_tokens = int((usage.get("source_totals") or {}).get("codex") or 0)
+    reset_epoch = get_reset_epoch_ts(db_path=db_path)
+    try:
+        imported_ts = float(get_meta_value("codex_history_imported_ts", db_path=db_path, default="0") or 0.0)
+    except ValueError:
+        imported_ts = 0.0
+    known_keys = list_watcher_cursor_keys("codex:", db_path=db_path)
+    unimported_count = 0
+    for f in files:
+        fk = f"codex:{_extract_session_id_from_path(f)}"
+        if fk in known_keys:
+            continue
+        if reset_epoch > 0.0:
+            try:
+                if f.stat().st_mtime <= reset_epoch:
+                    continue
+            except OSError:
+                continue
+        unimported_count += 1
+    history_dismissed = bool(sync_cfg.get("codex_history_dismissed", False))
+    unimported_avail = unimported_count > 0 and imported_ts <= 0.0 and not history_dismissed
 
     py_exe = sys.executable or "python"
     src_dir = str(Path(__file__).resolve().parent.parent)
@@ -1022,17 +1072,14 @@ def get_codex_linkage_status(
         "codex_installed": bool(detect_cli_binary("codex")),
         "codex_home_exists": chome.is_dir(),
         "session_files_count": len(files),
+        "unimported_files_count": unimported_count,
         "date_range": {"min_day": days[0], "max_day": days[-1]} if days else None,
         "mcp_registered": mcp_registered,
         "codex_tokens_recorded": codex_tokens,
-        "unimported_history_available": (
-            len(files) > 0
-            and codex_tokens == 0
-            and not bool(sync_cfg.get("codex_history_dismissed", False))
-        ),
+        "unimported_history_available": unimported_avail,
         "session_watch_enabled": bool(sync_cfg.get("codex_session_watch", True)),
         "usage_sync_enabled": bool(sync_cfg.get("codex_usage_sync", True)),
-        "history_dismissed": bool(sync_cfg.get("codex_history_dismissed", False)),
+        "history_dismissed": history_dismissed,
         "mcp_add_command": mcp_add_cmd,
         "mcp_remove_command": mcp_remove_cmd,
         "gateway_ephemeral_command": gateway_ephemeral_cmd,

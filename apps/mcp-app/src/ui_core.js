@@ -507,7 +507,7 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
-  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.2.1";
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.2.4";
   if (isDesktop) document.body.classList.add("is-desktop");
 
   const storedTheme = (() => {
@@ -623,6 +623,11 @@ export function mountDualAIGlassUI(bridge) {
     agyBanner: null,
     usageStats: null,
     usagePeriod: "daily", // "daily" | "weekly" | "cumulative"
+    usageFetchEpoch: 0,
+    gwTokenReveal: "",
+    gwTokenRevealedPlain: false,
+    lastScrolledSessionId: "",
+    lastSessionsUserScrollMs: 0,
     usageGroup: "model", // "model" | "provider"
     usageSource: "all", // "all" | "antigravity" | "codex" | "dual"
     usageYear: null, // null (rolling 53w) | 2026 | ...
@@ -1700,7 +1705,23 @@ export function mountDualAIGlassUI(bridge) {
       return "";
     }
     if (/^(?:Antigravity|Gemini CLI)\s*(?:日常对话|对话|Live chat)$/i.test(s)) return "";
-    return s.length > 18 ? s.slice(0, 18) + "…" : s;
+    return s.length > 36 ? s.slice(0, 36) + "…" : s;
+  }
+
+  function recordLiveSeq(runId, seq) {
+    const rid = String(runId || "");
+    const num = Number(seq || 0);
+    if (!rid || num <= 0) return;
+    const prev = state.liveSeqByRun.get(rid) || 0;
+    if (num > prev) {
+      state.liveSeqByRun.delete(rid);
+      state.liveSeqByRun.set(rid, num);
+      while (state.liveSeqByRun.size > 200) {
+        const oldest = state.liveSeqByRun.keys().next().value;
+        if (!oldest) break;
+        state.liveSeqByRun.delete(oldest);
+      }
+    }
   }
 
   function getRunningSessions() {
@@ -1718,10 +1739,14 @@ export function mountDualAIGlassUI(bridge) {
         const aSub = a.is_subagent ? 1 : 0;
         const bSub = b.is_subagent ? 1 : 0;
         if (aSub !== bSub) return aSub - bSub;
-        return Number(b.last_event_at || b.started_at || 0) - Number(a.last_event_at || a.started_at || 0);
+        const aStart = Number(a.started_at || 0) || Number.MAX_SAFE_INTEGER;
+        const bStart = Number(b.started_at || 0) || Number.MAX_SAFE_INTEGER;
+        if (aStart !== bStart) return aStart - bStart;
+        return getStableSessionOrdinal(a) - getStableSessionOrdinal(b);
       });
-    // Top bar keeps primary conversations clean when any main conversation is running
-    const primaries = active.filter((r) => !r.is_subagent);
+    // Top bar keeps primary conversations clean when any main conversation is running,
+    // while preserving a user-pinned subagent if explicitly focused.
+    const primaries = active.filter((r) => !r.is_subagent || (state.pinnedRunId && r.run_id === state.pinnedRunId));
     return primaries.length > 0 ? primaries : active;
   }
 
@@ -1944,7 +1969,7 @@ export function mountDualAIGlassUI(bridge) {
         if (evs.length) {
           state.runEventsCache.set(rid, evs.slice(-500));
           const maxSeq = evs.reduce((m, e) => Math.max(m, Number(e.seq || 0)), 0);
-          state.liveSeqByRun.set(rid, Math.max(state.liveSeqByRun.get(rid) || 0, maxSeq));
+          recordLiveSeq(rid, maxSeq);
           if (state.selectionEpoch === epoch && state.viewMode === "live" && state.runId === rid) {
             hydrateDisplayedRunFromEvents(rid, evs, { allowLiveEffects: false });
             renderTopbar();
@@ -2005,10 +2030,16 @@ export function mountDualAIGlassUI(bridge) {
       };
       state.accts.push(item);
     }
-    Object.assign(item, patch);
-    if (patch.model && !patch.displayName) {
-      const info = lookupRosterDisplay(k, patch.model);
-      item.displayName = info.displayName || patch.model;
+    const safePatch = { ...patch };
+    for (const keepKey of ["model", "effort", "providerLabel", "displayName"]) {
+      if (safePatch[keepKey] === "" && item[keepKey]) {
+        delete safePatch[keepKey];
+      }
+    }
+    Object.assign(item, safePatch);
+    if (safePatch.model && !safePatch.displayName) {
+      const info = lookupRosterDisplay(k, safePatch.model);
+      item.displayName = info.displayName || safePatch.model;
     }
     return item;
   }
@@ -2018,7 +2049,7 @@ export function mountDualAIGlassUI(bridge) {
     const seq = Number(ev.seq || 0);
     const runId = String(ev.run_id || "");
     if (live && updateLiveCursor && runId && seq > 0) {
-      state.liveSeqByRun.set(runId, Math.max(state.liveSeqByRun.get(runId) || 0, seq));
+      recordLiveSeq(runId, seq);
     }
     if (live && state.viewMode !== "live") {
       if (ev.type === "run.started") {
@@ -2134,11 +2165,11 @@ export function mountDualAIGlassUI(bridge) {
       state.running = true;
       if (p.dialog_title && (p.title_is_official || !state.dialogTitle)) {
         state.dialogTitle = String(p.dialog_title);
-        if (p.title_is_official && ev.summary === "同步对话标题") {
+        if (p.silent_title_sync || (p.title_is_official && ev.summary === "同步对话标题")) {
           return;
         }
       }
-      if (p.heartbeat) return;
+      if (p.silent_title_sync || p.heartbeat) return;
       if (ev.summary) {
         const isToolStep = Boolean(p.stage_key || (p.i18n && p.i18n.key === "chat.tool") || /第\s*\d+\s*步/.test(String(ev.summary)));
         state.steps.push({
@@ -2316,11 +2347,21 @@ export function mountDualAIGlassUI(bridge) {
   function renderTopbar() {
     topTitle.textContent = t("route");
     topTitle.title = L("回到路由视图", "Back to Routing");
-    themeBtn.title = L("切换液态玻璃主题", "Toggle Liquid Glass theme");
-    pinBtn.title = L("置顶窗口", "Always on top");
-    nextScreenBtn.title = L("切换显示器", "Move to next monitor");
-    pillBtn.title = L("折叠为迷你玻璃胶囊", "Collapse to mini glass capsule");
-    hideBtn.title = L("隐藏到托盘", "Hide to tray");
+    const themeLabel = L("切换液态玻璃主题", "Toggle Liquid Glass theme");
+    const pinLabel = L("置顶窗口", "Always on top");
+    const nextScreenLabel = L("切换显示器", "Move to next monitor");
+    const pillLabel = L("折叠为迷你玻璃胶囊", "Collapse to mini glass capsule");
+    const hideLabel = L("隐藏到托盘", "Hide to tray");
+    themeBtn.title = themeLabel;
+    themeBtn.setAttribute("aria-label", themeLabel);
+    pinBtn.title = pinLabel;
+    pinBtn.setAttribute("aria-label", pinLabel);
+    nextScreenBtn.title = nextScreenLabel;
+    nextScreenBtn.setAttribute("aria-label", nextScreenLabel);
+    pillBtn.title = pillLabel;
+    pillBtn.setAttribute("aria-label", pillLabel);
+    hideBtn.title = hideLabel;
+    hideBtn.setAttribute("aria-label", hideLabel);
     cliGuideTitle.textContent = L("尚未检测到本机 dual-ai CLI 引擎", "Local dual-ai CLI engine not detected");
     cliGuideSub.textContent = L(
       "桌面端负责实时可视化；在终端运行下方命令安装零依赖 Python 引擎并挂载 IDE 插件，完成后点击「重新检测」即可开始使用：",
@@ -2382,16 +2423,23 @@ export function mountDualAIGlassUI(bridge) {
     const isErr = !anyRunning && state.events.some((e) => e.type === "run.error");
     const isDone = !anyRunning && !idle && !isErr;
 
-    // Multi-Session Concurrent Dialog Strip (Workspace · Dialog Title pills — NEVER shows model names!)
+    // Multi-Session Concurrent Dialog Strip (Workspace · Dialog Title pills — keyed DOM diff, NEVER jumps!)
     sessionsBar.classList.toggle("show", multiLive);
     rtCard.classList.toggle("has-multi", multiLive);
     acctsList.classList.remove("is-multi");
     if (multiLive) {
       sessionsBadge.textContent = `${runningSessions.length} ${t("multiLive")}`;
-      sessionsList.textContent = "";
       const nowSec = Date.now() / 1000;
       const visibleSessions = runningSessions.slice(0, 8);
-      visibleSessions.forEach((r) => {
+      const existingById = new Map();
+      Array.from(sessionsList.children).forEach((node) => {
+        if (node && node.dataset && node.dataset.runId) {
+          existingById.set(node.dataset.runId, node);
+        }
+      });
+      const keepIds = new Set();
+      visibleSessions.forEach((r, idx) => {
+        keepIds.add(r.run_id);
         const isCurrent = r.run_id === state.runId;
         const secElapsed = r.started_at ? Math.max(0, nowSec - Number(r.started_at)) : 0;
         const parts = sessionDisplayParts(r, visibleSessions);
@@ -2402,30 +2450,71 @@ export function mountDualAIGlassUI(bridge) {
           r.brief ? r.brief.slice(0, 120) : "",
           r.conversation_id ? `#${String(r.conversation_id).slice(0, 8)}` : r.run_id,
         ].filter(Boolean);
-        const pill = el(
-          "button",
-          {
-            class: "session-pill" + (isCurrent ? " active" : "") + (parts.isSub ? " is-sub" : ""),
-            type: "button",
-            title: tooltipLines.join("\n"),
-            onClick: () => selectSession(r.run_id, { pin: true }),
-          },
-          [
-            el("span", { class: "session-pill-dot" }),
-            parts.ws ? el("span", { class: "session-pill-ws", text: parts.ws }) : null,
-            parts.ws && parts.title ? el("span", { class: "session-pill-sep", text: "·" }) : null,
-            parts.title ? el("span", { class: "session-pill-label", text: parts.title }) : null,
-            el("span", { class: "session-pill-time tabular", text: fmtDuration(secElapsed) }),
-          ]
-        );
-        sessionsList.appendChild(pill);
-      });
-      requestAnimationFrame(() => {
-        const activePill = sessionsList.querySelector(".session-pill.active");
-        if (activePill && typeof activePill.scrollIntoView === "function") {
-          activePill.scrollIntoView({ block: "nearest", inline: "nearest" });
+        const nextCls = "session-pill" + (isCurrent ? " active" : "") + (parts.isSub ? " is-sub" : "");
+        const nextTip = tooltipLines.join("\n");
+        const nextTime = fmtDuration(secElapsed);
+
+        let pill = existingById.get(r.run_id);
+        if (!pill) {
+          const wsEl = el("span", { class: "session-pill-ws" });
+          const sepEl = el("span", { class: "session-pill-sep", text: "·" });
+          const lblEl = el("span", { class: "session-pill-label" });
+          const timeEl = el("span", { class: "session-pill-time tabular" });
+          pill = el(
+            "button",
+            {
+              class: nextCls,
+              type: "button",
+              dataset: { runId: r.run_id },
+              title: nextTip,
+              onClick: () => selectSession(r.run_id, { pin: true }),
+            },
+            [el("span", { class: "session-pill-dot" }), wsEl, sepEl, lblEl, timeEl]
+          );
+          pill._wsEl = wsEl;
+          pill._sepEl = sepEl;
+          pill._lblEl = lblEl;
+          pill._timeEl = timeEl;
+        }
+        if (pill.className !== nextCls) pill.className = nextCls;
+        if (pill.title !== nextTip) pill.title = nextTip;
+        if (pill._wsEl) {
+          pill._wsEl.textContent = parts.ws || "";
+          pill._wsEl.style.display = parts.ws ? "" : "none";
+        }
+        if (pill._sepEl) {
+          pill._sepEl.style.display = parts.ws && parts.title ? "" : "none";
+        }
+        if (pill._lblEl) {
+          pill._lblEl.textContent = parts.title || "";
+          pill._lblEl.style.display = parts.title ? "" : "none";
+        }
+        if (pill._timeEl && pill._timeEl.textContent !== nextTime) {
+          pill._timeEl.textContent = nextTime;
+        }
+        const curAtIdx = sessionsList.children[idx];
+        if (curAtIdx !== pill) {
+          sessionsList.insertBefore(pill, curAtIdx || null);
         }
       });
+      Array.from(sessionsList.children).forEach((node) => {
+        if (!node.dataset || !keepIds.has(node.dataset.runId)) {
+          node.remove();
+        }
+      });
+      if (
+        state.runId &&
+        state.runId !== state.lastScrolledSessionId &&
+        Date.now() - state.lastSessionsUserScrollMs > 3000
+      ) {
+        state.lastScrolledSessionId = state.runId;
+        requestAnimationFrame(() => {
+          const activePill = sessionsList.querySelector(".session-pill.active");
+          if (activePill && typeof activePill.scrollIntoView === "function") {
+            activePill.scrollIntoView({ block: "nearest", inline: "nearest" });
+          }
+        });
+      }
       sessionsAutoBtn.className = "session-auto-btn" + (state.autoFollow ? " on" : "");
       sessionsAutoBtn.textContent = state.autoFollow
         ? `⚡ ${t("autoFollow")}`
@@ -2433,6 +2522,8 @@ export function mountDualAIGlassUI(bridge) {
       sessionsAutoBtn.title = state.autoFollow
         ? L("实时自动切换最新活跃对话（悬停时暂停切换）", "Auto-following active dialogs (pauses on hover)")
         : L("当前已锁定该工程对话框，点击恢复自动跟随", "Dialog locked — click to resume auto-follow");
+    } else {
+      state.lastScrolledSessionId = "";
     }
 
     // Card Heading
@@ -2599,10 +2690,15 @@ export function mountDualAIGlassUI(bridge) {
       const stateOrder = { active: 0, error: 1, done: 2, standby: 3 };
       const sortedList = [...list].sort((a, b) => (stateOrder[a.state] ?? 9) - (stateOrder[b.state] ?? 9));
       sortedList.forEach((a) => {
+        const expandableStep = [...state.steps]
+          .reverse()
+          .find((s) => s.acctKey === a.key && (s.response || (s.files && s.files.length)));
+        const hasExpandable = Boolean(expandableStep);
         const cls =
           "rt-acct " +
           (a.state === "active" ? "now" : a.state === "done" ? "done" : a.state === "error" ? "err" : "standby") +
-          (a.hit ? " hit" : "");
+          (a.hit ? " hit" : "") +
+          (hasExpandable ? " clickable" : "");
         const statusText =
           a.state === "active"
             ? L("推理中…", "Thinking…")
@@ -2616,24 +2712,36 @@ export function mountDualAIGlassUI(bridge) {
             ? localizeI18nObj(a.summaryI18n, a.summary || a.reason, { stripModel: a.displayName })
             : localizeI18nObj(a.reasonI18n, a.reason || a.summary, { stripModel: a.displayName });
         const errBadge = a.errorTag || (a.state === "error" ? L("改道", "Reroute") : "");
+        const subLineText = [a.model && a.model !== a.displayName ? a.model : "", acctSubText].filter(Boolean).join(" · ");
+        const toggleExpandStep = () => {
+          if (!expandableStep) return;
+          if (state.openSteps.has(expandableStep.id)) state.openSteps.delete(expandableStep.id);
+          else state.openSteps.add(expandableStep.id);
+          renderSteps();
+        };
         const li = el(
           "li",
           {
             class: cls,
             dataset: { key: a.key, state: a.state },
-            onClick: () => {
-              const targetStep = [...state.steps].reverse().find((s) => s.acctKey === a.key && (s.response || (s.files && s.files.length)));
-              if (targetStep) {
-                if (state.openSteps.has(targetStep.id)) state.openSteps.delete(targetStep.id);
-                else state.openSteps.add(targetStep.id);
-                renderSteps();
-              }
-            },
+            ...(hasExpandable
+              ? {
+                  role: "button",
+                  tabindex: "0",
+                  onClick: toggleExpandStep,
+                  onKeydown: (e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      toggleExpandStep();
+                    }
+                  },
+                }
+              : {}),
           },
           [
             el("div", { class: "rt-acct-top" }, [
               el("span", { class: "acct-dot" }),
-              el("span", { class: "acct-name", text: a.displayName }),
+              el("span", { class: "acct-name", text: a.displayName, title: a.displayName }),
               a.isSubagent
                 ? el("span", {
                     class: "acct-sub-badge",
@@ -2641,21 +2749,11 @@ export function mountDualAIGlassUI(bridge) {
                     title: a.subagentRole ? L(`子代理 · ${a.subagentRole}`, `Subagent · ${a.subagentRole}`) : L("当前对话子代理", "Active subagent"),
                   })
                 : null,
-              a.effort ? el("span", { class: "acct-mdl", text: String(a.effort).toUpperCase() }) : null,
+              a.effort ? el("span", { class: "acct-mdl", text: formatEffortLabel(a.effort), title: String(a.effort).toUpperCase() }) : null,
               errBadge && a.state === "error" ? el("span", { class: "acct-tag", text: errBadge }) : null,
               el("span", { class: "acct-status tabular", text: statusText }),
             ]),
-            acctSubText || (a.model && a.model !== a.displayName)
-              ? el("div", {
-                  class: "acct-why",
-                  text: [
-                    a.model && a.model !== a.displayName ? a.model : "",
-                    acctSubText,
-                  ]
-                    .filter(Boolean)
-                    .join(" · "),
-                })
-              : null,
+            subLineText ? el("div", { class: "acct-why", text: subLineText, title: subLineText }) : null,
           ]
         );
         a.hit = false;
@@ -2664,7 +2762,24 @@ export function mountDualAIGlassUI(bridge) {
     }
 
     // Idle Slot vs Decision Timeline
-    emptySlot.textContent = t("noRequestsYet");
+    emptySlot.textContent = "";
+    if (idle) {
+      emptySlot.appendChild(el("span", { text: t("noRequestsYet") }));
+      if (state.idleForced && state.events.length > 0) {
+        emptySlot.appendChild(
+          el("button", {
+            class: "glass-btn ghost",
+            type: "button",
+            text: L("查看上次记录", "View Last Run"),
+            onClick: () => {
+              state.idleForced = false;
+              renderTopbar();
+              renderRouteCard();
+            },
+          })
+        );
+      }
+    }
     emptySlot.classList.toggle("hidden", !idle);
     logWrap.classList.toggle("hidden", idle);
     if (!idle) renderSteps();
@@ -2985,26 +3100,31 @@ export function mountDualAIGlassUI(bridge) {
         if (rt) applyRuntime(rt);
       }
       if (bridge.getUsageStats) {
+        const epoch = ++state.usageFetchEpoch;
         try {
           const us = await bridge.getUsageStats({ sourceFilter: state.usageSource, year: state.usageYear });
-          if (us && us.usage) {
-            state.usageStats = us.usage;
-            state.usageBanner = null;
-          }
-          if (us && us.codex_linkage) {
-            state.codexLinkage = us.codex_linkage;
-          }
-          if (us && us.antigravity_linkage) {
-            state.antigravityLinkage = us.antigravity_linkage;
+          if (epoch === state.usageFetchEpoch) {
+            if (us && us.usage) {
+              state.usageStats = us.usage;
+              state.usageBanner = null;
+            }
+            if (us && us.codex_linkage) {
+              state.codexLinkage = us.codex_linkage;
+            }
+            if (us && us.antigravity_linkage) {
+              state.antigravityLinkage = us.antigravity_linkage;
+            }
           }
         } catch (uErr) {
-          state.usageBanner = {
-            ok: false,
-            text: L(
-              `读取 Token 统计失败：${String(uErr && uErr.message ? uErr.message : uErr)}`,
-              `Failed to load token usage: ${String(uErr && uErr.message ? uErr.message : uErr)}`
-            ),
-          };
+          if (epoch === state.usageFetchEpoch) {
+            state.usageBanner = {
+              ok: false,
+              text: L(
+                `读取 Token 统计失败：${String(uErr && uErr.message ? uErr.message : uErr)}`,
+                `Failed to load token usage: ${String(uErr && uErr.message ? uErr.message : uErr)}`
+              ),
+            };
+          }
         }
       }
       if (forceRefresh) {
@@ -3515,33 +3635,50 @@ export function mountDualAIGlassUI(bridge) {
       });
       container.appendChild(pGrid);
 
-      // Magpie Smart Paste Helper (with strict single-host/single-key anti-misrouting guard)
+      // Magpie Smart Paste Helper (triggered on paste or Enter — never interrupts typing!)
+      const applySmartPasteText = (rawText, inputEl) => {
+        const parsed = parseSmartPaste(rawText, state.lang);
+        if (!parsed) return false;
+        if (inputEl) inputEl.value = "";
+        if (parsed.error) {
+          state.providerBanner = { ok: false, text: parsed.error };
+          renderSettings();
+          return true;
+        }
+        if (parsed.base_url) f.base_url = parsed.base_url;
+        if (parsed.kind) f.kind = parsed.kind;
+        if (parsed.wire_api) f.wire_api = parsed.wire_api;
+        if (parsed.api_key) {
+          f.api_key = parsed.api_key;
+          f.auth_mode = state.vaultSupported ? "vault" : "env";
+        }
+        const mp = PROTO_OPTIONS.find((o) => o.kind === f.kind && o.wire_api === f.wire_api);
+        if (mp) f.protoKey = mp.key;
+        const hostTip = parsed.host ? L(`（目标域名：${parsed.host}）`, ` (host: ${parsed.host})`) : "";
+        state.providerBanner = { ok: true, text: `${t("smartPasteOk")}${hostTip}` };
+        renderSettings();
+        return true;
+      };
       const pasteInput = el("input", {
         class: "glass-input mono",
         type: "text",
         placeholder: t("smartPastePh"),
         autocomplete: "off",
-        onInput: (e) => {
-          const parsed = parseSmartPaste(e.target.value, state.lang);
-          if (!parsed) return;
-          e.target.value = "";
-          if (parsed.error) {
-            state.providerBanner = { ok: false, text: parsed.error };
-            renderSettings();
-            return;
+        onPaste: (e) => {
+          const text = (e.clipboardData && e.clipboardData.getData("text")) || "";
+          if (text) {
+            e.preventDefault();
+            applySmartPasteText(text, e.target);
+          } else {
+            setTimeout(() => applySmartPasteText(e.target.value, e.target), 0);
           }
-          if (parsed.base_url) f.base_url = parsed.base_url;
-          if (parsed.kind) f.kind = parsed.kind;
-          if (parsed.wire_api) f.wire_api = parsed.wire_api;
-          if (parsed.api_key) {
-            f.api_key = parsed.api_key;
-            f.auth_mode = state.vaultSupported ? "vault" : "env";
+        },
+        onKeydown: (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key === "Enter" && e.target.value.trim()) {
+            e.preventDefault();
+            applySmartPasteText(e.target.value, e.target);
           }
-          const mp = PROTO_OPTIONS.find((o) => o.kind === f.kind && o.wire_api === f.wire_api);
-          if (mp) f.protoKey = mp.key;
-          const hostTip = parsed.host ? L(`（目标域名：${parsed.host}）`, ` (host: ${parsed.host})`) : "";
-          state.providerBanner = { ok: true, text: `${t("smartPasteOk")}${hostTip}` };
-          renderSettings();
         },
       });
       container.appendChild(el("div", { class: "field" }, [el("label", { text: t("smartPasteLabel") }), pasteInput]));
@@ -4037,6 +4174,9 @@ export function mountDualAIGlassUI(bridge) {
         };
         state._sigMetrics = `${state.metrics.requests}:${state.metrics.reroutes}:${state.metrics.errors}:${state.metrics.last_error_run_id || ""}:${state.metrics.usage_day}:0:0`;
         state.confirmResetUsage = false;
+        state.agyBanner = null;
+        state.codexBanner = null;
+        state.usageYear = null;
         if (res && res.codex_linkage) state.codexLinkage = res.codex_linkage;
         if (res && res.antigravity_linkage) state.antigravityLinkage = res.antigravity_linkage;
         state.usageBanner = { ok: true, text: L("已清空全部 Token 用量记录。", "Cleared all token usage statistics.") };
@@ -4282,10 +4422,12 @@ export function mountDualAIGlassUI(bridge) {
       renderSettings();
       return;
     }
+    const epoch = ++state.usageFetchEpoch;
     state.busyAction = "usage-filter";
     renderSettings();
     try {
       const res = await bridge.getUsageStats({ sourceFilter: nextSource, year: nextYear });
+      if (epoch !== state.usageFetchEpoch) return;
       if (res && res.usage) {
         state.usageStats = res.usage;
         state.usageBanner = null;
@@ -4297,10 +4439,14 @@ export function mountDualAIGlassUI(bridge) {
         state.antigravityLinkage = res.antigravity_linkage;
       }
     } catch (err) {
-      state.usageBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+      if (epoch === state.usageFetchEpoch) {
+        state.usageBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+      }
     } finally {
-      state.busyAction = "";
-      if (state.view === "settings") safeRenderSettings();
+      if (epoch === state.usageFetchEpoch) {
+        state.busyAction = "";
+        if (state.view === "settings") safeRenderSettings();
+      }
     }
   }
 
@@ -4457,9 +4603,96 @@ export function mountDualAIGlassUI(bridge) {
       state.busyAction === "usage-filter" ||
       state.busyAction === "import-codex" ||
       state.busyAction === "import-antigravity" ||
+      state.busyAction === "import-all" ||
       state.busyAction === "reset-usage";
+    const unimportedAgy = safeNum(
+      alink && (alink.unimported_files_count ?? (alink.unimported_history_available ? alink.transcript_files_count : 0))
+    );
+    const unimportedCodex = safeNum(
+      clink && (clink.unimported_files_count ?? (clink.unimported_history_available ? clink.session_files_count : 0))
+    );
+    const hasAnyLocalHistoryFiles =
+      safeNum(alink && alink.transcript_files_count) > 0 || safeNum(clink && clink.session_files_count) > 0;
+    const totalUnimportedFiles = unimportedAgy + unimportedCodex;
 
-    // Card header + source filter tabs + clear controls
+    const triggerImportAvailableHistory = async () => {
+      if (isBusy) return;
+      const doAgy =
+        Boolean(bridge.importAntigravityHistory) &&
+        (unimportedAgy > 0 || (totalUnimportedFiles === 0 && safeNum(alink && alink.transcript_files_count) > 0));
+      const doCodex =
+        Boolean(bridge.importCodexHistory) &&
+        (unimportedCodex > 0 || (totalUnimportedFiles === 0 && safeNum(clink && clink.session_files_count) > 0));
+      if (doAgy && !doCodex) {
+        await triggerImportAntigravityHistory();
+        return;
+      }
+      if (doCodex && !doAgy) {
+        await triggerImportCodexHistory();
+        return;
+      }
+      if (!doAgy && !doCodex) return;
+      state.busyAction = "import-all";
+      state.usageBanner = null;
+      renderSettings();
+      let totalInserted = 0;
+      let totalTokens = 0;
+      const errs = [];
+      try {
+        try {
+          const rA = await bridge.importAntigravityHistory();
+          if (rA && rA.ok === false) errs.push(rA.error || "Antigravity");
+          else if (rA && rA.import_result) {
+            totalInserted += safeNum(rA.import_result.events_inserted);
+            totalTokens += safeNum(rA.import_result.tokens_added);
+          }
+          if (rA && rA.antigravity_linkage) state.antigravityLinkage = rA.antigravity_linkage;
+        } catch (e) {
+          errs.push(String(e && e.message ? e.message : e));
+        }
+        try {
+          const rC = await bridge.importCodexHistory();
+          if (rC && rC.ok === false) errs.push(rC.error || "Codex");
+          else if (rC && rC.import_result) {
+            totalInserted += safeNum(rC.import_result.events_inserted);
+            totalTokens += safeNum(rC.import_result.tokens_added);
+          }
+          if (rC && rC.codex_linkage) state.codexLinkage = rC.codex_linkage;
+        } catch (e) {
+          errs.push(String(e && e.message ? e.message : e));
+        }
+        if (bridge.getUsageStats) {
+          const epoch = ++state.usageFetchEpoch;
+          const fresh = await bridge.getUsageStats({ sourceFilter: state.usageSource, year: state.usageYear });
+          if (epoch === state.usageFetchEpoch && fresh) {
+            if (fresh.usage) state.usageStats = fresh.usage;
+            if (fresh.codex_linkage) state.codexLinkage = fresh.codex_linkage;
+            if (fresh.antigravity_linkage) state.antigravityLinkage = fresh.antigravity_linkage;
+          }
+        }
+        if (errs.length) {
+          state.usageBanner = { ok: false, text: errs.join(" · ") };
+        } else if (totalInserted > 0) {
+          state.usageBanner = {
+            ok: true,
+            text: L(
+              `已安全导入 ${totalInserted} 条历史记录（+${fmtTokensCodex(totalTokens)} tokens，自动幂等去重）。`,
+              `Imported ${totalInserted} historical records (+${fmtTokensCodex(totalTokens)} tokens, deduplicated).`
+            ),
+          };
+        } else {
+          state.usageBanner = {
+            ok: true,
+            text: L("本机所有历史日志均已同步，无需重复导入。", "All local historical logs are already imported."),
+          };
+        }
+      } finally {
+        state.busyAction = "";
+        if (state.view === "settings") safeRenderSettings();
+      }
+    };
+
+    // Card header + source filter tabs + permanent import entry + clear controls
     container.appendChild(
       el("div", { class: "settings-head" }, [
         el("div", { class: "settings-head-left" }, [
@@ -4482,6 +4715,23 @@ export function mountDualAIGlassUI(bridge) {
           ]),
         ]),
         el("div", { class: "action-row" }, [
+          !state.confirmResetUsage && hasAnyLocalHistoryFiles && (bridge.importAntigravityHistory || bridge.importCodexHistory)
+            ? el("button", {
+                class: "glass-btn" + (totalUnimportedFiles > 0 ? " active" : ""),
+                type: "button",
+                disabled: isBusy,
+                title: L("只读同步本机 Antigravity 与 Codex 历史日志（自动幂等去重）", "Read-only sync of local Antigravity & Codex logs (idempotent)"),
+                text:
+                  state.busyAction === "import-all" ||
+                  state.busyAction === "import-antigravity" ||
+                  state.busyAction === "import-codex"
+                    ? L("导入中…", "Importing…")
+                    : totalUnimportedFiles > 0
+                      ? L(`导入历史 (${totalUnimportedFiles})`, `Import (${totalUnimportedFiles})`)
+                      : L("同步历史", "Sync Logs"),
+                onClick: triggerImportAvailableHistory,
+              })
+            : null,
           ...(state.confirmResetUsage
             ? [
                 el("button", {
@@ -4530,13 +4780,14 @@ export function mountDualAIGlassUI(bridge) {
 
     // One-time non-blocking Antigravity (Gemini/Claude) historical transcript import banner
     if (alink && alink.unimported_history_available && !state.agyBanner) {
+      const agyCount = unimportedAgy || safeNum(alink.transcript_files_count);
       container.appendChild(
         el("div", { class: "cdx-import-bar" }, [
           el("span", {
             class: "cdx-import-text",
             text: L(
-              `检测到本机 ${alink.transcript_files_count} 份 Antigravity (Gemini / Claude) 官方对话日志，是否只读导入真实 Token 与缓存命中统计？（绝不存储对话内容，自动去重）`,
-              `Detected ${alink.transcript_files_count} local Antigravity (Gemini / Claude) transcripts. Import real token & cache stats read-only?`
+              `检测到本机 ${agyCount} 份 Antigravity (Gemini / Claude) 官方对话日志，是否只读导入真实 Token 与缓存命中统计？（绝不存储对话内容，自动去重）`,
+              `Detected ${agyCount} local Antigravity (Gemini / Claude) transcripts. Import real token & cache stats read-only?`
             ),
           }),
           el("div", { class: "action-row" }, [
@@ -4544,7 +4795,7 @@ export function mountDualAIGlassUI(bridge) {
               class: "glass-btn primary",
               type: "button",
               disabled: isBusy,
-              text: state.busyAction === "import-antigravity" ? L("导入中…", "Importing…") : L("导入 Gemini 记录", "Import Gemini Logs"),
+              text: state.busyAction === "import-antigravity" ? L("导入中…", "Importing…") : L("导入 Antigravity 记录", "Import Antigravity"),
               onClick: triggerImportAntigravityHistory,
             }),
             el("button", {
@@ -4554,7 +4805,7 @@ export function mountDualAIGlassUI(bridge) {
               text: L("忽略", "Dismiss"),
               onClick: () => {
                 if (state.antigravityLinkage) state.antigravityLinkage.unimported_history_available = false;
-                saveRuntimePatch({ sync: { antigravity_history_dismissed: true } }, { bannerKey: "agyBanner" });
+                saveRuntimePatch({ sync: { antigravity_history_dismissed: true } }, { bannerKey: "usageBanner" });
               },
             }),
           ]),
@@ -4565,14 +4816,16 @@ export function mountDualAIGlassUI(bridge) {
     // One-time non-blocking Codex historical log import banner
     if (clink && clink.unimported_history_available && !state.codexBanner) {
       const dr = clink.date_range;
-      const rangeTxt = dr && dr.min_day && dr.max_day ? `（${dr.min_day.slice(5)} ~ ${dr.max_day.slice(5)}）` : "";
+      const rangeZh = dr && dr.min_day && dr.max_day ? `（${dr.min_day.slice(5)} ~ ${dr.max_day.slice(5)}）` : "";
+      const rangeEn = dr && dr.min_day && dr.max_day ? ` (${dr.min_day.slice(5)} – ${dr.max_day.slice(5)})` : "";
+      const codexCount = unimportedCodex || safeNum(clink.session_files_count);
       container.appendChild(
         el("div", { class: "cdx-import-bar" }, [
           el("span", {
             class: "cdx-import-text",
             text: L(
-              `检测到本机 ${clink.session_files_count} 个 Codex 会话日志${rangeTxt}，是否只读导入到全年热力图？（绝不修改 config.toml，也不灌入 47B 旧数据库）`,
-              `Detected ${clink.session_files_count} local Codex session logs${rangeTxt}. Import read-only into the annual heatmap?`
+              `检测到本机 ${codexCount} 个 Codex 会话日志${rangeZh}，是否只读导入到全年热力图？（只读解析，绝不修改 config.toml）`,
+              `Detected ${codexCount} local Codex session logs${rangeEn}. Import read-only into the annual heatmap?`
             ),
           }),
           el("div", { class: "action-row" }, [
@@ -4580,7 +4833,7 @@ export function mountDualAIGlassUI(bridge) {
               class: "glass-btn primary",
               type: "button",
               disabled: isBusy,
-              text: state.busyAction === "import-codex" ? L("导入中…", "Importing…") : L("导入历史日志", "Import Logs"),
+              text: state.busyAction === "import-codex" ? L("导入中…", "Importing…") : L("导入 Codex 日志", "Import Codex"),
               onClick: triggerImportCodexHistory,
             }),
             el("button", {
@@ -4590,7 +4843,7 @@ export function mountDualAIGlassUI(bridge) {
               text: L("忽略", "Dismiss"),
               onClick: () => {
                 if (state.codexLinkage) state.codexLinkage.unimported_history_available = false;
-                saveRuntimePatch({ sync: { codex_history_dismissed: true } }, { bannerKey: "codexBanner" });
+                saveRuntimePatch({ sync: { codex_history_dismissed: true } }, { bannerKey: "usageBanner" });
               },
             }),
           ]),
@@ -4747,24 +5000,24 @@ export function mountDualAIGlassUI(bridge) {
         const dualT = safeNum(d.dual_tokens);
         const codexT = safeNum(d.codex_tokens);
         const agyT = safeNum(d.agy_tokens);
+        const dIn = safeNum(d.input_tokens);
+        const dCac = safeNum(d.cached_tokens);
+        const parts = [];
         if (activeSource === "all" && (dualT > 0 || codexT > 0 || agyT > 0)) {
-          const parts = [];
-          if (agyT > 0) parts.push(`Gemini/AGY ${fmtTokensCodex(agyT)}`);
+          if (agyT > 0) parts.push(`Antigravity ${fmtTokensCodex(agyT)}`);
           if (codexT > 0) parts.push(`Codex ${fmtTokensCodex(codexT)}`);
           if (dualT > 0) parts.push(`Dual AI ${fmtTokensCodex(dualT)}`);
-          const dIn = safeNum(d.input_tokens);
-          const dCac = safeNum(d.cached_tokens);
-          if (dIn > 0 && dCac > 0) {
-            parts.push(L(`缓存 ${Math.round((dCac / dIn) * 100)}%`, `Cache ${Math.round((dCac / dIn) * 100)}%`));
-          }
-          if (parts.length) lines.push(parts.join(" · "));
         }
+        if (dIn > 0 && dCac > 0) {
+          parts.push(L(`缓存 ${Math.round((dCac / dIn) * 100)}%`, `Cache ${Math.round((dCac / dIn) * 100)}%`));
+        }
+        if (parts.length) lines.push(parts.join(" · "));
         return lines.join("\n");
       };
 
       container.appendChild(
         el("div", { class: "cdx-hm-wrap", style: `--hm-weeks:${weeksCount}` }, [
-          el("div", { class: "cdx-hm-scroll" }, [
+          el("div", { class: "cdx-hm-scroll", onScroll: hideHmTip }, [
             el("div", { class: "cdx-hm-inner" }, [
               el(
                 "div",
@@ -4779,7 +5032,7 @@ export function mountDualAIGlassUI(bridge) {
                   const tipTxt = buildDotTip(d);
                   return el("div", {
                     class: dotCls,
-                    title: tipTxt,
+                    "aria-label": tipTxt || undefined,
                     onMouseenter: tipTxt ? (e) => showHmTip(e.currentTarget, tipTxt) : undefined,
                     onMouseleave: tipTxt ? hideHmTip : undefined,
                   });
@@ -5166,6 +5419,7 @@ export function mountDualAIGlassUI(bridge) {
     }
   }
 
+  let _gwTokenRevealTimer = null;
   async function triggerGatewayAction(action) {
     if (!bridge.gatewayAction) return;
     state.busyAction = `gw-${action}`;
@@ -5175,11 +5429,36 @@ export function mountDualAIGlassUI(bridge) {
       const res = await bridge.gatewayAction(action);
       if (res && res.runtime) applyRuntime(res.runtime);
       if ((action === "generate_token" || action === "get_token") && res && res.token) {
-        copyTextFeedback("gw-token", res.token);
-        state.runtimeBanner = {
-          ok: true,
-          text: L(`本地访问令牌已复制到剪贴板（${res.hint || ""}）。`, `Local gateway token copied to clipboard (${res.hint || ""}).`),
-        };
+        const copied = await copyTextFeedback("gw-token", res.token, { bannerKey: "runtimeBanner" });
+        if (copied) {
+          state.gwTokenReveal = "";
+          state.gwTokenRevealedPlain = false;
+          if (_gwTokenRevealTimer) {
+            clearTimeout(_gwTokenRevealTimer);
+            _gwTokenRevealTimer = null;
+          }
+          state.runtimeBanner = {
+            ok: true,
+            text: L(`本地访问令牌已复制到剪贴板（${res.hint || ""}）。`, `Local gateway token copied to clipboard (${res.hint || ""}).`),
+          };
+        } else {
+          state.gwTokenReveal = String(res.token);
+          state.gwTokenRevealedPlain = false;
+          if (_gwTokenRevealTimer) clearTimeout(_gwTokenRevealTimer);
+          _gwTokenRevealTimer = setTimeout(() => {
+            state.gwTokenReveal = "";
+            state.gwTokenRevealedPlain = false;
+            _gwTokenRevealTimer = null;
+            if (state.view === "settings") safeRenderSettings();
+          }, 30000);
+          state.runtimeBanner = {
+            ok: false,
+            text: L(
+              "当前环境剪贴板受限，令牌已暂存在下方（默认打码，30 秒后自动清除），请点击「显示」后手动复制。",
+              "Clipboard blocked in this sandbox. Token staged below (masked by default, auto-clears in 30s)."
+            ),
+          };
+        }
       } else if (action === "install_hooks") {
         state.runtimeBanner = {
           ok: true,
@@ -5233,8 +5512,53 @@ export function mountDualAIGlassUI(bridge) {
       container.appendChild(
         el("div", {
           class: "notice-banner " + (state.runtimeBanner.ok ? "ok" : "err"),
+          "aria-live": "polite",
           text: state.runtimeBanner.text,
         })
+      );
+    }
+
+    if (state.gwTokenReveal) {
+      const tokenBox = el("input", {
+        class: "glass-input mono",
+        type: state.gwTokenRevealedPlain ? "text" : "password",
+        readonly: "true",
+        "aria-label": L("本地网关访问令牌", "Local gateway access token"),
+        value: state.gwTokenReveal,
+        onClick: (e) => {
+          if (state.gwTokenRevealedPlain) {
+            e.target.focus();
+            e.target.select();
+          }
+        },
+      });
+      container.appendChild(
+        el("div", { class: "gw-token-reveal" }, [
+          tokenBox,
+          el("button", {
+            class: "glass-btn",
+            type: "button",
+            text: state.gwTokenRevealedPlain ? L("掩码", "Mask") : L("显示", "Show"),
+            onClick: () => {
+              state.gwTokenRevealedPlain = !state.gwTokenRevealedPlain;
+              renderSettings();
+            },
+          }),
+          el("button", {
+            class: "glass-btn",
+            type: "button",
+            text: L("清除", "Clear"),
+            onClick: () => {
+              state.gwTokenReveal = "";
+              state.gwTokenRevealedPlain = false;
+              if (_gwTokenRevealTimer) {
+                clearTimeout(_gwTokenRevealTimer);
+                _gwTokenRevealTimer = null;
+              }
+              renderSettings();
+            },
+          }),
+        ])
       );
     }
 
@@ -5809,10 +6133,15 @@ export function mountDualAIGlassUI(bridge) {
         state.metrics = snap.metrics;
         routeDirty = true;
         if (state.view === "settings" && bridge.getUsageStats && !state.providerForm) {
-          bridge.getUsageStats()
+          const epoch = ++state.usageFetchEpoch;
+          bridge
+            .getUsageStats({ sourceFilter: state.usageSource, year: state.usageYear })
             .then((us) => {
+              if (epoch !== state.usageFetchEpoch) return;
               if (us && us.usage) {
                 state.usageStats = us.usage;
+                if (us.codex_linkage) state.codexLinkage = us.codex_linkage;
+                if (us.antigravity_linkage) state.antigravityLinkage = us.antigravity_linkage;
                 safeRenderSettings();
               }
             })
@@ -5916,7 +6245,7 @@ export function mountDualAIGlassUI(bridge) {
         if (!isStillRunning && ageSec > 180) {
           state.runId = incomingRunId;
           state.lastSeq = Number(lastEv.seq || 0);
-          if (incomingRunId) state.liveSeqByRun.set(incomingRunId, state.lastSeq);
+          if (incomingRunId) recordLiveSeq(incomingRunId, state.lastSeq);
           state.idleForced = true;
           renderTopbar();
           renderRouteCard();
@@ -5988,26 +6317,43 @@ export function mountDualAIGlassUI(bridge) {
     } catch {}
   }
 
+  let _returnToLiveInFlight = false;
   async function returnToLive() {
-    state.viewMode = "live";
-    state.pendingLiveNotice = false;
-    state.idleForced = false;
-    state.pinnedRunId = "";
-    state.autoFollow = true;
-    state.runId = "";
-    state.lastSeq = 0;
-    state.events = [];
-    state.accts = [];
-    state.steps = [];
-    state.running = false;
-    if (bridge.getSnapshot) {
-      const snap = await bridge.getSnapshot();
+    if (_returnToLiveInFlight) return;
+    _returnToLiveInFlight = true;
+    const prevViewMode = state.viewMode;
+    let snap = null;
+    try {
+      if (bridge.getSnapshot) {
+        try {
+          snap = await bridge.getSnapshot();
+        } catch {
+          // Keep current replay view intact if transient network/IPC call fails
+          state.connectionOk = false;
+          renderTopbar();
+          return;
+        }
+      }
+      state.viewMode = "live";
+      state.pendingLiveNotice = false;
+      state.idleForced = false;
+      state.pinnedRunId = "";
+      state.autoFollow = true;
+      state.runId = "";
+      state.lastSeq = 0;
+      state.events = [];
+      state.accts = [];
+      state.steps = [];
+      state.running = false;
       if (snap) {
-        applySnapshot(snap, { coldStart: true });
+        applySnapshot(snap, { coldStart: false });
         return;
       }
+      if (prevViewMode === "replay") state.connectionOk = true;
+      renderAll();
+    } finally {
+      _returnToLiveInFlight = false;
     }
-    renderAll();
   }
 
   function renderAll() {
@@ -6027,9 +6373,14 @@ export function mountDualAIGlassUI(bridge) {
       renderRouteCard();
       if (state.view === "settings" && !state.providerForm) {
         if (bridge.getUsageStats) {
-          bridge.getUsageStats()
+          const epoch = ++state.usageFetchEpoch;
+          bridge
+            .getUsageStats({ sourceFilter: state.usageSource, year: state.usageYear })
             .then((us) => {
+              if (epoch !== state.usageFetchEpoch) return;
               if (us && us.usage) state.usageStats = us.usage;
+              if (us && us.codex_linkage) state.codexLinkage = us.codex_linkage;
+              if (us && us.antigravity_linkage) state.antigravityLinkage = us.antigravity_linkage;
               safeRenderSettings();
             })
             .catch(() => safeRenderSettings());
@@ -6048,14 +6399,28 @@ export function mountDualAIGlassUI(bridge) {
     }
     if (runningSessions.length >= 2) {
       const nowSec = Date.now() / 1000;
-      const pills = sessionsList.querySelectorAll(".session-pill-time");
-      runningSessions.slice(0, 8).forEach((r, idx) => {
-        if (pills[idx] && r.started_at) {
-          pills[idx].textContent = fmtDuration(Math.max(0, nowSec - Number(r.started_at)));
+      const byRun = new Map(runningSessions.slice(0, 8).map((r) => [r.run_id, r]));
+      Array.from(sessionsList.children).forEach((pill) => {
+        const rid = pill && pill.dataset ? pill.dataset.runId : "";
+        const r = rid ? byRun.get(rid) : null;
+        const timeEl = pill._timeEl || (pill.querySelector && pill.querySelector(".session-pill-time"));
+        if (r && r.started_at && timeEl) {
+          const txt = fmtDuration(Math.max(0, nowSec - Number(r.started_at)));
+          if (timeEl.textContent !== txt) timeEl.textContent = txt;
         }
       });
     }
   }, 500);
+
+  root.addEventListener("scroll", hideHmTip, { passive: true });
+  window.addEventListener("wheel", hideHmTip, { passive: true });
+  sessionsList.addEventListener(
+    "scroll",
+    () => {
+      state.lastSessionsUserScrollMs = Date.now();
+    },
+    { passive: true }
+  );
 
   if (window.matchMedia) {
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
@@ -6111,7 +6476,7 @@ export function mountDualAIGlassUI(bridge) {
       const evRunId = String(ev.run_id || "");
       const seq = Number(ev.seq || 0);
       if (evRunId && seq > 0) {
-        state.liveSeqByRun.set(evRunId, Math.max(state.liveSeqByRun.get(evRunId) || 0, seq));
+        recordLiveSeq(evRunId, seq);
       }
       if (state.viewMode !== "live") {
         if (ev.type === "run.started") {

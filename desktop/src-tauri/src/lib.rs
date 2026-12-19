@@ -103,17 +103,17 @@ fn kill_child_tree(child: &mut std::process::Child) {
 }
 
 fn cli_timeout_for_args(args: &[&str]) -> Duration {
-    let joined = args.join(" ");
-    if joined.contains("sync")
-        || joined.contains("upgrade")
-        || joined.contains("consult")
-        || joined.contains("debate")
-        || joined.contains("swarm")
-        || joined.contains("discover")
-        || joined.contains("test")
-        || joined.contains("import-history")
+    let first = args.first().copied().unwrap_or("");
+    let second = args.get(1).copied().unwrap_or("");
+    if matches!(
+        first,
+        "auto" | "consult" | "debate" | "swarm" | "upgrade" | "build" | "debug" | "review" | "verify" | "research" | "architecture"
+    ) || (first == "update" && matches!(second, "--apply" | "--download-desktop"))
+        || matches!(second, "sync" | "discover" | "test" | "import-history")
     {
-        Duration::from_secs(150)
+        Duration::from_secs(180)
+    } else if first == "status" {
+        Duration::from_secs(60)
     } else {
         Duration::from_secs(35)
     }
@@ -290,14 +290,27 @@ fn read_active_runs_state() -> Option<ActiveRunsState> {
                 .and_then(|x| x.as_f64())
                 .or_else(|| entry.get("started_at").and_then(|x| x.as_f64()))
                 .unwrap_or(0.0);
-            let ended_ts = entry
+            let mut ended_ts = entry
                 .get("ended_at")
                 .and_then(|x| x.as_f64())
                 .unwrap_or(last_ev_ts);
-            if status == "running" && last_ev_ts > 0.0 && (now - last_ev_ts) > stale_sec {
+            let resume_deadline = entry
+                .get("resume_deadline_ts")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0);
+            if status == "running" && resume_deadline > 0.0 && now > resume_deadline {
                 status = "completed".to_string();
+                ended_ts = resume_deadline;
                 entry.insert("status".into(), Value::String(status.clone()));
-                entry.insert("ended_at".into(), json!(last_ev_ts));
+                entry.insert("ended_at".into(), json!(resume_deadline));
+            } else if status == "running" && last_ev_ts > 0.0 && (now - last_ev_ts) > stale_sec {
+                let stale_at = last_ev_ts + stale_sec;
+                status = "completed".to_string();
+                ended_ts = stale_at;
+                entry.insert("status".into(), Value::String(status.clone()));
+                entry.insert("stale_at".into(), json!(stale_at));
+                entry.insert("ended_at".into(), json!(stale_at));
+                entry.insert("stale_closed".into(), json!(true));
             }
             if status != "running" && ended_ts > 0.0 && (now - ended_ts) > 120.0 {
                 continue;
@@ -523,15 +536,21 @@ fn position_on_monitor(window: &WebviewWindow, monitor: &tauri::Monitor, collaps
     let margin = (MARGIN_LOGICAL * scale).round() as i32;
 
     let (target_w, target_h, x, y) = if collapsed {
-        let pw = ((PILL_W_LOGICAL * scale).round() as i32).min((wa_w - margin * 2).max(200));
-        let ph = ((PILL_H_LOGICAL * scale).round() as i32).min((wa_h - margin * 2).max(48));
+        let min_pw = (200.0 * scale).round() as i32;
+        let min_ph = (48.0 * scale).round() as i32;
+        let pw = ((PILL_W_LOGICAL * scale).round() as i32).min((wa_w - margin * 2).max(min_pw)).max(1);
+        let ph = ((PILL_H_LOGICAL * scale).round() as i32).min((wa_h - margin * 2).max(min_ph)).max(1);
         (pw, ph, wa_x + wa_w - pw - margin, wa_y + wa_h - ph - margin)
     } else {
-        let fw = ((FULL_W_LOGICAL * scale).round() as i32).min((wa_w - margin * 2).max(640));
-        let fh = ((FULL_H_LOGICAL * scale).round() as i32).min((wa_h - margin * 2).max(480));
+        let min_fw = (420.0 * scale).round() as i32;
+        let min_fh = (360.0 * scale).round() as i32;
+        let fw = ((FULL_W_LOGICAL * scale).round() as i32).min((wa_w - margin * 2).max(min_fw)).max(1);
+        let fh = ((FULL_H_LOGICAL * scale).round() as i32).min((wa_h - margin * 2).max(min_fh)).max(1);
         (fw, fh, wa_x + (wa_w - fw) / 2, wa_y + (wa_h - fh) / 2)
     };
 
+    // Move to target monitor FIRST so Windows applies target DPI before resizing, then re-center cleanly.
+    let _ = window.set_position(PhysicalPosition::new(x, y));
     let _ = window.set_size(PhysicalSize::new(target_w as u32, target_h as u32));
     let _ = window.set_position(PhysicalPosition::new(x, y));
 }
@@ -714,11 +733,27 @@ fn spawn_live_event_watcher(app: AppHandle) {
     thread::spawn(move || {
         let mut last_seq_by_run: HashMap<String, u64> = HashMap::new();
         let mut last_file_sig: HashMap<String, (u64, u128)> = HashMap::new();
-        let mut last_ar_rev: u64 = 0;
+        let mut last_ar_sig: (u64, String, Vec<(String, String, String)>) = (0, String::new(), Vec::new());
+        let mut last_usage_sig: (u64, u128, String) = (0, 0, String::new());
+
+        let build_ar_sig = |ar: &ActiveRunsState| -> (u64, String, Vec<(String, String, String)>) {
+            let items = ar
+                .runs
+                .iter()
+                .map(|r| {
+                    (
+                        r.get("run_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        r.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        r.get("dialog_title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    )
+                })
+                .collect();
+            (ar.revision, ar.focused_run_id.clone(), items)
+        };
 
         // Seed initial state so opening desktop doesn't re-emit historical events as live alerts
         if let Some(ar) = read_active_runs_state() {
-            last_ar_rev = ar.revision;
+            last_ar_sig = build_ar_sig(&ar);
             for r in &ar.runs {
                 if let Some(rid) = r.get("run_id").and_then(|v| v.as_str()) {
                     let safe_id = safe_run_id(rid);
@@ -736,14 +771,30 @@ fn spawn_live_event_watcher(app: AppHandle) {
                 last_seq_by_run.insert(safe_run_id(&init_id), max_seq);
             }
         }
+        let usage_compact_path = dual_ai_home().join("usage_compact.json");
+        if let Ok(um) = fs::metadata(&usage_compact_path) {
+            let um_ns = um.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            last_usage_sig = (um.len(), um_ns, local_today_ymd());
+        }
 
         loop {
             thread::sleep(Duration::from_millis(120));
 
+            // Watch usage_compact.json for instant bottom-bar Today Token updates from Antigravity/Codex watchers
+            if let Ok(um) = fs::metadata(&usage_compact_path) {
+                let um_ns = um.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+                let u_sig = (um.len(), um_ns, local_today_ymd());
+                if u_sig != last_usage_sig {
+                    last_usage_sig = u_sig;
+                    let _ = app.emit("dual-ai-usage", json!({ "updated": true }));
+                }
+            }
+
             let mut watch_ids: Vec<String> = Vec::new();
             if let Some(ar) = read_active_runs_state() {
-                if ar.revision != last_ar_rev {
-                    last_ar_rev = ar.revision;
+                let cur_sig = build_ar_sig(&ar);
+                if cur_sig != last_ar_sig {
+                    last_ar_sig = cur_sig;
                     let _ = app.emit(
                         "dual-ai-active-runs",
                         json!({
@@ -1020,7 +1071,7 @@ struct DispatchArgs {
 }
 
 #[tauri::command]
-fn dispatch_run(args: DispatchArgs) -> Result<Value, String> {
+fn dispatch_run(app: AppHandle, args: DispatchArgs) -> Result<Value, String> {
     let brief = args.brief.trim().to_string();
     if brief.is_empty() {
         return Err("请输入任务说明".into());
@@ -1037,7 +1088,22 @@ fn dispatch_run(args: DispatchArgs) -> Result<Value, String> {
         if allow_paid {
             cli_args.push("--allow-paid");
         }
-        let _ = run_dual_ai_cli_raw(&cli_args, Some(&brief));
+        match run_dual_ai_cli_raw(&cli_args, Some(&brief)) {
+            Ok(out) if out.code != 0 => {
+                let msg = if !out.stderr.is_empty() {
+                    out.stderr
+                } else if !out.stdout.is_empty() {
+                    out.stdout
+                } else {
+                    format!("协作任务失败 (exit code {})", out.code)
+                };
+                let _ = app.emit("dual-ai-runtime-error", json!({ "error": msg }));
+            }
+            Err(err) => {
+                let _ = app.emit("dual-ai-runtime-error", json!({ "error": err }));
+            }
+            _ => {}
+        }
     });
 
     Ok(json!({ "ok": true, "dispatched": true }))
@@ -1338,6 +1404,21 @@ fn validate_downloads_file(raw_path: &str) -> Result<(PathBuf, PathBuf), String>
     Ok((canon_dl, canon_target))
 }
 
+#[cfg(target_os = "windows")]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc_rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        // Keep verbatim prefix only if path exceeds legacy MAX_PATH (260)
+        if rest.len() < 255 {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 #[tauri::command]
 fn open_downloaded_installer(path: String, expected_sha256: String) -> Result<Value, String> {
     let exp = expected_sha256.trim().to_ascii_lowercase();
@@ -1360,14 +1441,15 @@ fn open_downloaded_installer(path: String, expected_sha256: String) -> Result<Va
 
     #[cfg(target_os = "windows")]
     {
+        let launch_target = strip_windows_verbatim_prefix(&canon_target);
         if ext == "msi" {
             Command::new("msiexec")
                 .arg("/i")
-                .arg(&canon_target)
+                .arg(&launch_target)
                 .spawn()
                 .map_err(|e| format!("启动 MSI 安装程序失败：{e}"))?;
         } else {
-            Command::new(&canon_target)
+            Command::new(&launch_target)
                 .spawn()
                 .map_err(|e| format!("启动安装程序失败：{e}"))?;
         }
@@ -1394,9 +1476,9 @@ fn reveal_in_folder(path: String) -> Result<Value, String> {
     let (_canon_dl, canon_target) = validate_downloads_file(&path)?;
     #[cfg(target_os = "windows")]
     {
+        let launch_target = strip_windows_verbatim_prefix(&canon_target);
         Command::new("explorer.exe")
-            .arg("/select,")
-            .arg(&canon_target)
+            .arg(format!("/select,{}", launch_target.display()))
             .spawn()
             .map_err(|e| format!("打开文件管理器失败：{e}"))?;
     }
@@ -1441,6 +1523,7 @@ fn open_release_url(url: String) -> Result<Value, String> {
     {
         Command::new("rundll32.exe")
             .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("打开浏览器失败：{e}"))?;
     }
@@ -1745,5 +1828,16 @@ mod tests {
         assert!(open_release_url("https://github.com/a757675586/dual-ai/releases/..".into()).is_err());
         assert!(open_downloaded_installer("C:\\Windows\\System32\\calc.exe".into(), "0".repeat(64)).is_err());
         assert!(open_downloaded_installer("C:\\Users\\fake\\Downloads\\a.exe".into(), "not-a-hex".into()).is_err());
+    }
+
+    #[test]
+    fn test_cli_timeout_and_verbatim_prefix() {
+        assert_eq!(cli_timeout_for_args(&["auto", "--brief", "hi"]), Duration::from_secs(180));
+        assert_eq!(cli_timeout_for_args(&["update", "--apply"]), Duration::from_secs(180));
+        assert_eq!(cli_timeout_for_args(&["update", "--download-desktop"]), Duration::from_secs(180));
+        assert_eq!(cli_timeout_for_args(&["status"]), Duration::from_secs(60));
+        assert_eq!(cli_timeout_for_args(&["usage", "stats"]), Duration::from_secs(35));
+        assert_eq!(strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\H\app.msi")), Path::new(r"C:\Users\H\app.msi"));
+        assert_eq!(strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\a.msi")), Path::new(r"\\srv\share\a.msi"));
     }
 }

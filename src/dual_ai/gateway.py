@@ -12,6 +12,7 @@ strictly on 127.0.0.1 (default port 17420), with:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gzip
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +32,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import proxy_bypass
 import uuid
+import zlib
 
 from dual_ai import __version__
 from dual_ai.complexity import VIRTUAL_MODEL_PROFILES, assess_complexity, is_virtual_auto_model
@@ -1171,7 +1173,7 @@ def _inject_effort_into_payload(
         budget = _ANTHROPIC_BUDGETS.get(effort)
         if not budget:
             return False
-        if is_auto_injected and _anthropic_has_thinking_conflict(payload, budget):
+        if _anthropic_has_thinking_conflict(payload, budget):
             return False
         if "max_tokens" not in payload or payload["max_tokens"] is None:
             payload["max_tokens"] = max(4096, budget + 4096)
@@ -2034,6 +2036,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                             self.send_header("Cache-Control", "no-cache")
                             self.send_header("Connection", "close")
+                            self.close_connection = True
                             self.end_headers()
                             for ch in chunks:
                                 self.wfile.write(ch)
@@ -2209,6 +2212,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 self.send_header("Content-Encoding", ce)
                             self.send_header("Cache-Control", "no-cache")
                             self.send_header("Connection", "close")
+                            self.close_connection = True
                             self.end_headers()
                             total_bytes = 0
                             read_chunk = getattr(up_resp, "read1", up_resp.read)
@@ -2271,6 +2275,20 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             return
 
                         raw_up = up_resp.read(_MAX_REQUEST_BYTES)
+                        up_ce = str(up_resp.getheader("Content-Encoding") or "").strip().lower()
+                        if up_ce == "gzip" and raw_up[:2] == b"\x1f\x8b":
+                            try:
+                                raw_up = gzip.decompress(raw_up)
+                            except Exception:
+                                pass
+                        elif up_ce == "deflate" and raw_up:
+                            try:
+                                raw_up = zlib.decompress(raw_up)
+                            except Exception:
+                                try:
+                                    raw_up = zlib.decompress(raw_up, -zlib.MAX_WBITS)
+                                except Exception:
+                                    pass
                         dur_ms = int((time.monotonic() - t0) * 1000)
                         up_proto = (
                             "anthropic"
@@ -2564,17 +2582,19 @@ def ensure_gateway_running(*, force: bool = False, wait_ready_sec: float = 2.0) 
             popen_kwargs["start_new_session"] = True
 
         try:
-            subprocess.Popen(cmd, **popen_kwargs)
+            proc = subprocess.Popen(cmd, **popen_kwargs)
         except Exception as exc:
             status = get_gateway_runtime_status(cfg=cfg)
             status["error"] = f"启动本地网关失败：{exc}"
             return status
 
-        deadline = time.monotonic() + max(0.3, wait_ready_sec)
+        deadline = time.monotonic() + max(4.5, wait_ready_sec)
         while time.monotonic() < deadline:
             health = probe_gateway_health(host, port, timeout_sec=0.15)
             if health is not None:
                 return get_gateway_runtime_status(cfg=cfg, health=health)
+            if proc.poll() is not None:
+                break
             time.sleep(0.08)
 
         status = get_gateway_runtime_status(cfg=cfg)

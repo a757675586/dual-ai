@@ -127,49 +127,16 @@ async function bootHud() {
     })
     .catch(() => {});
 
-  if (typeof EventSource === "undefined" || window.location.protocol === "file:") return;
-  try {
-    const es = new EventSource(withToken("/events"));
-    es.onopen = () => {
-      if (typeof ui.setConnectionState === "function") ui.setConnectionState(true);
-    };
-    es.onerror = () => {
-      if (typeof ui.setConnectionState === "function") ui.setConnectionState(false);
-    };
-    es.addEventListener("snapshot", (msg) => {
-      try {
-        const snap = JSON.parse(msg.data);
-        if (typeof ui.setConnectionState === "function") ui.setConnectionState(true);
-        ui.applySnapshot(snap, { coldStart: false });
-      } catch {}
-    });
-    es.addEventListener("run_event", (msg) => {
-      try {
-        const ev = JSON.parse(msg.data);
-        ui.ingestLiveEvent(ev);
-        if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started" || ev.type === "worker.completed") {
-          apiGet("/api/snapshot")
-            .then((snap) => {
-              if (snap) {
-                ui.applySnapshot(
-                  {
-                    history: snap.history,
-                    metrics: snap.metrics,
-                    active_runs: snap.active_runs,
-                    focused_run_id: snap.focused_run_id,
-                    active_runs_revision: snap.active_runs_revision,
-                  },
-                  { metadataOnly: true }
-                );
-              }
-            })
-            .catch(() => {});
-        }
-      } catch {}
-    });
-  } catch {}
+  let lightRefreshInFlight = false;
+  let lightRefreshPending = false;
+  let lightRefreshTimer = null;
 
-  const lightRefresh = () => {
+  const runLightRefresh = () => {
+    if (lightRefreshInFlight) {
+      lightRefreshPending = true;
+      return;
+    }
+    lightRefreshInFlight = true;
     apiGet("/api/snapshot")
       .then((snap) => {
         if (snap) {
@@ -185,13 +152,78 @@ async function bootHud() {
           );
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        lightRefreshInFlight = false;
+        if (lightRefreshPending) {
+          lightRefreshPending = false;
+          scheduleLightRefresh(150);
+        }
+      });
   };
+
+  const scheduleLightRefresh = (delayMs = 250) => {
+    if (lightRefreshTimer) clearTimeout(lightRefreshTimer);
+    lightRefreshTimer = setTimeout(() => {
+      lightRefreshTimer = null;
+      runLightRefresh();
+    }, delayMs);
+  };
+
+  if (typeof EventSource !== "undefined" && window.location.protocol !== "file:") {
+    let es = null;
+    let reconnectTimer = null;
+    let reconnectDelay = 1200;
+
+    const connectSse = () => {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (es) {
+        try { es.close(); } catch {}
+        es = null;
+      }
+      try {
+        es = new EventSource(withToken("/events"));
+        es.onopen = () => {
+          reconnectDelay = 1200;
+          if (typeof ui.setConnectionState === "function") ui.setConnectionState(true);
+        };
+        es.onerror = () => {
+          if (typeof ui.setConnectionState === "function") ui.setConnectionState(false);
+          if (es && es.readyState === EventSource.CLOSED) {
+            const wait = reconnectDelay;
+            reconnectDelay = Math.min(reconnectDelay * 2, 10000);
+            reconnectTimer = setTimeout(connectSse, wait);
+          }
+        };
+        es.addEventListener("snapshot", (msg) => {
+          try {
+            const snap = JSON.parse(msg.data);
+            if (typeof ui.setConnectionState === "function") ui.setConnectionState(true);
+            ui.applySnapshot(snap, { coldStart: false });
+          } catch {}
+        });
+        es.addEventListener("run_event", (msg) => {
+          try {
+            const ev = JSON.parse(msg.data);
+            ui.ingestLiveEvent(ev);
+            if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started" || ev.type === "worker.completed") {
+              scheduleLightRefresh(240);
+            }
+          } catch {}
+        });
+      } catch {}
+    };
+    connectSse();
+  }
+
   setInterval(() => {
-    if (!document.hidden) lightRefresh();
+    if (!document.hidden) runLightRefresh();
   }, 30000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) lightRefresh();
+    if (!document.hidden) runLightRefresh();
   });
 }
 

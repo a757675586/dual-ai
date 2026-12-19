@@ -1,7 +1,7 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { mountDualAIGlassUI } from "./ui_core.js";
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.2.3";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.2.4";
 const APP_ICON_PNG = typeof __APP_ICON_PNG_URI__ === "string" ? __APP_ICON_PNG_URI__ : "";
 const APP_ICON_SVG = typeof __APP_ICON_SVG_URI__ === "string" ? __APP_ICON_SVG_URI__ : "";
 
@@ -202,7 +202,13 @@ async function boot() {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && connected && !pollInFlight) runPollTick();
+  if (!document.hidden && connected && !pollInFlight) {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    runPollTick();
+  }
 });
 
 boot();

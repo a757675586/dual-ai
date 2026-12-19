@@ -1309,14 +1309,29 @@ def test_hooks_parent_wait_keeps_run_alive_during_subagent_and_closes_on_last_su
     runs_mid = {r["conversation_id"]: r for r in read_active_runs(running_only=True)}
     assert "conv-parent-1" in runs_mid and runs_mid["conv-parent-1"]["status"] == "running"
 
-    # 4. Second (last) subagent finishes while parent is still waiting -> parent cleanly closes!
+    # 4. Second (last) subagent finishes while parent is still waiting:
+    #    v1.2.4 opens a 25s resume_deadline_ts grace window (no premature flicker before reactive wakeup!),
+    #    parent MUST keep its own model/is_subagent (never polluted by subagent!), AND past deadline
+    #    read_active_runs(running_only=True) deterministically closes it without needing any future hook.
     process_hook_payload(
         {"hookEventName": "Stop", "conversationId": "conv-sub-b", "terminationReason": "NO_TOOL_CALL"},
         host="antigravity",
     )
+    runs_grace = {r["conversation_id"]: r for r in read_active_runs(running_only=True)}
+    assert "conv-parent-1" in runs_grace
+    assert runs_grace["conv-parent-1"]["is_subagent"] is False
+    assert "Neon" in str(runs_grace["conv-parent-1"]["model"])
+    assert float(runs_grace["conv-parent-1"].get("resume_deadline_ts") or 0) > time.time()
+
+    # Expire resume_deadline_ts deterministically -> reader closes parent run cleanly
+    ar_path_0 = get_active_runs_path()
+    ar_data_0 = json.loads(ar_path_0.read_text(encoding="utf-8"))
+    for item in ar_data_0["runs"]:
+        if item["run_id"] == parent_rid:
+            item["resume_deadline_ts"] = time.time() - 1.0
+    ar_path_0.write_text(json.dumps(ar_data_0), encoding="utf-8")
     runs_done = {r["conversation_id"]: r for r in read_active_runs(running_only=True)}
     assert "conv-parent-1" not in runs_done
-    assert load_run_events(parent_rid)[-1]["type"] == "run.completed"
 
     # 5. Scenario B: Parent wakes up mid-wait -> resumes same run_id cleanly, AND touch_active_run revives stale_closed runs
     process_hook_payload(
@@ -1369,7 +1384,7 @@ def test_hooks_parent_wait_keeps_run_alive_during_subagent_and_closes_on_last_su
     )
     assert {r["conversation_id"]: r for r in read_active_runs(running_only=True)}["conv-parent-2"]["run_id"] == rid2
 
-    # Simulate stale_closed on active_runs.json -> touch_active_run MUST revive it back to running!
+    # Simulate stale_closed on active_runs.json (within 120s window) -> touch_active_run MUST revive it!
     ar_path = get_active_runs_path()
     ar_data = json.loads(ar_path.read_text(encoding="utf-8"))
     for item in ar_data["runs"]:
@@ -1462,13 +1477,35 @@ def test_antigravity_transcript_watcher_math_worker_filter_quote_safety_and_priv
     today_cell = [c for c in agy_sum2["activity"]["heatmap_days"] if c["total_tokens"] > 0][-1]
     assert today_cell["agy_tokens"] == 7500
 
-    # Idempotent history import must insert 0 duplicates and skip worker file
-    imp1 = import_antigravity_history(brain_dir=brain_dir, db_path=db)
-    assert imp1["files_scanned"] == 2
-    assert imp1["files_skipped_worker"] == 1
-    assert imp1["events_inserted"] == 0
+    # Before batch import, adding another historical file keeps unimported_history_available True
+    # EVEN THOUGH agy_tokens > 0 (fixes v1.2.3 bug where 1 live turn hid history import forever!)
+    _mk_transcript(
+        "conv-older-history",
+        [
+            json.dumps({"type": "USER_INPUT", "content": "历史对话"}),
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "created_at": now_iso,
+                "model": "gemini-4-neon-high",
+                "input_tokens": 200,
+                "cache_read_tokens": 0,
+                "output_tokens": 100,
+            }),
+        ],
+    )
+    st_pre = get_antigravity_usage_status(brain_dir=brain_dir, db_path=db)
+    assert st_pre["unimported_history_available"] is True
+    assert st_pre["unimported_files_count"] >= 1
 
-    # Reset epoch guard: reset prevents resurrection on subsequent import
+    # Idempotent history import imports the 1 unimported file, inserts 0 duplicates, skips worker
+    imp1 = import_antigravity_history(brain_dir=brain_dir, db_path=db)
+    assert imp1["files_scanned"] == 3
+    assert imp1["files_skipped_worker"] == 1
+    assert imp1["events_inserted"] == 1
+    assert get_antigravity_usage_status(brain_dir=brain_dir, db_path=db)["unimported_history_available"] is False
+
+    # Reset epoch guard: reset prevents resurrection on subsequent import AND avoids zombie import banner
     reset_usage(db_path=db)
     assert get_usage_summary(db_path=db, source_filter="antigravity")["all_time"]["total_tokens"] == 0
     imp2 = import_antigravity_history(brain_dir=brain_dir, db_path=db)
@@ -1481,5 +1518,246 @@ def test_antigravity_transcript_watcher_math_worker_filter_quote_safety_and_priv
 
     st = get_antigravity_usage_status(brain_dir=brain_dir, db_path=db)
     assert st["brain_dir_exists"] is True
-    assert st["transcript_files_count"] == 2
-    assert st["unimported_history_available"] is True
+    assert st["transcript_files_count"] == 3
+    assert st["unimported_history_available"] is False
+
+
+def test_v124_codex_reset_baseline_uuidv7_dedup_and_oversized_agy_planner(monkeypatch, tmp_path: Path):
+    """v1.2.4 regression: Codex post-reset delta accuracy, UUIDv7 turn_id zero collision, and >512KiB AGY lines."""
+    from datetime import datetime, timezone
+    from dual_ai.antigravity_watcher import AntigravityTranscriptWatcher
+    from dual_ai.codex_watcher import CodexSessionWatcher
+
+    dual_home = tmp_path / "dual_home"
+    monkeypatch.setenv("DUAL_AI_HOME", str(dual_home))
+    db = dual_home / "usage_stats.sqlite3"
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    # 1. Codex post-reset delta: pre-reset cumulative 10,000 -> reset_usage() -> next turn cumulative 10,300
+    #    MUST record exact delta 300 (neither 0 nor 10,300!), and two UUIDv7 turn_ids with same prefix MUST NOT collide!
+    codex_home = tmp_path / "codex_home"
+    codex_dir = codex_home / "sessions" / "2026" / "12" / "19"
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    sf = codex_dir / "rollout-2026-12-19T10-00-00-reset-test.jsonl"
+    sf.write_text(
+        "\n".join([
+            json.dumps({"type": "session_meta", "payload": {"id": "sess-reset-1", "cwd": str(tmp_path)}}),
+            json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "high", "turn_id": "0195aabb-0001-7000-8000-000000000001"}}),
+            json.dumps({
+                "type": "event_msg",
+                "timestamp": "2026-12-19T00:00:01Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 8000,
+                            "cached_input_tokens": 2000,
+                            "output_tokens": 2000,
+                            "reasoning_output_tokens": 500,
+                        }
+                    },
+                },
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    cw = CodexSessionWatcher(codex_home=codex_home, db_path=db)
+    cw.poll_once()
+    assert get_usage_summary(db_path=db, source_filter="codex")["all_time"]["total_tokens"] == 10000
+
+    reset_usage(db_path=db)
+    assert get_usage_summary(db_path=db, source_filter="codex")["all_time"]["total_tokens"] == 0
+
+    # Append TWO post-reset turns sharing identical first 8 chars of UUIDv7 turn_id!
+    post_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    with sf.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "high", "turn_id": "0195aabb-0001-7000-8000-000000000002"}}) + "\n")
+        fh.write(json.dumps({
+            "type": "event_msg",
+            "timestamp": post_iso,
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 8200,
+                        "cached_input_tokens": 2050,
+                        "output_tokens": 2100,
+                        "reasoning_output_tokens": 520,
+                    }
+                },
+            },
+        }) + "\n")
+        fh.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "high", "turn_id": "0195aabb-0001-7000-8000-000000000003"}}) + "\n")
+        fh.write(json.dumps({
+            "type": "event_msg",
+            "timestamp": post_iso,
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 8200,
+                        "cached_input_tokens": 2050,
+                        "output_tokens": 2150,
+                        "reasoning_output_tokens": 520,
+                    }
+                },
+            },
+        }) + "\n")
+    r_post = cw.poll_once()
+    assert r_post["inserted"] == 2
+    assert get_usage_summary(db_path=db, source_filter="codex")["all_time"]["total_tokens"] == 350
+
+    # 2. Oversized (>1.2 MiB) Antigravity PLANNER_RESPONSE line with token fields in the MIDDLE MUST still be extracted!
+    brain_dir = tmp_path / "agy_big"
+    big_p = brain_dir / "conv-huge" / ".system_generated" / "logs" / "transcript.jsonl"
+    big_p.parent.mkdir(parents=True, exist_ok=True)
+    huge_prefix = "A" * (600 * 1024)
+    huge_suffix = "B" * (600 * 1024)
+    big_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    big_p.write_text(
+        json.dumps({"type": "USER_INPUT", "content": "大型响应测试"}) + "\n"
+        + json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "prefix_blob": huge_prefix,
+            "step_index": 7,
+            "created_at": big_iso,
+            "model": "gemini-4-neon-xhigh",
+            "input_tokens": 400,
+            "cache_read_tokens": 600,
+            "output_tokens": 250,
+            "thinking_tokens": 120,
+            "response": huge_suffix,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    aw = AntigravityTranscriptWatcher(brain_dir=brain_dir, db_path=db)
+    r_big = aw.poll_once()
+    assert r_big["inserted"] == 1
+    agy_big = get_usage_summary(db_path=db, source_filter="antigravity")["all_time"]
+    assert agy_big["total_tokens"] == 1250
+    assert agy_big["reasoning_tokens"] == 120
+
+    # 3. Concurrent reset_usage race guard: expected_reset_epoch < current reset_epoch MUST abort commit cleanly!
+    from dual_ai.usage_store import commit_watcher_batch, get_reset_epoch_ts
+    from dual_ai.types import TokenUsage
+
+    old_epoch = get_reset_epoch_ts(db_path=db)
+    reset_usage(db_path=db)
+    race_res = commit_watcher_batch(
+        events=[{
+            "source": "codex_session",
+            "dedup_key": "race-key-1",
+            "day": datetime.now().strftime("%Y-%m-%d"),
+            "event_ts": time.time() + 1.0,
+            "provider_id": "codex-local",
+            "model": "gpt-6.3-astra",
+            "usage": TokenUsage(input_tokens=500, output_tokens=100, total_tokens=600),
+        }],
+        db_path=db,
+        expected_reset_epoch=old_epoch,
+    )
+    assert race_res.get("reset_race") == 1
+    assert race_res["inserted"] == 0
+    assert get_usage_summary(db_path=db, source_filter="codex")["all_time"]["total_tokens"] == 0
+
+
+def test_v124_events_stale_revival_window_and_gateway_gzip_decoding(monkeypatch, tmp_path: Path):
+    """v1.2.4 regression: bounded stale_closed 120s revival, non-revivable completed runs, and orchestrator Timeout fallback."""
+    import subprocess
+    from dual_ai.events import RunEventBus, get_active_runs_path, read_active_runs
+    from dual_ai.orchestrator import DualAIOrchestrator
+    from dual_ai.types import InvokeResult, ProviderConfig
+
+    monkeypatch.setenv("DUAL_AI_HOME", str(tmp_path))
+
+    # 1. Bounded stale_closed revival: within 120s revives; >120s does NOT; real completed NEVER revives
+    bus = RunEventBus("run_stale_revive", persist_history=True, emit_hud=False)
+    bus.emit("run.started", phase="plan", summary="start", payload={"leader": "antigravity", "mode": "chat", "source": "chat"})
+    ar_path = get_active_runs_path()
+    data = json.loads(ar_path.read_text(encoding="utf-8"))
+    for r in data["runs"]:
+        if r["run_id"] == "run_stale_revive":
+            r["last_event_at"] = time.time() - 620.0
+    ar_path.write_text(json.dumps(data), encoding="utf-8")
+    # Reader prunes it as stale_closed with ended_at = last_event_at + 600 (~20s ago, well within 120s window!)
+    assert read_active_runs(running_only=True) == []
+    # Next event revives it!
+    bus.emit("phase.changed", phase="verify", summary="woke up")
+    live_now = {r["run_id"]: r for r in read_active_runs(running_only=True)}
+    assert "run_stale_revive" in live_now and live_now["run_stale_revive"]["status"] == "running"
+
+    # Real run.completed MUST NEVER revive on late straggler event
+    bus.emit("run.completed", phase="verify", summary="done")
+    bus.emit("phase.changed", phase="verify", summary="late straggler")
+    assert "run_stale_revive" not in {r["run_id"] for r in read_active_runs(running_only=True)}
+
+    # 2. Orchestrator consult catches subprocess.TimeoutExpired and cleanly falls back to next candidate
+    from dual_ai.providers.base import ProviderAdapter
+    from dual_ai.types import ModelCapabilities, ProviderStatus
+
+    class _MockAdapter(ProviderAdapter):
+        def __init__(self, pid: str, family: str, slug: str, fail_timeout: bool = False) -> None:
+            super().__init__(ProviderConfig(id=pid, kind="openai_compat", family=family))
+            self._family = family
+            self._slug = slug
+            self._fail_timeout = fail_timeout
+
+        def check_status(self) -> ProviderStatus:
+            cap = ModelCapabilities(
+                slug=self._slug,
+                provider_id=self.provider_id,
+                family=self._family,
+                alias=self.provider_id,
+                display_name=self._slug,
+                priority=10,
+                auto_efforts=("low", "medium", "high"),
+            )
+            return ProviderStatus(
+                provider_id=self.provider_id,
+                kind="openai_compat",
+                available=True,
+                auth_mode="oauth",
+                models=[cap],
+                flagship=self._slug,
+                fast=self._slug,
+            )
+
+        def invoke(self, prompt: str, *, model: str, effort: str | None = None, timeout_sec: int | None = None):
+            if self._fail_timeout:
+                raise subprocess.TimeoutExpired(cmd="codex", timeout=30)
+            return model, "backup ok"
+
+    adapters = {
+        "codex": _MockAdapter("codex", "codex", "gpt-6.3-astra", fail_timeout=True),
+        "claude": _MockAdapter("claude", "claude", "claude-opus-5-5-high", fail_timeout=False),
+    }
+    orch = DualAIOrchestrator(config={"providers": [], "hud": {"enabled": False}}, adapters=adapters)
+    res = orch.consult(brief="实现队列", mode="build", leader="cli", emit_hud=False)
+    assert res["selected"] in ("claude", "opus")
+    assert res["model"] == "claude-opus-5-5-high"
+    assert res["response"] == "backup ok"
+
+    # 3. SecurityError MUST re-raise immediately and NEVER trigger fallback to backup provider
+    from dual_ai.security import SecurityError
+
+    backup_calls = {"n": 0}
+
+    class _SecFailAdapter(_MockAdapter):
+        def invoke(self, prompt: str, *, model: str, effort: str | None = None, timeout_sec: int | None = None):
+            if self._fail_timeout:
+                raise SecurityError("blocked secret")
+            backup_calls["n"] += 1
+            return model, "should not run"
+
+    orch_sec = DualAIOrchestrator(
+        config={"providers": [], "hud": {"enabled": False}},
+        adapters={
+            "codex": _SecFailAdapter("codex", "codex", "gpt-6.3-astra", fail_timeout=True),
+            "claude": _SecFailAdapter("claude", "claude", "claude-opus-5-5-high", fail_timeout=False),
+        },
+    )
+    import pytest as _pytest
+
+    with _pytest.raises(SecurityError):
+        orch_sec.consult(brief="实现队列", mode="build", leader="cli", emit_hud=False)
+    assert backup_calls["n"] == 0

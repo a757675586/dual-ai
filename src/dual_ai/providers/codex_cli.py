@@ -207,8 +207,14 @@ class CodexCLIAdapter(ProviderAdapter):
         if req_id is None:
             return None
         for line in proc.stdout:
-            event = json.loads(line)
-            if event.get("id") == req_id:
+            s = line.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                event = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("id") == req_id:
                 if "error" in event:
                     raise ProviderUnavailable("Codex 会员状态查询失败。")
                 return event.get("result")
@@ -232,6 +238,7 @@ class CodexCLIAdapter(ProviderAdapter):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
+                errors="replace",
                 **popen_kwargs,
             )
             timer = threading.Timer(22.0, kill_process_tree, args=(proc,))
@@ -375,7 +382,9 @@ class CodexCLIAdapter(ProviderAdapter):
         extra_env = {**(extra_env or {}), "DUAL_AI_CALL_DEPTH": "1"}
 
         if effort and effort != "default":
-            flags.extend(["-c", f'model_reasoning_effort="{effort}"'])
+            eff_mapped = "xhigh" if str(effort).strip().lower() == "max" else str(effort).strip().lower()
+            if eff_mapped in ("low", "medium", "high", "xhigh"):
+                flags.extend(["-c", f'model_reasoning_effort="{eff_mapped}"'])
 
         cmd = [
             binary,
@@ -399,13 +408,16 @@ class CodexCLIAdapter(ProviderAdapter):
         pass_keys: tuple[str, ...] = ()
         if gateway and gateway.get("mode") == "custom_gateway":
             pass_keys = (self.config.api_key_env or "SUB2API_API_KEY",)
-        outcome = run_isolated_cli(
-            cmd,
-            prompt,
-            timeout_sec=effective_timeout,
-            extra_env=extra_env,
-            pass_env_keys=pass_keys,
-        )
+        try:
+            outcome = run_isolated_cli(
+                cmd,
+                prompt,
+                timeout_sec=effective_timeout,
+                extra_env=extra_env,
+                pass_env_keys=pass_keys,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ProviderUnavailable(f"Codex CLI 执行超时（>{effective_timeout}s）。") from exc
         errors = [outcome.stderr]
         answer = ""
         complete = False
@@ -422,7 +434,9 @@ class CodexCLIAdapter(ProviderAdapter):
             if kind in ("session.configured", "thread.started") and isinstance(ev.get("model"), str):
                 reported_model = ev["model"]
             elif kind == "item.completed" and (ev.get("item") or {}).get("type") == "agent_message":
-                answer = str(ev["item"].get("text") or "").strip()
+                txt = str(ev["item"].get("text") or "").strip()
+                if txt:
+                    answer = txt
             elif kind == "turn.completed":
                 complete = True
                 parsed_u = extract_usage_from_json(ev, "codex_cli")

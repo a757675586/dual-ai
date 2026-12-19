@@ -1513,21 +1513,35 @@ def _is_fast_lane(msg: Any) -> bool:
         return True
     if method == "tools/call":
         params = msg.get("params") or {}
-        if isinstance(params, dict) and str(params.get("name") or "") in _FAST_APP_TOOLS:
-            return True
+        if isinstance(params, dict):
+            tname = str(params.get("name") or "")
+            if tname == "dual_ai_app_snapshot":
+                targs = params.get("arguments") or {}
+                if isinstance(targs, dict) and bool(targs.get("refresh_status")):
+                    return False
+                return True
+            if tname in _FAST_APP_TOOLS:
+                return True
     return False
 
 
-def serve_mcp_stdio() -> None:
-    """Run concurrent multi-lane stdio MCP loop so slow model runs never block live snapshot polling."""
+def serve_mcp_stdio() -> bool:
+    """Run concurrent multi-lane stdio MCP loop so slow model runs never block live snapshot polling.
+
+    Returns True if wedged background threads remained after the bounded shutdown grace window.
+    """
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
     write_lock = threading.Lock()
     session_state: dict[str, Any] = {"protocol_version": DEFAULT_MCP_VERSION}
     fast_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="McpFast")
     slow_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="McpSlow")
+    pending_lock = threading.Lock()
+    pending_futures: set[concurrent.futures.Future] = set()
+    stdout_broken = False
 
     def _dispatch_one(msg: Any, framed: bool) -> None:
+        nonlocal stdout_broken
         try:
             resp = handle_mcp_request(msg, session=session_state)
         except Exception as exc:
@@ -1539,8 +1553,9 @@ def serve_mcp_stdio() -> None:
             try:
                 _write_message(stdout, resp, framed=framed, lock=write_lock)
             except (BrokenPipeError, ValueError, OSError):
-                pass
+                stdout_broken = True
 
+    had_stuck_workers = False
     try:
         while True:
             framed = False
@@ -1549,12 +1564,16 @@ def serve_mcp_stdio() -> None:
             except Exception as exc:
                 sys.stderr.write(f"[dual-ai-mcp] framing error: {redact_secrets(str(exc))}\n")
                 sys.stderr.flush()
-                _write_message(
-                    stdout,
-                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
-                    framed=framed,
-                    lock=write_lock,
-                )
+                try:
+                    _write_message(
+                        stdout,
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+                        framed=framed,
+                        lock=write_lock,
+                    )
+                except (BrokenPipeError, ValueError, OSError):
+                    stdout_broken = True
+                    break
                 continue
             if msg is None:
                 break
@@ -1563,13 +1582,52 @@ def serve_mcp_stdio() -> None:
             # Handle initialize synchronously so protocol_version is negotiated before any queued calls
             if isinstance(msg, dict) and msg.get("method") in ("initialize", "notifications/initialized"):
                 _dispatch_one(msg, framed)
+                if (
+                    msg.get("method") == "initialize"
+                    and os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+                    and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+                    and not os.environ.get("PYTEST_CURRENT_TEST")
+                ):
+                    def _sync_titles_bg() -> None:
+                        try:
+                            from dual_ai.hooks import sync_antigravity_titles
+
+                            sync_antigravity_titles(force=False)
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_sync_titles_bg, name="McpTitleSync", daemon=True).start()
                 continue
             pool = fast_pool if _is_fast_lane(msg) else slow_pool
-            pool.submit(_dispatch_one, msg, framed)
+            fut = pool.submit(_dispatch_one, msg, framed)
+            with pending_lock:
+                pending_futures.add(fut)
+            fut.add_done_callback(lambda f: pending_futures.discard(f))
     finally:
-        fast_pool.shutdown(wait=True, cancel_futures=False)
-        slow_pool.shutdown(wait=True, cancel_futures=False)
+        # Bounded drain on clean stdin EOF so piped requests complete without leaking threads
+        # or hanging indefinitely if an upstream subprocess is wedged after client disconnect.
+        if not stdout_broken:
+            with pending_lock:
+                inflight = list(pending_futures)
+            if inflight:
+                _, still_running = concurrent.futures.wait(inflight, timeout=5.0)
+                if still_running:
+                    had_stuck_workers = True
+        else:
+            with pending_lock:
+                if pending_futures:
+                    had_stuck_workers = True
+        fast_pool.shutdown(wait=False, cancel_futures=True)
+        slow_pool.shutdown(wait=False, cancel_futures=True)
+    return had_stuck_workers
 
 
 if __name__ == "__main__":
-    serve_mcp_stdio()
+    stuck = serve_mcp_stdio()
+    if stuck:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(0)

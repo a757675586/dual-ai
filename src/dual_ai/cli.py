@@ -488,18 +488,24 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
     if os.environ.get("DUAL_AI_WORKER"):
         sys.exit("协作者不能递归分配任务。")
 
-    if os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN") and not os.environ.get("PYTEST_CURRENT_TEST"):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] in ("-V", "--version"):
+        print(f"dual-ai-swarm {__version__}")
+        return
+
+    # Sync official Antigravity sidebar titles ONLY for non-latency-sensitive invocations (never block --version/mcp/hook/emit!)
+    if (
+        (not args or args[0] not in ("mcp", "hook", "emit"))
+        and os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+        and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
         try:
             from dual_ai.hooks import sync_antigravity_titles
 
             sync_antigravity_titles(force=False)
         except Exception:
             pass
-
-    args = list(sys.argv[1:] if argv is None else argv)
-    if args and args[0] in ("-V", "--version"):
-        print(f"dual-ai-swarm {__version__}")
-        return
 
     if args and args[0] in MANAGEMENT_COMMANDS:
         sub = args[0]
@@ -537,7 +543,14 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
         if sub == "mcp":
             from dual_ai.mcp_server import serve_mcp_stdio
 
-            serve_mcp_stdio()
+            stuck = serve_mcp_stdio()
+            if stuck and not os.environ.get("PYTEST_CURRENT_TEST"):
+                try:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                os._exit(0)
             return
 
     parser = argparse.ArgumentParser(
@@ -560,6 +573,7 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
     parser.add_argument("--max-members", type=int, default=3, help="debate 模式最多并行家族数")
     parser.add_argument("--dry-run", action="store_true", help="仅预览路由、型号与思考强度，不发送正文")
     parser.add_argument("--allow-paid", action="store_true", help="本次允许自动回退到已授权的付费 API 渠道")
+    parser.add_argument("--brief", default="", help="直接传入任务描述（未传时从标准输入读取）")
     parser.add_argument("--no-hud", action="store_true", help="本次调用不推送/拉起悬浮窗 HUD")
     opts = parser.parse_args(args)
 
@@ -575,7 +589,13 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             _print_json(orch.build_status_report(leader=opts.leader))
             return
 
-        brief = sys.stdin.read().lstrip("\ufeff").strip()
+        if opts.brief:
+            brief = str(opts.brief).lstrip("\ufeff").strip()
+        elif sys.stdin is not None and sys.stdin.isatty():
+            _print_json({"ok": False, "error": "请通过 --brief 或管道输入任务描述（例如：echo '审查补丁' | dual-ai review）。"})
+            sys.exit(1)
+        else:
+            brief = sys.stdin.read().lstrip("\ufeff").strip()
         if mode == "debate":
             report = orch.debate(
                 brief,
@@ -619,7 +639,8 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
                 emit_hud=not opts.no_hud,
             )
     except Exception as exc:
-        sys.exit(str(exc))
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        sys.exit(1)
 
     _print_json(report)
     if report.get("error"):

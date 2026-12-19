@@ -105,12 +105,25 @@ def _normalize_active_runs_list(raw_runs: Any, *, now: float | None = None, prun
         status = str(entry.get("status") or "running")
         last_ev_ts = float(entry.get("last_event_at") or entry.get("started_at") or 0.0)
         ended_ts = float(entry.get("ended_at") or last_ev_ts)
-        if status == "running" and prune_stale and last_ev_ts > 0 and (ts_now - last_ev_ts) > _run_stale_timeout_sec(entry):
+        resume_deadline = float(entry.get("resume_deadline_ts") or 0.0)
+        if status == "running" and prune_stale and resume_deadline > 0 and ts_now > resume_deadline:
             entry["status"] = "completed"
-            entry["ended_at"] = last_ev_ts
-            entry["stale_closed"] = True
+            entry["ended_at"] = resume_deadline
+            entry["stale_closed"] = False
+            entry.pop("resume_deadline_ts", None)
             status = "completed"
-            ended_ts = last_ev_ts
+            ended_ts = resume_deadline
+        elif status == "running" and prune_stale and last_ev_ts > 0:
+            stale_sec = _run_stale_timeout_sec(entry)
+            if (ts_now - last_ev_ts) > stale_sec:
+                # Anchor stale_at deterministically to last_ev_ts + stale_sec (120s bounded revival window, no infinite revival)
+                stale_at = last_ev_ts + stale_sec
+                entry["status"] = "completed"
+                entry["stale_at"] = stale_at
+                entry["ended_at"] = stale_at
+                entry["stale_closed"] = True
+                status = "completed"
+                ended_ts = stale_at
         if status != "running" and prune_stale and ended_ts > 0 and (ts_now - ended_ts) > 120.0:
             continue
         out.append(entry)
@@ -206,9 +219,15 @@ def touch_active_run(
             return False
         if str(entry.get("status") or "") in ("completed", "error") and not bool(entry.get("stale_closed")):
             return False
+        if bool(entry.get("stale_closed")):
+            stale_at = float(entry.get("stale_at") or entry.get("ended_at") or 0.0)
+            if stale_at > 0 and (ts_now - stale_at) > 120.0:
+                return False
         entry["status"] = "running"
         entry.pop("ended_at", None)
         entry.pop("stale_closed", None)
+        entry.pop("stale_at", None)
+        entry.pop("resume_deadline_ts", None)
         entry["last_event_at"] = ts_now
         if phase:
             entry["phase"] = str(phase)
@@ -240,10 +259,17 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
     if not run_id:
         return
     ev_type = str(ev_dict.get("type") or "")
+    payload = ev_dict.get("payload") if isinstance(ev_dict.get("payload"), dict) else {}
     now_mono = time.monotonic()
-    # Throttle rapid identical intermediate events for the same run_id (avoids 1000+ NTFS renames in tight loops)
+    # Throttle rapid identical intermediate events (NEVER throttle title sync, source upgrade, or resume deadline)
     sig = (ev_type, str(ev_dict.get("node") or ""), str(ev_dict.get("model") or ""), str(ev_dict.get("phase") or ""))
-    if ev_type not in ("run.started", "run.completed", "run.error", "phase.route", "worker.failed"):
+    exempt_throttle = (
+        ev_type in ("run.started", "run.completed", "run.error", "phase.route", "worker.failed")
+        or bool(payload.get("dialog_title"))
+        or bool(payload.get("upgrade_source"))
+        or bool(payload.get("resume_deadline_ts"))
+    )
+    if not exempt_throttle:
         prev = _ACTIVE_RUNS_LAST_FLUSH.get(run_id)
         if prev is not None and (now_mono - prev[0]) < 0.15 and prev[1:] == sig:
             return
@@ -256,10 +282,11 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
     now = float(ev_dict.get("ts") or time.time())
     prev_rev = int(raw.get("revision") or 0) if isinstance(raw, dict) else 0
     prev_focused = sanitize_run_id(str(raw.get("focused_run_id") or "")) if isinstance(raw, dict) else ""
-    runs_list = _normalize_active_runs_list(raw.get("runs") if isinstance(raw, dict) else [], now=now, prune_stale=True)
+    # Load WITHOUT pruning first so stale_closed entries within the 120s revival window can be cleanly revived!
+    runs_list = _normalize_active_runs_list(raw.get("runs") if isinstance(raw, dict) else [], now=now, prune_stale=False)
 
-    payload = ev_dict.get("payload") if isinstance(ev_dict.get("payload"), dict) else {}
     seq = int(ev_dict.get("seq") or 0)
+    is_sub_ev = bool(payload.get("is_subagent"))
 
     by_id = {r["run_id"]: r for r in runs_list}
     entry = by_id.get(run_id)
@@ -278,8 +305,9 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
             "workspace": str(payload.get("workspace") or ""),
             "workspace_path": str(payload.get("workspace_path") or ""),
             "dialog_title": str(payload.get("dialog_title") or "")[:64],
-            "is_subagent": bool(payload.get("is_subagent", False)),
-            "subagent_role": str(payload.get("subagent_role") or "")[:40],
+            "title_is_official": bool(payload.get("title_is_official", False)),
+            "is_subagent": bool(is_sub_ev and ev_type == "run.started"),
+            "subagent_role": str(payload.get("subagent_role") or "")[:40] if (is_sub_ev and ev_type == "run.started") else "",
             "workflow": str(payload.get("workflow") or ""),
             "conversation_id": str(payload.get("conversation_id") or ""),
             "node": str(ev_dict.get("node") or "hub"),
@@ -302,38 +330,42 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
         entry["last_seq"] = max(int(entry.get("last_seq") or 0), seq)
         if ev_dict.get("phase"):
             entry["phase"] = str(ev_dict["phase"])
-        if ev_dict.get("summary"):
+        if ev_dict.get("summary") and not bool(payload.get("silent_title_sync")):
             entry["last_summary"] = str(ev_dict["summary"])[:180]
         if isinstance(payload.get("i18n"), dict):
             entry["last_i18n"] = payload["i18n"]
-        if ev_dict.get("node") and str(ev_dict.get("node")) != "hub":
-            entry["node"] = str(ev_dict["node"])
-        if ev_dict.get("model"):
-            entry["model"] = str(ev_dict["model"])
-        if ev_dict.get("effort"):
-            entry["effort"] = str(ev_dict["effort"])
-        if payload.get("provider_label"):
-            entry["provider_label"] = str(payload["provider_label"])
-        if payload.get("reason"):
-            entry["reason"] = str(payload["reason"])
-        if isinstance(payload.get("reason_i18n"), dict):
-            entry["reason_i18n"] = payload["reason_i18n"]
+        # Attached subagent events rolled into a parent conversation MUST NOT overwrite parent identity/model/node!
+        sub_into_parent = is_sub_ev and not bool(entry.get("is_subagent", False))
+        if not sub_into_parent:
+            if ev_dict.get("node") and str(ev_dict.get("node")) != "hub":
+                entry["node"] = str(ev_dict["node"])
+            if ev_dict.get("model"):
+                entry["model"] = str(ev_dict["model"])
+            if ev_dict.get("effort"):
+                entry["effort"] = str(ev_dict["effort"])
+            if payload.get("provider_label"):
+                entry["provider_label"] = str(payload["provider_label"])
+            if payload.get("reason"):
+                entry["reason"] = str(payload["reason"])
+            if isinstance(payload.get("reason_i18n"), dict):
+                entry["reason_i18n"] = payload["reason_i18n"]
         if payload.get("brief") and not entry.get("brief"):
             entry["brief"] = str(payload["brief"])[:160]
         if payload.get("workspace") and not entry.get("workspace"):
             entry["workspace"] = str(payload["workspace"])
         if payload.get("workspace_path") and not entry.get("workspace_path"):
             entry["workspace_path"] = str(payload["workspace_path"])
-        if payload.get("dialog_title"):
+        if payload.get("dialog_title") and not sub_into_parent:
             incoming_t = str(payload["dialog_title"])[:64]
             if payload.get("title_is_official") or not entry.get("dialog_title"):
                 entry["dialog_title"] = incoming_t
                 if payload.get("title_is_official"):
                     entry["title_is_official"] = True
-        if payload.get("subagent_role") and not entry.get("subagent_role"):
-            entry["subagent_role"] = str(payload["subagent_role"])[:40]
-        if payload.get("is_subagent"):
-            entry["is_subagent"] = True
+        if ev_type == "run.started":
+            if payload.get("subagent_role") and not entry.get("subagent_role"):
+                entry["subagent_role"] = str(payload["subagent_role"])[:40]
+            if is_sub_ev:
+                entry["is_subagent"] = True
         if payload.get("workflow") and not entry.get("workflow"):
             entry["workflow"] = str(payload["workflow"])
         if payload.get("conversation_id") and not entry.get("conversation_id"):
@@ -344,21 +376,32 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
             entry["mode"] = str(payload["upgrade_mode"])
 
     stale_closed = bool(entry.get("stale_closed"))
-    already_terminal = str(entry.get("status") or "") in ("completed", "error") and not stale_closed
+    stale_at = float(entry.get("stale_at") or entry.get("ended_at") or 0.0)
+    revivable = stale_closed and (stale_at <= 0.0 or (now - stale_at) <= 120.0)
+    already_terminal = str(entry.get("status") or "") in ("completed", "error") and not revivable
     if ev_type == "run.started" and not already_terminal:
         entry["status"] = "running"
         entry["started_at"] = now
         entry.pop("ended_at", None)
         entry.pop("stale_closed", None)
+        entry.pop("stale_at", None)
+        entry.pop("resume_deadline_ts", None)
     elif ev_type in ("worker.started", "phase.changed", "phase.route") and not already_terminal:
-        if stale_closed or str(entry.get("source") or "") in ("dual", "gateway", "chat"):
+        if revivable or str(entry.get("source") or "") in ("dual", "gateway", "chat"):
             entry["status"] = "running"
             entry.pop("ended_at", None)
             entry.pop("stale_closed", None)
+            entry.pop("stale_at", None)
+        if payload.get("resume_deadline_ts"):
+            entry["resume_deadline_ts"] = float(payload["resume_deadline_ts"])
+        elif ev_type == "worker.started" and not is_sub_ev:
+            entry.pop("resume_deadline_ts", None)
     elif ev_type in ("run.completed", "run.error"):
         entry["status"] = "error" if ev_type == "run.error" else "completed"
         entry["ended_at"] = now
         entry.pop("stale_closed", None)
+        entry.pop("stale_at", None)
+        entry.pop("resume_deadline_ts", None)
 
     normalized = _normalize_active_runs_list(runs_list, now=now, prune_stale=True)
     running = [r for r in normalized if str(r.get("status") or "") == "running"]
@@ -580,12 +623,29 @@ class RunEventBus:
             hist_dir.mkdir(parents=True, exist_ok=True)
             self._history_path = hist_dir / f"{self.run_id}.jsonl"
             if attach_existing and self._history_path.is_file():
-                existing = load_run_events(self.run_id)
-                if existing:
-                    self._seq = max(int(e.get("seq") or 0) for e in existing)
-                    first_ts = float(existing[0].get("ts") or 0.0)
-                    if first_ts > 0:
-                        self.start_mono = time.monotonic() - max(0.0, time.time() - first_ts)
+                try:
+                    fsize = self._history_path.stat().st_size
+                    with self._history_path.open("rb") as rbf:
+                        first_raw = rbf.readline(65536)
+                        if first_raw:
+                            try:
+                                first_ts = float(json.loads(first_raw.decode("utf-8", errors="replace")).get("ts") or 0.0)
+                                if first_ts > 0:
+                                    self.start_mono = time.monotonic() - max(0.0, time.time() - first_ts)
+                            except Exception:
+                                pass
+                        rbf.seek(max(0, fsize - 8192))
+                        tail_chunk = rbf.read().decode("utf-8", errors="replace")
+                        for ln in tail_chunk.splitlines():
+                            s = ln.strip()
+                            if not s or not s.startswith("{"):
+                                continue
+                            try:
+                                self._seq = max(self._seq, int(json.loads(s).get("seq") or 0))
+                            except Exception:
+                                pass
+                except OSError:
+                    pass
         if self._wake_hud and hud_config:
             ensure_hud_awake(hud_config)
 
@@ -632,17 +692,22 @@ class RunEventBus:
             try:
                 with cross_process_lock(_events_lock_path()):
                     if self._attach_existing and self._history_path.is_file():
-                        # Keep seq strictly monotonic across cross-process appends to the same run_id
+                        # O(1) tail read to keep seq strictly monotonic across cross-process appends
                         last_file_seq = 0
-                        with self._history_path.open("r", encoding="utf-8", errors="replace") as rfh:
-                            for raw_ln in rfh:
-                                s = raw_ln.strip()
-                                if not s:
-                                    continue
-                                try:
-                                    last_file_seq = max(last_file_seq, int(json.loads(s).get("seq") or 0))
-                                except Exception:
-                                    pass
+                        try:
+                            fsize = self._history_path.stat().st_size
+                            with self._history_path.open("rb") as rfh:
+                                rfh.seek(max(0, fsize - 8192))
+                                for raw_ln in rfh.read().decode("utf-8", errors="replace").splitlines():
+                                    s = raw_ln.strip()
+                                    if not s or not s.startswith("{"):
+                                        continue
+                                    try:
+                                        last_file_seq = max(last_file_seq, int(json.loads(s).get("seq") or 0))
+                                    except Exception:
+                                        pass
+                        except OSError:
+                            pass
                         if last_file_seq >= ev_dict["seq"]:
                             with self._lock:
                                 self._seq = last_file_seq + 1
@@ -651,42 +716,48 @@ class RunEventBus:
                     with self._history_path.open("a", encoding="utf-8") as fh:
                         fh.write(serialized)
 
-                    cur_path = get_current_run_path()
-                    cur = read_current_run()
-                    live_path = get_live_events_path()
+                    try:
+                        cur_path = get_current_run_path()
+                        cur = read_current_run()
+                        live_path = get_live_events_path()
 
-                    if event_type == "run.started":
-                        gen = int((cur or {}).get("generation") or 0) + 1
-                        mode_str = str(safe_payload.get("mode") or "")
-                        src_str = str(safe_payload.get("source") or (
-                            "chat" if mode_str == "chat" else ("gateway" if mode_str == "gateway" else "dual")
-                        ))
-                        pointer = {
-                            "generation": gen,
-                            "run_id": self.run_id,
-                            "started_at": ev.ts,
-                            "status": "running",
-                            "mode": mode_str,
-                            "source": src_str,
-                            "protocol": str(safe_payload.get("protocol") or ""),
-                            "leader": str(safe_payload.get("leader") or ""),
-                        }
-                        _atomic_write_text(cur_path, json.dumps(pointer, ensure_ascii=False) + "\n")
-                        _atomic_write_text(live_path, serialized)
-                    elif cur is None or str(cur.get("run_id") or "") == self.run_id:
-                        with live_path.open("a", encoding="utf-8") as lfh:
-                            lfh.write(serialized)
-                        if cur is not None and safe_payload.get("upgrade_source"):
-                            cur["source"] = str(safe_payload["upgrade_source"])
-                            if safe_payload.get("upgrade_mode"):
-                                cur["mode"] = str(safe_payload["upgrade_mode"])
-                            _atomic_write_text(cur_path, json.dumps(cur, ensure_ascii=False) + "\n")
-                        if event_type in ("run.completed", "run.error") and cur is not None:
-                            cur["status"] = "error" if event_type == "run.error" else "completed"
-                            cur["ended_at"] = ev.ts
-                            _atomic_write_text(cur_path, json.dumps(cur, ensure_ascii=False) + "\n")
+                        if event_type == "run.started":
+                            gen = int((cur or {}).get("generation") or 0) + 1
+                            mode_str = str(safe_payload.get("mode") or "")
+                            src_str = str(safe_payload.get("source") or (
+                                "chat" if mode_str == "chat" else ("gateway" if mode_str == "gateway" else "dual")
+                            ))
+                            pointer = {
+                                "generation": gen,
+                                "run_id": self.run_id,
+                                "started_at": ev.ts,
+                                "status": "running",
+                                "mode": mode_str,
+                                "source": src_str,
+                                "protocol": str(safe_payload.get("protocol") or ""),
+                                "leader": str(safe_payload.get("leader") or ""),
+                            }
+                            _atomic_write_text(cur_path, json.dumps(pointer, ensure_ascii=False) + "\n")
+                            _atomic_write_text(live_path, serialized)
+                        elif cur is None or str(cur.get("run_id") or "") == self.run_id:
+                            with live_path.open("a", encoding="utf-8") as lfh:
+                                lfh.write(serialized)
+                            if cur is not None and safe_payload.get("upgrade_source"):
+                                cur["source"] = str(safe_payload["upgrade_source"])
+                                if safe_payload.get("upgrade_mode"):
+                                    cur["mode"] = str(safe_payload["upgrade_mode"])
+                                _atomic_write_text(cur_path, json.dumps(cur, ensure_ascii=False) + "\n")
+                            if event_type in ("run.completed", "run.error") and cur is not None:
+                                cur["status"] = "error" if event_type == "run.error" else "completed"
+                                cur["ended_at"] = ev.ts
+                                _atomic_write_text(cur_path, json.dumps(cur, ensure_ascii=False) + "\n")
+                    except Exception:
+                        pass
 
-                    _update_active_runs_unlocked(ev_dict)
+                    try:
+                        _update_active_runs_unlocked(ev_dict)
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -700,7 +771,14 @@ def list_run_history(limit: int = 50) -> list[dict[str, Any]]:
     hist_dir = get_history_dir()
     if not hist_dir.is_dir():
         return []
-    files = sorted(hist_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+    dated_files: list[tuple[float, Path]] = []
+    for p in hist_dir.glob("*.jsonl"):
+        try:
+            dated_files.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    dated_files.sort(key=lambda x: x[0], reverse=True)
+    files = [p for _, p in dated_files[:limit]]
     cur_ptr = read_current_run() or {}
     cur_run_id = str(cur_ptr.get("run_id") or "")
     active_running_ids = {r["run_id"] for r in read_active_runs(running_only=True)}
@@ -865,9 +943,8 @@ def resolve_active_handoff_run_id(
     # 2. Exact PreToolUse __pending_dual_handoff__ written <45s ago right before MCP call
     sessions_path = get_hook_sessions_path()
     if sessions_path.is_file():
-        try:
-            sess = json.loads(sessions_path.read_text(encoding="utf-8"))
-        except Exception:
+        sess = _read_json_with_retry(sessions_path, attempts=3)
+        if not isinstance(sess, dict):
             sess = {}
         if isinstance(sess, dict):
             if cid and isinstance(sess.get(cid), dict):

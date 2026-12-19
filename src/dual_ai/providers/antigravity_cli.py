@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 from typing import Any
 
 from dual_ai.config import detect_cli_binary
@@ -136,7 +137,7 @@ class AntigravityCLIAdapter(ProviderAdapter):
                 resolved_model = mapped.strip()
 
         effective_timeout = timeout_sec or effort_timeout(effort, self.config.timeout_sec)
-        print_timeout = f"{max(180, effective_timeout - 20)}s"
+        print_timeout = f"{max(30, effective_timeout - 10)}s"
         cmd = [
             binary,
             "--model",
@@ -153,7 +154,10 @@ class AntigravityCLIAdapter(ProviderAdapter):
             print_timeout,
         ]
         payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
-        res = run_isolated_cli(cmd, payload, timeout_sec=effective_timeout)
+        try:
+            res = run_isolated_cli(cmd, payload, timeout_sec=effective_timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise ProviderUnavailable(f"Antigravity CLI 执行超时（>{effective_timeout}s）。") from exc
         actual: str | None = None
         result: dict[str, Any] = {}
         usage = None
@@ -176,9 +180,11 @@ class AntigravityCLIAdapter(ProviderAdapter):
         reply = str(result.get("response") or "").strip()
         if res.returncode != 0 or result.get("status") != "SUCCESS" or not reply:
             classify_error(res.stderr + " " + str(result.get("error") or ""), "Antigravity")
-        if actual != resolved_model:
+        norm_act = str(actual or "").strip().lower().removeprefix("models/")
+        norm_req = str(resolved_model or "").strip().lower().removeprefix("models/")
+        if actual and norm_act != norm_req:
             raise RuntimeError(f"返回的 Antigravity 型号 ({actual}) 与请求 ({resolved_model}) 不一致，未采纳响应。")
-        return InvokeResult(model=actual, text=reply, usage=usage)
+        return InvokeResult(model=actual or resolved_model, text=reply, usage=usage)
 
     def invoke(
         self,
