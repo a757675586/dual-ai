@@ -19,6 +19,7 @@ from typing import Any
 import uuid
 
 from dual_ai import __version__
+from dual_ai.codex_watcher import get_codex_linkage_status, import_codex_history
 from dual_ai.config import get_history_dir, load_config
 from dual_ai.events import (
     compute_run_metrics,
@@ -28,6 +29,7 @@ from dual_ai.events import (
     read_active_runs_state,
     read_current_run,
     read_live_events,
+    resolve_active_handoff_run_id,
 )
 from dual_ai.gateway import (
     apply_runtime_settings,
@@ -165,6 +167,8 @@ TOOLS: list[dict[str, Any]] = [
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "exact_model": {"type": "string", "description": "Optional exact discovered model ID."},
                 "current": {"type": "string", "description": "Current caller alias to exclude self-review."},
+                "leader": {"type": "string", "description": "Optional caller host label (auto-detected from DUAL_AI_LEADER / clientInfo)."},
+                "conversation_id": {"type": "string", "description": "Optional calling conversation ID for exact Star-Map binding."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Project-relative UTF-8 file paths (max 512 KiB total)."},
                 "run_id": {"type": "string", "description": "Optional existing run_id started via dual_ai_emit_event to chain into the same Star-Map timeline."},
                 "allow_paid": {"type": "boolean", "default": False},
@@ -184,6 +188,8 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "brief": {"type": "string"},
                 "current": {"type": "string"},
+                "leader": {"type": "string"},
+                "conversation_id": {"type": "string"},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "max_members": {"type": "integer", "minimum": 1, "maximum": 3, "default": 3},
@@ -205,6 +211,8 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "brief": {"type": "string"},
                 "current": {"type": "string"},
+                "leader": {"type": "string"},
+                "conversation_id": {"type": "string"},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "run_id": {"type": "string", "description": "Optional existing run_id started via dual_ai_emit_event."},
@@ -243,6 +251,8 @@ TOOLS: list[dict[str, Any]] = [
                 "duration_ms": {"type": "integer", "minimum": 0},
                 "leader": {"type": "string", "default": "antigravity"},
                 "mode": {"type": "string", "default": "swarm"},
+                "workspace": {"type": "string"},
+                "conversation_id": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -451,7 +461,20 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dual_ai_app_usage_stats",
-        "description": "App-only: read detailed Codex-style token usage breakdown across today, 7d, and all-time.",
+        "description": "App-only: read detailed Codex-style token usage breakdown across today, 7d, and full-year activity.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_filter": {"type": "string", "enum": ["all", "dual", "codex"], "default": "all"},
+                "year": {"type": ["integer", "null"]},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_usage_reset",
+        "description": "App-only: atomically reset all persisted token usage statistics.",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -460,8 +483,18 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": APP_ONLY_META,
     },
     {
-        "name": "dual_ai_app_usage_reset",
-        "description": "App-only: atomically reset all persisted token usage statistics.",
+        "name": "dual_ai_app_codex_status",
+        "description": "App-only: inspect zero-touch Codex session watcher status and opt-in linkage commands.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_import_codex_history",
+        "description": "App-only: explicitly and idempotently import historical ~/.codex/sessions JSONL token logs.",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -483,6 +516,7 @@ _FAST_APP_TOOLS = frozenset(
         "dual_ai_app_dispatch",
         "dual_ai_app_usage_stats",
         "dual_ai_app_usage_reset",
+        "dual_ai_app_codex_status",
     }
 )
 
@@ -735,6 +769,40 @@ def _attach_run_events(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _detect_real_host(sess: dict[str, Any]) -> str:
+    """Identify the real calling host from DUAL_AI_LEADER env (primary) or MCP clientInfo (secondary)."""
+    env_leader = str(os.environ.get("DUAL_AI_LEADER") or "").strip().lower()
+    if env_leader:
+        if "codex" in env_leader:
+            return "codex"
+        if "claude" in env_leader:
+            return "claude"
+        if "gemini" in env_leader:
+            return "gemini-cli"
+        if "antigravity" in env_leader:
+            return "antigravity"
+        return env_leader[:32]
+    cname = str(sess.get("client_name") or "").strip().lower()
+    if "codex" in cname:
+        return "codex"
+    if "claude" in cname:
+        return "claude"
+    if "cursor" in cname:
+        return "cursor"
+    return "antigravity"
+
+
+def _is_recursive_worker_call() -> bool:
+    if os.environ.get("DUAL_AI_WORKER") == "1":
+        return True
+    try:
+        if int(os.environ.get("DUAL_AI_CALL_DEPTH") or 0) >= 1:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
 def _supports_icons(protocol_version: str) -> bool:
     return protocol_version != "2024-11-05"
 
@@ -770,6 +838,9 @@ def handle_mcp_request(
         req_proto = str(params.get("protocolVersion") or "").strip()
         negotiated = req_proto if req_proto in SUPPORTED_MCP_VERSIONS else DEFAULT_MCP_VERSION
         sess["protocol_version"] = negotiated
+        cinfo = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+        if cinfo.get("name"):
+            sess["client_name"] = str(cinfo.get("name") or "").strip()[:64]
         server_info: dict[str, Any] = {"name": "dual-ai-swarm", "version": __version__}
         if _supports_icons(negotiated):
             server_info["title"] = "Dual AI Swarm"
@@ -887,13 +958,36 @@ def handle_mcp_request(
                     }
                 )
 
+            if name in ("dual_ai_consult", "dual_ai_debate", "dual_ai_swarm") and _is_recursive_worker_call():
+                msg_text = "检测到递归协作者调用（DUAL_AI_WORKER=1 / CALL_DEPTH>=1），已阻断以防止死循环。"
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": msg_text}],
+                        "structuredContent": {"ok": False, "error": msg_text},
+                        "isError": True,
+                    }
+                )
+
+            real_host = _detect_real_host(sess)
+            eff_leader = str(args_copy.get("leader") or "").strip() or real_host
+            eff_current = args_copy.get("current")
+            # Enforce anti-self-call based on REAL host identity (cannot be bypassed via leader override)
+            if real_host == "codex" and not eff_current:
+                eff_current = "codex"
+            elif real_host == "claude" and not eff_current:
+                eff_current = "claude"
+
             if name == "dual_ai_consult":
+                eff_run_id = args_copy.get("run_id") or resolve_active_handoff_run_id(
+                    conversation_id=str(args_copy.get("conversation_id") or ""),
+                    brief=str(args_copy.get("brief") or ""),
+                ) or None
                 out = redact_obj(
                     orch.consult(
                         str(args_copy.get("brief") or ""),
                         mode=str(args_copy.get("mode") or "auto"),
-                        leader="antigravity",
-                        current=args_copy.get("current"),
+                        leader=eff_leader,
+                        current=eff_current,
                         target=args_copy.get("model"),
                         file_names=args_copy.get("files") or (),
                         requested_effort=args_copy.get("effort"),
@@ -901,7 +995,7 @@ def handle_mcp_request(
                         dry_run=bool(args_copy.get("dry_run", False)),
                         emit_hud=True,
                         wake_hud=False,
-                        run_id=args_copy.get("run_id"),
+                        run_id=eff_run_id,
                         timeout_cap_sec=140,
                     )
                 )
@@ -914,18 +1008,22 @@ def handle_mcp_request(
                 )
 
             if name == "dual_ai_debate":
+                eff_run_id = args_copy.get("run_id") or resolve_active_handoff_run_id(
+                    conversation_id=str(args_copy.get("conversation_id") or ""),
+                    brief=str(args_copy.get("brief") or ""),
+                ) or None
                 out = redact_obj(
                     orch.debate(
                         str(args_copy.get("brief") or ""),
-                        leader="antigravity",
-                        current=args_copy.get("current"),
+                        leader=eff_leader,
+                        current=eff_current,
                         file_names=args_copy.get("files") or (),
                         requested_effort=args_copy.get("effort"),
                         max_members=int(args_copy.get("max_members") or 3),
                         dry_run=bool(args_copy.get("dry_run", False)),
                         emit_hud=True,
                         wake_hud=False,
-                        run_id=args_copy.get("run_id"),
+                        run_id=eff_run_id,
                         timeout_cap_sec=140,
                     )
                 )
@@ -938,17 +1036,21 @@ def handle_mcp_request(
                 )
 
             if name == "dual_ai_swarm":
+                eff_run_id = args_copy.get("run_id") or resolve_active_handoff_run_id(
+                    conversation_id=str(args_copy.get("conversation_id") or ""),
+                    brief=str(args_copy.get("brief") or ""),
+                ) or None
                 out = redact_obj(
                     orch.swarm(
                         str(args_copy.get("brief") or ""),
-                        leader="antigravity",
-                        current=args_copy.get("current"),
+                        leader=eff_leader,
+                        current=eff_current,
                         file_names=args_copy.get("files") or (),
                         requested_effort=args_copy.get("effort"),
                         dry_run=bool(args_copy.get("dry_run", False)),
                         emit_hud=True,
                         wake_hud=False,
-                        run_id=args_copy.get("run_id"),
+                        run_id=eff_run_id,
                         timeout_cap_sec=140,
                     )
                 )
@@ -985,9 +1087,10 @@ def handle_mcp_request(
                         files=args_copy.get("files") or (),
                         response=str(args_copy.get("response") or ""),
                         duration_ms=int(args_copy.get("duration_ms") or 0),
-                        leader=str(args_copy.get("leader") or "antigravity"),
+                        leader=eff_leader,
                         mode=str(args_copy.get("mode") or "swarm"),
                         workspace=inferred_ws,
+                        conversation_id=str(args_copy.get("conversation_id") or ""),
                         roster=(cached_st.get("roster") if isinstance(cached_st, dict) else None),
                         provider_count=(cached_st.get("provider_count") if isinstance(cached_st, dict) else None),
                         model_count=(cached_st.get("model_count") if isinstance(cached_st, dict) else None),
@@ -1221,21 +1324,49 @@ def handle_mcp_request(
                 )
 
             if name == "dual_ai_app_usage_stats":
-                stats = redact_obj(get_usage_summary())
+                sf = str(args_copy.get("source_filter") or "all").strip().lower()
+                yr_raw = args_copy.get("year")
+                yr_val = int(yr_raw) if isinstance(yr_raw, int) else None
+                stats = redact_obj(get_usage_summary(source_filter=sf, year=yr_val))
+                clink = redact_obj(get_codex_linkage_status())
                 return ok(
                     {
                         "content": [{"type": "text", "text": f"today {stats.get('today', {}).get('total_tokens', 0)} tokens"}],
-                        "structuredContent": {"ok": True, "usage": stats},
+                        "structuredContent": {"ok": True, "usage": stats, "codex_linkage": clink},
                         "isError": False,
                     }
                 )
 
             if name == "dual_ai_app_usage_reset":
                 stats = redact_obj(reset_usage())
+                clink = redact_obj(get_codex_linkage_status())
                 return ok(
                     {
                         "content": [{"type": "text", "text": "usage stats cleared"}],
-                        "structuredContent": {"ok": True, "usage": stats},
+                        "structuredContent": {"ok": True, "usage": stats, "codex_linkage": clink},
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_codex_status":
+                clink = redact_obj(get_codex_linkage_status())
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"codex files={clink.get('session_files_count', 0)}"}],
+                        "structuredContent": {"ok": True, "codex_linkage": clink},
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_import_codex_history":
+                imp = redact_obj(import_codex_history())
+                stats = redact_obj(get_usage_summary())
+                clink = redact_obj(get_codex_linkage_status())
+                _invalidate_runtime_cache()
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"imported {imp.get('events_inserted', 0)} codex events"}],
+                        "structuredContent": {"ok": True, "import_result": imp, "usage": stats, "codex_linkage": clink},
                         "isError": False,
                     }
                 )

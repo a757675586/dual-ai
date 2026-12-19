@@ -111,6 +111,7 @@ fn cli_timeout_for_args(args: &[&str]) -> Duration {
         || joined.contains("swarm")
         || joined.contains("discover")
         || joined.contains("test")
+        || joined.contains("import-history")
     {
         Duration::from_secs(150)
     } else {
@@ -1154,9 +1155,21 @@ async fn sync_models(force: Option<bool>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn get_usage_stats() -> Result<Value, String> {
+async fn get_usage_stats(source_filter: Option<String>, year: Option<i32>) -> Result<Value, String> {
+    let sf = source_filter
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "all" | "dual" | "codex"))
+        .unwrap_or_else(|| "all".to_string());
+    let yr_str = year.filter(|y| (2000..=2100).contains(y)).map(|y| y.to_string());
     tauri::async_runtime::spawn_blocking(move || {
-        run_dual_ai_cli_json(&["usage", "stats"], None, false)
+        let mut owned: Vec<String> = vec!["usage".into(), "stats".into(), "--source".into(), sf];
+        if let Some(ys) = yr_str {
+            owned.push("--year".into());
+            owned.push(ys);
+        }
+        let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+        run_dual_ai_cli_json(&refs, None, false)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1166,6 +1179,24 @@ async fn get_usage_stats() -> Result<Value, String> {
 async fn reset_usage_stats() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         run_dual_ai_cli_json(&["usage", "reset"], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_codex_status() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["codex", "status"], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_codex_history() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["codex", "import-history"], None, false)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1622,6 +1653,8 @@ pub fn run() {
             sync_models,
             get_usage_stats,
             reset_usage_stats,
+            get_codex_status,
+            import_codex_history,
             open_downloaded_installer,
             reveal_in_folder,
             open_release_url,

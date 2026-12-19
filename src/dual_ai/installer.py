@@ -66,6 +66,13 @@ def _render_skill_md(host: str, router_rel_expr: str) -> str:
             "- **收尾交付**：所有实现与验证完成后，调用 `dual_ai_emit_event(action=\"complete\", run_id=..., summary=...)` 使星图收束为 `DONE`。\n"
             "- 如需打开或聚焦面板，可调用 `dual_ai_open_swarm`。\n"
         )
+    elif host == "codex":
+        extra_mcp_note = (
+            "\n### Codex 双向联动（MCP 反向召唤 Gemini/Claude + 零侵入星图观察）\n"
+            "- **优先使用 Dual AI MCP 工具**（若已通过 `codex mcp add dual-ai` 主动注册）：直接调用 `dual_ai_consult` / `dual_ai_debate` / `dual_ai_swarm` 召唤 Gemini / Claude 参与盲评或方案复核；服务端会自动识别 Codex 宿主并排除 Codex 自调、阻断递归调用。\n"
+            "- **未注册 MCP 时的零配置回退**：直接使用上方 PowerShell 脚本（`scripts/consult.py`），并务必传入 `--current codex --leader codex`。\n"
+            "- **实时星图与热力图同步**：Dual AI 本地守护网关会以只读方式观察 `~/.codex/sessions/**/*.jsonl`（绝不修改 `~/.codex/config.toml`、不存对话正文），自动将 Codex Desktop/CLI 的实时推理节点点亮到悬浮窗星图，并汇总真实 Token 消耗至全年热力图。\n"
+        )
     else:
         extra_mcp_note = (
             "\n### 实时星图首帧联动\n"

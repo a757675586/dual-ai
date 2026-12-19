@@ -399,9 +399,10 @@ def test_usage_store_concurrent_wal_pruning_and_reset(tmp_path: Path):
     # All-time includes pruned 100-day-old archived record (1500 tokens + 1 request)
     assert summary["all_time"]["requests"] == 201
     assert summary["all_time"]["total_tokens"] == 31_500
-    # Codex-style activity heatmap, peak day, streak, and insights verification
+    # Codex-style full-year activity heatmap (53 weeks), peak day, streak, and insights verification
     act = summary["activity"]
-    assert len(act["heatmap_days"]) == 26 * 7
+    assert len(act["heatmap_days"]) == 53 * 7
+    assert act["weeks"] == 53
     assert len(act["weekly_trend"]) == 12
     assert act["peak_day"]["tokens"] == 30_000
     assert act["current_streak_days"] >= 1
@@ -834,14 +835,65 @@ def test_hooks_same_workspace_isolation_dialog_title_and_terminal_guard(monkeypa
         host="antigravity",
     )
 
+    # Subagent MUST roll up into Window A's run (no top-level subagent pill!)
     runs = read_active_runs(running_only=True)
     by_conv = {r["conversation_id"]: r for r in runs}
-    assert set(by_conv.keys()) == {"conv-win-a", "conv-win-b", "conv-sub-1"}
+    assert set(by_conv.keys()) == {"conv-win-a", "conv-win-b"}
     assert by_conv["conv-win-a"]["run_id"] != by_conv["conv-win-b"]["run_id"]
     assert by_conv["conv-win-a"]["dialog_title"] == "优化界面样式问题"
     assert by_conv["conv-win-b"]["dialog_title"] == "重构后端路由逻辑"
-    assert by_conv["conv-sub-1"]["is_subagent"] is True
-    assert "CSS Auditor" in by_conv["conv-sub-1"]["dialog_title"]
+
+    from dual_ai.events import emit_session_event, load_run_events
+
+    win_a_events = load_run_events(by_conv["conv-win-a"]["run_id"])
+    sub_started = [e for e in win_a_events if e.get("type") == "worker.started" and (e.get("payload") or {}).get("is_subagent")]
+    assert len(sub_started) == 1
+    assert "CSS Auditor" in str((sub_started[0].get("payload") or {}).get("subagent_role") or "")
+
+    # Stopping the subagent MUST close ONLY its worker card — parent conv-win-a stays running!
+    process_hook_payload(
+        {"hookEventName": "Stop", "conversationId": "conv-sub-1", "terminationReason": "NO_TOOL_CALL"},
+        host="antigravity",
+    )
+    runs_after_sub = {r["conversation_id"]: r for r in read_active_runs(running_only=True)}
+    assert "conv-win-a" in runs_after_sub and runs_after_sub["conv-win-a"]["status"] == "running"
+
+    # [DUAL_AI_WORKER] internal worker calls MUST be completely ignored (zero ghost pills!)
+    process_hook_payload(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-worker-ghost",
+            "workspacePaths": [ws_dir],
+            "modelName": "Claude 5.5 Opus",
+            "lastUserInput": "[DUAL_AI_WORKER] 本次你是 antigravity 协作者",
+            "invocationNum": 0,
+        },
+        host="antigravity",
+    )
+    assert "conv-worker-ghost" not in {r.get("conversation_id") for r in read_active_runs(running_only=False)}
+
+    # PreToolUse on dual_ai_emit_event creates an exact handoff so MCP emit attaches into conv-win-a (NOT an orphan pill!)
+    process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-win-a",
+            "workspacePaths": [ws_dir],
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "dual-ai-swarm_swarm",
+                    "ToolName": "dual_ai_emit_event",
+                    "Arguments": {"action": "start", "brief": "协同修复样式问题"},
+                },
+            },
+        },
+        host="antigravity",
+    )
+    emitted = emit_session_event("start", brief="协同修复样式问题", emit_hud=False, wake_hud=False)
+    assert emitted["run_id"] == by_conv["conv-win-a"]["run_id"]
+    # Title must remain Window A's title (never downgraded to brief!)
+    runs_after_handoff = {r["conversation_id"]: r for r in read_active_runs(running_only=True)}
+    assert runs_after_handoff["conv-win-a"]["dialog_title"] == "优化界面样式问题"
 
     # Terminal state immutability: once completed, late worker.started MUST NOT resurrect status="running"
     bus = RunEventBus("run_term_check", emit_hud=False, wake_hud=False)
@@ -966,3 +1018,228 @@ def test_model_registry_excludes_disabled_and_counts_unique_models(tmp_path: Pat
     by_id = {p["provider_id"]: p for p in summary["providers"]}
     assert by_id["codex"]["billing_type"] == "subscription"
     assert by_id["openai"]["billing_type"] == "api"
+
+
+def test_full_year_53w_calendar_54w_leap_year_source_filter_and_strict_suffix_inference(tmp_path: Path):
+    import sqlite3
+    from datetime import datetime, timezone
+
+    db = tmp_path / "usage_year.sqlite3"
+    ts_now = datetime(2026, 12, 19, 12, 0, 0).timestamp()
+
+    # Record Dual AI legacy row (no effort_usage) + Codex session row + non-matching mini/lite models
+    record_usage(
+        provider_id="antigravity",
+        model="claude-opus-5-5-high",
+        usage=TokenUsage(input_tokens=1000, output_tokens=500, cached_tokens=200),
+        source="dual",
+        db_path=db,
+        now_ts=ts_now,
+    )
+    record_usage(
+        provider_id="openai",
+        model="gpt-5-mini",
+        usage=TokenUsage(input_tokens=400, output_tokens=100),
+        source="gateway",
+        db_path=db,
+        now_ts=ts_now,
+    )
+    record_usage(
+        provider_id="google",
+        model="flash-low-latency",
+        usage=TokenUsage(input_tokens=300, output_tokens=100),
+        source="gateway",
+        db_path=db,
+        now_ts=ts_now,
+    )
+    record_usage(
+        provider_id="codex-local",
+        model="gpt-6.3-astra",
+        usage=TokenUsage(input_tokens=8000, output_tokens=2000, cached_tokens=4000, reasoning_tokens=500),
+        source="codex_session",
+        effort="xhigh",
+        tier="flagship",
+        db_path=db,
+        now_ts=ts_now,
+    )
+
+    # 1. Rolling 53 weeks & source breakdown
+    all_sum = get_usage_summary(db_path=db, now_ts=ts_now, source_filter="all")
+    assert all_sum["activity"]["weeks"] == 53
+    assert len(all_sum["activity"]["heatmap_days"]) == 53 * 7
+    assert all_sum["source_totals"]["dual"] == 2400
+    assert all_sum["source_totals"]["codex"] == 10000
+    assert all_sum["source_totals"]["all"] == 12400
+    today_cell = [c for c in all_sum["activity"]["heatmap_days"] if c["day"] == "2026-12-19"][0]
+    assert today_cell["dual_tokens"] == 2400
+    assert today_cell["codex_tokens"] == 10000
+
+    # 2. Source filter = dual -> strictly read-only suffix inference (matches -high, NEVER -mini or flash-low-latency!)
+    dual_sum = get_usage_summary(db_path=db, now_ts=ts_now, source_filter="dual")
+    assert dual_sum["all_time"]["total_tokens"] == 2400
+    ins = dual_sum["activity"]["insights"]
+    assert ins["effort_inferred"] is True
+    assert ins["most_used_effort"]["effort"] == "high"
+    assert ins["most_used_effort"]["inferred"] is True
+    # Confirm read-only: source_effort_usage still has zero 'dual' rows!
+    con = sqlite3.connect(str(db))
+    dual_eff_rows = con.execute("SELECT COUNT(*) FROM source_effort_usage WHERE source != 'codex_session'").fetchone()[0]
+    con.close()
+    assert dual_eff_rows == 0
+
+    # 3. Source filter = codex -> uses real tracked xhigh effort (not inferred!)
+    codex_sum = get_usage_summary(db_path=db, now_ts=ts_now, source_filter="codex")
+    assert codex_sum["all_time"]["total_tokens"] == 10000
+    assert codex_sum["activity"]["insights"]["effort_inferred"] is False
+    assert codex_sum["activity"]["insights"]["most_used_effort"]["effort"] == "xhigh"
+
+    # 4. Calendar leap-year 54-week boundary tests (2040 starts on Sunday -> Monday-aligned = 54 weeks; 2028 = 53 weeks)
+    sum_2040 = get_usage_summary(db_path=db, now_ts=datetime(2040, 6, 15, 12, 0, tzinfo=timezone.utc).timestamp(), year=2040)
+    assert sum_2040["activity"]["weeks"] == 54
+    assert len(sum_2040["activity"]["heatmap_days"]) == 54 * 7
+    sum_2028 = get_usage_summary(db_path=db, now_ts=datetime(2028, 6, 15, 12, 0, tzinfo=timezone.utc).timestamp(), year=2028)
+    assert sum_2028["activity"]["weeks"] in (53, 54)
+    assert len(sum_2028["activity"]["heatmap_days"]) == sum_2028["activity"]["weeks"] * 7
+
+
+def test_codex_watcher_dedup_partial_line_truncation_gateway_skip_reset_and_privacy_canary(monkeypatch, tmp_path: Path):
+    from datetime import datetime, timezone
+    from dual_ai.codex_watcher import CodexSessionWatcher, get_codex_linkage_status, import_codex_history
+
+    dual_home = tmp_path / "dual_home"
+    codex_home = tmp_path / "codex_home"
+    sess_dir = codex_home / "sessions" / "2026" / "12" / "19"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("DUAL_AI_HOME", str(dual_home))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    db = dual_home / "usage_stats.sqlite3"
+
+    canary = "CANARY_SECRET_BODY_9918273"
+    sid = "11111111-2222-3333-4444-555555555555"
+    f1 = sess_dir / f"rollout-2026-12-19T10-00-00-{sid}.jsonl"
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    # Write session_index for real thread name
+    (codex_home / "session_index.jsonl").write_text(
+        json.dumps({"id": sid, "thread_name": "Codex 真实项目重构", "updated_at": now_iso}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Partial trailing line + privacy canary + token_usage_record + duplicate token_count
+    line1 = json.dumps({"timestamp": now_iso, "ordinal": 1, "type": "session_meta", "payload": {"id": sid, "cwd": "E:/proj/Alpha", "originator": "Codex Desktop", "model_provider": "openai", "instructions": canary}})
+    line2 = json.dumps({"timestamp": now_iso, "ordinal": 2, "type": "turn_context", "payload": {"turn_id": "t1", "cwd": "E:/proj/Alpha", "model": "gpt-6.3-astra", "effort": "high"}})
+    line3 = json.dumps({"timestamp": now_iso, "ordinal": 3, "type": "response_item", "payload": {"type": "message", "text": canary}})
+    line4 = json.dumps({"timestamp": now_iso, "ordinal": 4, "type": "token_usage_record", "payload": {"response_id": "resp-001", "model": "gpt-6.3-astra", "usage": {"input_tokens": 5000, "cached_input_tokens": 2000, "output_tokens": 500, "reasoning_output_tokens": 120, "total_tokens": 5500}}})
+    # Duplicate token_count right after token_usage_record MUST NOT double-count!
+    line5 = json.dumps({"timestamp": now_iso, "ordinal": 5, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 5000, "cached_input_tokens": 2000, "output_tokens": 500, "reasoning_output_tokens": 120, "total_tokens": 5500}}}})
+    # Partial line (no trailing newline yet)
+    line6_part1 = '{"timestamp":"' + now_iso + '","ordinal":6,"type":"token_usage_record","payload":{"response_id":"resp-002","model":"gpt-6.3-astra","usage":{"input_tokens":1000,'
+    line6_part2 = '"output_tokens":200,"cached_input_tokens":0,"reasoning_output_tokens":0,"total_tokens":1200}}}\n'
+
+    f1.write_text("\n".join([line1, line2, line3, line4, line5]) + "\n" + line6_part1, encoding="utf-8")
+    watcher = CodexSessionWatcher(codex_home=codex_home, db_path=db)
+    r1 = watcher.poll_once()
+    assert r1["inserted"] == 1
+    assert get_usage_summary(db_path=db, source_filter="codex")["all_time"]["total_tokens"] == 5500
+
+    # Complete the partial line -> next poll picks up resp-002 cleanly without duplicating resp-001!
+    with f1.open("a", encoding="utf-8") as fh:
+        fh.write(line6_part2)
+    r2 = watcher.poll_once()
+    assert r2["inserted"] == 1
+    assert get_usage_summary(db_path=db, source_filter="codex")["all_time"]["total_tokens"] == 6700
+
+    # 2. Gateway session MUST skip token ingestion to prevent double counting!
+    sid_gw = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    f_gw = sess_dir / f"rollout-2026-12-19T10-05-00-{sid_gw}.jsonl"
+    f_gw.write_text(
+        "\n".join([
+            json.dumps({"timestamp": now_iso, "ordinal": 1, "type": "session_meta", "payload": {"id": sid_gw, "cwd": "E:/proj/Beta", "originator": "codex-tui", "model_provider": "dual_ai_gw"}}),
+            json.dumps({"timestamp": now_iso, "ordinal": 2, "type": "token_usage_record", "payload": {"response_id": "resp-gw-1", "model": "gpt-6.3-astra", "usage": {"input_tokens": 9999, "output_tokens": 1111, "total_tokens": 11110}}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    watcher.poll_once()
+    assert get_usage_summary(db_path=db, source_filter="codex")["all_time"]["total_tokens"] == 6700
+
+    # 3. Idempotent import_codex_history: repeating must insert 0 duplicates
+    imp1 = import_codex_history(codex_home=codex_home, db_path=db)
+    assert imp1["events_inserted"] == 0
+    assert get_usage_summary(db_path=db, source_filter="codex")["all_time"]["total_tokens"] == 6700
+
+    # 4. Reset prevents resurrection of pre-reset events even on explicit history import!
+    reset_usage(db_path=db)
+    assert get_usage_summary(db_path=db)["all_time"]["total_tokens"] == 0
+    imp2 = import_codex_history(codex_home=codex_home, db_path=db)
+    assert imp2["events_inserted"] == 0
+    assert get_usage_summary(db_path=db)["all_time"]["total_tokens"] == 0
+
+    # 5. Privacy canary: ZERO occurrences of canary anywhere in ~/.dual-ai/!
+    for p in dual_home.rglob("*"):
+        if p.is_file():
+            raw = p.read_bytes()
+            assert canary.encode("utf-8") not in raw, f"Privacy canary leaked into {p}"
+
+    st = get_codex_linkage_status(codex_home=codex_home, db_path=db)
+    assert st["session_files_count"] == 2
+    assert "codex mcp add dual-ai" in st["mcp_add_command"]
+    assert "codex -c model_provider=" in st["gateway_ephemeral_command"]
+
+
+def test_mcp_codex_host_detection_anti_self_call_and_recursion_guard(monkeypatch, tmp_path: Path):
+    from dual_ai.mcp_server import handle_mcp_request
+
+    monkeypatch.setenv("DUAL_AI_HOME", str(tmp_path))
+    recorded: dict[str, Any] = {}
+
+    class _FakeOrch:
+        config = {"revision": 1, "providers": [], "hud": {"enabled": False}}
+
+        def consult(self, brief, **kwargs):
+            recorded.clear()
+            recorded.update(kwargs)
+            return {"run_id": "run_fake", "selected": "neon", "model": "gemini-4-neon-high", "response": "ok"}
+
+    sess: dict[str, Any] = {}
+    init_res = handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "codex-cli", "version": "0.169.0"}},
+        },
+        orchestrator=_FakeOrch(),  # type: ignore[arg-type]
+        session=sess,
+    )
+    assert init_res and "result" in init_res
+    assert sess.get("client_name") == "codex-cli"
+
+    # Even if caller passes leader="antigravity", real host is codex -> MUST force current="codex"!
+    res_call = handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "dual_ai_consult", "arguments": {"brief": "review my patch", "leader": "antigravity"}},
+        },
+        orchestrator=_FakeOrch(),  # type: ignore[arg-type]
+        session=sess,
+    )
+    assert res_call and not res_call["result"]["isError"]
+    assert recorded["current"] == "codex"
+    assert recorded["leader"] == "antigravity"
+
+    # Recursion guard: DUAL_AI_CALL_DEPTH=1 MUST block consult immediately!
+    monkeypatch.setenv("DUAL_AI_CALL_DEPTH", "1")
+    res_rec = handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "dual_ai_consult", "arguments": {"brief": "loop"}},
+        },
+        orchestrator=_FakeOrch(),  # type: ignore[arg-type]
+        session=sess,
+    )
+    assert res_rec and res_rec["result"]["isError"] is True
+    assert "递归" in res_rec["result"]["structuredContent"]["error"]

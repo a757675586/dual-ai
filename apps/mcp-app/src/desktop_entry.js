@@ -73,11 +73,20 @@ const ui = mountDualAIGlassUI({
   async syncModels(force = true) {
     return invoke("sync_models", { force: Boolean(force) });
   },
-  async getUsageStats() {
-    return invoke("get_usage_stats");
+  async getUsageStats(opts = {}) {
+    return invoke("get_usage_stats", {
+      sourceFilter: opts && opts.sourceFilter ? String(opts.sourceFilter) : null,
+      year: opts && typeof opts.year === "number" ? opts.year : null,
+    });
   },
   async resetUsageStats() {
     return invoke("reset_usage_stats");
+  },
+  async getCodexStatus() {
+    return invoke("get_codex_status");
+  },
+  async importCodexHistory() {
+    return invoke("import_codex_history");
   },
   async openDownloadedInstaller(path, expectedSha256) {
     return invoke("open_downloaded_installer", { path, expectedSha256 });

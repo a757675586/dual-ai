@@ -273,8 +273,12 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
             entry["workspace"] = str(payload["workspace"])
         if payload.get("workspace_path") and not entry.get("workspace_path"):
             entry["workspace_path"] = str(payload["workspace_path"])
-        if payload.get("dialog_title") and not entry.get("dialog_title"):
-            entry["dialog_title"] = str(payload["dialog_title"])[:64]
+        if payload.get("dialog_title"):
+            incoming_t = str(payload["dialog_title"])[:64]
+            if payload.get("title_is_official") or not entry.get("dialog_title"):
+                entry["dialog_title"] = incoming_t
+                if payload.get("title_is_official"):
+                    entry["title_is_official"] = True
         if payload.get("subagent_role") and not entry.get("subagent_role"):
             entry["subagent_role"] = str(payload["subagent_role"])[:40]
         if payload.get("is_subagent"):
@@ -780,6 +784,83 @@ def has_run_history(run_id: str | None) -> bool:
     return (get_history_dir() / f"{safe_id}.jsonl").is_file()
 
 
+def resolve_active_handoff_run_id(
+    *,
+    conversation_id: str = "",
+    brief: str = "",
+    workspace: str = "",
+) -> str:
+    """Resolve the exact calling Antigravity/hook run_id via conversation_id or PreToolUse handoff."""
+    from dual_ai.config import get_hook_sessions_path
+
+    cid = str(conversation_id or "").strip()
+    now_ts = time.time()
+    running_runs = read_active_runs(running_only=True)
+    running_by_id = {str(r.get("run_id") or ""): r for r in running_runs if r.get("run_id")}
+
+    # 1. Exact conversation_id match
+    if cid:
+        for r in running_runs:
+            if str(r.get("conversation_id") or "").strip() == cid and not bool(r.get("is_subagent", False)):
+                rid = sanitize_run_id(str(r.get("run_id") or ""))
+                if rid and has_run_history(rid):
+                    return rid
+
+    # 2. Exact PreToolUse __pending_dual_handoff__ written <45s ago right before MCP call
+    sessions_path = get_hook_sessions_path()
+    if sessions_path.is_file():
+        try:
+            sess = json.loads(sessions_path.read_text(encoding="utf-8"))
+        except Exception:
+            sess = {}
+        if isinstance(sess, dict):
+            if cid and isinstance(sess.get(cid), dict):
+                s_rec = sess[cid]
+                if not bool(s_rec.get("closed")) and not s_rec.get("attached_parent_run_id"):
+                    rid = sanitize_run_id(str(s_rec.get("run_id") or ""))
+                    if rid and rid in running_by_id and has_run_history(rid):
+                        return rid
+            handoffs = sess.get("__pending_dual_handoff__")
+            if isinstance(handoffs, list) and handoffs:
+                brief_norm = " ".join(str(brief or "").split()).strip()[:80]
+                valid_h: list[dict[str, Any]] = []
+                for h in handoffs:
+                    if not isinstance(h, dict):
+                        continue
+                    h_ts = float(h.get("ts") or 0.0)
+                    h_rid = sanitize_run_id(str(h.get("run_id") or ""))
+                    if 0.0 <= (now_ts - h_ts) < 45.0 and h_rid and h_rid in running_by_id and has_run_history(h_rid):
+                        valid_h.append(h)
+                if valid_h:
+                    if brief_norm:
+                        for h in reversed(valid_h):
+                            hp = str(h.get("brief_prefix") or "").strip()
+                            if hp and (hp in brief_norm or brief_norm in hp):
+                                return sanitize_run_id(str(h["run_id"]))
+                    return sanitize_run_id(str(valid_h[-1]["run_id"]))
+
+    # 3. Unambiguous workspace or unique active hook candidate fallback
+    hook_candidates = [
+        r
+        for r in running_runs
+        if not bool(r.get("is_subagent", False))
+        and (
+            str(r.get("source") or "") == "chat"
+            or (str(r.get("source") or "") == "dual" and str(r.get("run_id") or "").startswith("dual_"))
+        )
+        and (now_ts - float(r.get("started_at") or 0.0)) < 180.0
+        and has_run_history(str(r.get("run_id") or ""))
+    ]
+    clean_ws = str(workspace or "").strip()
+    if clean_ws:
+        ws_matches = [r for r in hook_candidates if str(r.get("workspace") or "").lower() == clean_ws.lower()]
+        if len(ws_matches) == 1:
+            return sanitize_run_id(str(ws_matches[0]["run_id"]))
+    if len(hook_candidates) == 1:
+        return sanitize_run_id(str(hook_candidates[0]["run_id"]))
+    return ""
+
+
 def emit_session_event(
     action: str,
     *,
@@ -797,6 +878,7 @@ def emit_session_event(
     mode: str = "swarm",
     workspace: str = "",
     dialog_title: str = "",
+    conversation_id: str = "",
     roster: list[dict[str, Any]] | None = None,
     provider_count: int | None = None,
     model_count: int | None = None,
@@ -819,33 +901,18 @@ def emit_session_event(
 
     if act == "start":
         resolved_run_id = sanitize_run_id(run_id)
-        # Seamlessly attach to an active hook-spawned turn ONLY when unambiguous (unique candidate
-        # or unique workspace match), preventing cross-conversation hijacking when multiple chats run!
         attach_chat = False
         if not resolved_run_id:
-            now_ts = time.time()
-            hook_candidates = [
-                r for r in read_active_runs(running_only=True)
-                if not bool(r.get("is_subagent", False))
-                and (
-                    str(r.get("source") or "") == "chat"
-                    or (
-                        str(r.get("source") or "") == "dual"
-                        and str(r.get("run_id") or "").startswith("dual_")
-                    )
-                )
-                and (now_ts - float(r.get("started_at") or 0.0)) < 180.0
-                and has_run_history(str(r.get("run_id") or ""))
-            ]
-            if clean_ws:
-                ws_matches = [r for r in hook_candidates if str(r.get("workspace") or "").lower() == clean_ws.lower()]
-                if len(ws_matches) == 1:
-                    resolved_run_id = sanitize_run_id(str(ws_matches[0]["run_id"]))
-                    attach_chat = True
-            if not resolved_run_id and len(hook_candidates) == 1:
-                resolved_run_id = sanitize_run_id(str(hook_candidates[0]["run_id"]))
+            handoff_id = resolve_active_handoff_run_id(
+                conversation_id=conversation_id,
+                brief=brief,
+                workspace=clean_ws,
+            )
+            if handoff_id:
+                resolved_run_id = handoff_id
                 attach_chat = True
-            elif not resolved_run_id and not hook_candidates:
+            elif len(read_active_runs(running_only=True)) <= 1:
+                now_ts = time.time()
                 cur = read_current_run()
                 if (
                     cur
@@ -869,6 +936,7 @@ def emit_session_event(
         )
         emitted: list[dict[str, Any]] = []
         if attach_chat:
+            # Never overwrite an existing hook conversation's real sidebar title when attaching!
             ev = bus.emit(
                 "phase.route",
                 phase="route",
@@ -880,7 +948,6 @@ def emit_session_event(
                     "upgrade_mode": str(mode or "swarm"),
                     "brief": str(brief or summary or ""),
                     "workspace": clean_ws,
-                    "dialog_title": clean_title,
                 },
             )
             emitted.append(ev)

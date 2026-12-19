@@ -12,6 +12,7 @@ Strict Antigravity protojson output contract:
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import re
 import sys
 import time
 from typing import Any
+from urllib.parse import urlsplit
 import uuid
 
 from dual_ai.config import cross_process_lock, get_hook_sessions_path, load_config
@@ -69,9 +71,80 @@ def _prune_pending_subagents(items: Any, now: float) -> list[dict[str, Any]]:
         if not isinstance(it, dict):
             continue
         ts = float(it.get("ts") or 0.0)
-        if 0.0 < (now - ts) < 20.0:
+        if 0.0 <= (now - ts) < 25.0:
             out.append(it)
     return out[-12:]
+
+
+def _prune_pending_dual_handoffs(items: Any, now: float) -> list[dict[str, Any]]:
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        ts = float(it.get("ts") or 0.0)
+        if 0.0 <= (now - ts) < 45.0:
+            out.append(it)
+    return out[-12:]
+
+
+def _fetch_antigravity_conversation_meta(conv_id: str) -> dict[str, str]:
+    """Best-effort loopback lookup via documented ConversationService/GetConversation (fail-open, <=180ms)."""
+    cid = str(conv_id or "").strip()
+    if not cid or cid.endswith("-default"):
+        return {}
+    addr = str(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    csrf = str(os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if not addr or not csrf:
+        return {}
+    parsed = urlsplit(f"http://{addr}" if "://" not in addr else addr)
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1") or not parsed.port:
+        return {}
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection(host, int(parsed.port), timeout=0.18)
+        body = json.dumps({"conversationId": cid}).encode("utf-8")
+        conn.request(
+            "POST",
+            "/product.v1.ConversationService/GetConversation",
+            body=body,
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+            },
+        )
+        resp = conn.getresponse()
+        raw = resp.read(32768)
+        if resp.status != 200:
+            return {}
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return {}
+        ann = data.get("annotations") if isinstance(data.get("annotations"), dict) else {}
+        st = data.get("state") if isinstance(data.get("state"), dict) else {}
+        meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        title = " ".join(str(ann.get("title") or st.get("summary") or "").split()).strip()[:48]
+        parent_id = str(meta.get("parentConversationId") or "").strip()
+        root_id = str(meta.get("rootConversationId") or "").strip()
+        out: dict[str, str] = {}
+        if title:
+            out["title"] = redact_secrets(title)[:48]
+        if parent_id:
+            out["parent_conv_id"] = parent_id
+        if root_id:
+            out["root_conv_id"] = root_id
+        return out
+    except Exception:
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 _EFFORT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:\bextra\s*high\b|\bxhigh\b|-xhigh\b)", re.IGNORECASE), "xhigh"),
     (re.compile(r"(?:\bhigh\b|-high\b)", re.IGNORECASE), "high"),
@@ -219,6 +292,11 @@ def _save_sessions_unlocked(path: Path, data: dict[str, Any]) -> None:
             if pend:
                 pruned[k] = pend
             continue
+        if k == "__pending_dual_handoff__":
+            hp = _prune_pending_dual_handoffs(v, now)
+            if hp:
+                pruned[k] = hp
+            continue
         if isinstance(v, dict) and (now - float(v.get("updated_ts") or v.get("started_ts") or 0.0)) < 21600.0:
             pruned[k] = v
     _atomic_write_text(path, json.dumps(pruned, ensure_ascii=False, indent=2) + "\n")
@@ -284,6 +362,13 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
     if not event_name:
         return response
 
+    # Ignore internal Dual AI worker invocations so [DUAL_AI_WORKER] never creates ghost chat pills
+    if os.environ.get("DUAL_AI_WORKER") == "1":
+        return response
+    raw_user_in = str(payload.get("lastUserInput") or "")
+    if raw_user_in.lstrip().startswith("[DUAL_AI_WORKER]"):
+        return response
+
     cfg = load_config()
     sync_cfg = cfg.get("sync") or {}
     if host == "antigravity" and not bool(sync_cfg.get("antigravity_hooks", True)):
@@ -310,10 +395,21 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
             host=host,
         )
         now = time.time()
+        conv_meta = _fetch_antigravity_conversation_meta(conv_id) if host == "antigravity" else {}
+        official_title = str(conv_meta.get("title") or "").strip()
+        meta_parent_cid = str(conv_meta.get("parent_conv_id") or "").strip()
 
         with cross_process_lock(lock_path, timeout_sec=1.5):
             sessions = _load_sessions_unlocked(sessions_path)
             existing = sessions.get(conv_id) if isinstance(sessions.get(conv_id), dict) else None
+
+            # If this conversation is already attached as a subagent under a parent run, keep it rolled up
+            if existing and existing.get("attached_parent_run_id"):
+                existing["updated_ts"] = now
+                sessions[conv_id] = existing
+                _save_sessions_unlocked(sessions_path, sessions)
+                return response
+
             is_fresh_open = (
                 existing is not None
                 and not bool(existing.get("closed"))
@@ -354,19 +450,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                             summary="回合已结束",
                             payload={"i18n": {"key": "chat.done", "model": prev_model}},
                         )
-                prefix = "dual" if is_dual else "chat"
-                run_id = sanitize_run_id(f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}")
-                mode_val = "swarm" if is_dual else "chat"
-                source_val = "dual" if is_dual else "chat"
-                bus = RunEventBus(
-                    run_id,
-                    hud_config=hud_cfg,
-                    persist_history=True,
-                    emit_hud=False,
-                    wake_hud=False,
-                    attach_existing=False,
-                )
-                leader_label = "Antigravity" if host == "antigravity" else "Gemini CLI"
+
                 ws_name = ""
                 ws_full = ""
                 ws_list = payload.get("workspacePaths")
@@ -379,22 +463,41 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 ws_norm = _norm_ws_path(ws_full)
 
                 prev_title = str((existing or {}).get("dialog_title") or "").strip()
+                prev_official = bool((existing or {}).get("title_is_official", False))
                 new_title = _extract_dialog_title(raw_input)
-                # Preserve the conversation's original meaningful title when follow-up turns send bare /goal
-                dialog_title = new_title or prev_title
-                is_subagent = bool((existing or {}).get("is_subagent", False))
-                subagent_role = str((existing or {}).get("subagent_role") or "").strip()
+                # Prefer official sidebar chat title -> existing conversation title -> first meaningful prompt
+                if official_title:
+                    dialog_title = official_title
+                    title_is_official = True
+                elif prev_official and prev_title:
+                    dialog_title = prev_title
+                    title_is_official = True
+                elif prev_title:
+                    dialog_title = prev_title
+                    title_is_official = False
+                else:
+                    dialog_title = new_title
+                    title_is_official = False
 
-                # Only borrow a pending subagent role label when raw_input is empty AND a matching workspace
-                # recently invoked invoke_subagent; never merge separate conversation run_ids!
-                if not raw_input.strip() and not dialog_title and not subagent_role:
+                is_subagent = bool((existing or {}).get("is_subagent", False)) or bool(meta_parent_cid)
+                subagent_role = str((existing or {}).get("subagent_role") or "").strip()
+                parent_conv_id = meta_parent_cid
+
+                # Claim pending subagent metadata (role + parent_conv_id) when spawned via invoke_subagent
+                if (meta_parent_cid or (not raw_input.strip() and not prev_title)) and not subagent_role:
                     pend = _prune_pending_subagents(sessions.get("__pending_subagents__"), now)
                     matched_idx = -1
                     for idx_p, item_p in enumerate(pend):
-                        if str(item_p.get("parent_conv_id") or "") == conv_id:
+                        p_cid = str(item_p.get("parent_conv_id") or "")
+                        if p_cid == conv_id:
                             continue
+                        if meta_parent_cid and p_cid == meta_parent_cid:
+                            matched_idx = idx_p
+                            break
                         p_ws = str(item_p.get("ws_norm") or "")
-                        if (ws_norm and p_ws and p_ws == ws_norm) or (ws_name and str(item_p.get("ws_name") or "") == ws_name):
+                        if not meta_parent_cid and (
+                            (ws_norm and p_ws and p_ws == ws_norm) or (ws_name and str(item_p.get("ws_name") or "") == ws_name)
+                        ):
                             matched_idx = idx_p
                             break
                     if matched_idx >= 0:
@@ -402,97 +505,197 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                         sessions["__pending_subagents__"] = pend
                         is_subagent = True
                         subagent_role = str(claimed.get("role") or "").strip()[:36]
-                        if subagent_role:
+                        if not parent_conv_id:
+                            parent_conv_id = str(claimed.get("parent_conv_id") or "").strip()
+                        if subagent_role and not official_title:
                             dialog_title = f"子代理 · {subagent_role}"
-                    elif inv_num == 0 and existing is None:
+                    elif not raw_input.strip() and inv_num == 0 and existing is None:
                         is_subagent = True
 
-                pending_hud_events.append(
-                    bus.emit(
-                        "run.started",
-                        phase="plan",
-                        node="hub",
-                        model=model_info["display_model"],
-                        effort=model_info["effort"],
-                        summary=(
-                            f"已启动多模型协作 · {model_info['display_model']}"
-                            if is_dual
-                            else f"已接入日常对话 · {model_info['display_model']}"
-                        ),
-                        payload={
-                            "mode": mode_val,
-                            "source": source_val,
-                            "protocol": "",
-                            "leader": leader_label,
-                            "brief": brief,
-                            "dialog_title": dialog_title,
-                            "is_subagent": is_subagent,
-                            "subagent_role": subagent_role,
-                            "requested_model": model_info["raw_model"],
-                            "conversation_id": conv_id[:48],
-                            "workspace": ws_name,
-                            "workspace_path": ws_norm,
-                            "workflow": "antigravity_hook" if host == "antigravity" else "gemini_cli_hook",
-                            "i18n": {
-                                "key": "chat.started_dual" if is_dual else "chat.started",
-                                "model": model_info["display_model"],
-                            },
-                        },
+                # Roll subagent directly into its active parent conversation run (right-side worker card, no top pill!)
+                parent_sess = sessions.get(parent_conv_id) if (is_subagent and parent_conv_id) else None
+                parent_run_id = str(parent_sess.get("run_id") or "") if isinstance(parent_sess, dict) else ""
+                if (
+                    is_subagent
+                    and isinstance(parent_sess, dict)
+                    and not bool(parent_sess.get("closed"))
+                    and parent_run_id
+                    and has_run_history(parent_run_id)
+                    and not _is_run_closed_on_disk(parent_run_id)
+                ):
+                    sub_node = f"subagent:{sanitize_run_id(conv_id)[:8] or uuid.uuid4().hex[:6]}"
+                    role_label = subagent_role or official_title or "Subagent"
+                    p_bus = RunEventBus(
+                        parent_run_id,
+                        hud_config=hud_cfg,
+                        persist_history=True,
+                        emit_hud=False,
+                        wake_hud=False,
+                        attach_existing=True,
                     )
-                )
-                pending_hud_events.append(
-                    bus.emit(
-                        "worker.started",
-                        phase="plan",
-                        node=model_info["node"],
-                        model=model_info["display_model"],
-                        effort=model_info["effort"],
-                        summary="正在思考与组织回复…",
-                        payload={
-                            "provider_id": host,
-                            "provider_label": model_info["provider_label"],
-                            "reason": (
-                                f"{model_info['provider_label']} · 主控模型"
+                    pending_hud_events.append(
+                        p_bus.emit(
+                            "worker.started",
+                            phase="route",
+                            node=sub_node,
+                            model=model_info["display_model"],
+                            effort=model_info["effort"],
+                            summary=f"子代理 · {role_label} 正在并行执行…",
+                            payload={
+                                "provider_id": "subagent",
+                                "provider_label": f"子代理 · {role_label}",
+                                "is_subagent": True,
+                                "subagent_role": role_label,
+                                "reason": f"子代理 · {role_label}",
+                                "i18n": {"key": "chat.thinking"},
+                            },
+                        )
+                    )
+                    sessions[conv_id] = {
+                        "run_id": parent_run_id,
+                        "attached_parent_run_id": parent_run_id,
+                        "parent_conv_id": parent_conv_id,
+                        "started_ts": now,
+                        "updated_ts": now,
+                        "node": sub_node,
+                        "model": model_info["display_model"],
+                        "raw_model": model_info["raw_model"],
+                        "effort": model_info["effort"],
+                        "provider_label": f"子代理 · {role_label}",
+                        "source": "chat",
+                        "workspace": ws_name,
+                        "workspace_path": ws_norm,
+                        "dialog_title": role_label,
+                        "is_subagent": True,
+                        "subagent_role": role_label,
+                        "closed": False,
+                    }
+                    _save_sessions_unlocked(sessions_path, sessions)
+                else:
+                    prefix = "dual" if is_dual else "chat"
+                    run_id = sanitize_run_id(f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}")
+                    mode_val = "swarm" if is_dual else "chat"
+                    source_val = "dual" if is_dual else "chat"
+                    bus = RunEventBus(
+                        run_id,
+                        hud_config=hud_cfg,
+                        persist_history=True,
+                        emit_hud=False,
+                        wake_hud=False,
+                        attach_existing=False,
+                    )
+                    leader_label = "Antigravity" if host == "antigravity" else "Gemini CLI"
+                    pending_hud_events.append(
+                        bus.emit(
+                            "run.started",
+                            phase="plan",
+                            node="hub",
+                            model=model_info["display_model"],
+                            effort=model_info["effort"],
+                            summary=(
+                                f"已启动多模型协作 · {model_info['display_model']}"
                                 if is_dual
-                                else (
-                                    f"{model_info['provider_label']} · {subagent_role}"
-                                    if subagent_role
-                                    else f"{model_info['provider_label']} · 日常对话同步"
-                                )
+                                else f"已接入日常对话 · {model_info['display_model']}"
                             ),
-                            "i18n": {"key": "chat.thinking"},
-                            "reason_i18n": {
-                                "key": "chat.reason_dual" if is_dual else "chat.reason_live",
-                                "host": model_info["provider_label"],
+                            payload={
+                                "mode": mode_val,
+                                "source": source_val,
+                                "protocol": "",
+                                "leader": leader_label,
+                                "brief": brief,
+                                "dialog_title": dialog_title,
+                                "title_is_official": title_is_official,
+                                "is_subagent": is_subagent,
+                                "subagent_role": subagent_role,
+                                "requested_model": model_info["raw_model"],
+                                "conversation_id": conv_id[:48],
+                                "workspace": ws_name,
+                                "workspace_path": ws_norm,
+                                "workflow": "antigravity_hook" if host == "antigravity" else "gemini_cli_hook",
+                                "i18n": {
+                                    "key": "chat.started_dual" if is_dual else "chat.started",
+                                    "model": model_info["display_model"],
+                                },
                             },
-                        },
+                        )
                     )
-                )
-                sessions[conv_id] = {
-                    "run_id": run_id,
-                    "started_ts": now,
-                    "updated_ts": now,
-                    "node": model_info["node"],
-                    "model": model_info["display_model"],
-                    "raw_model": model_info["raw_model"],
-                    "effort": model_info["effort"],
-                    "provider_label": model_info["provider_label"],
-                    "source": source_val,
-                    "workspace": ws_name,
-                    "workspace_path": ws_norm,
-                    "dialog_title": dialog_title,
-                    "is_subagent": is_subagent,
-                    "subagent_role": subagent_role,
-                    "is_auto": bool(model_info["is_auto"]),
-                    "tool_count": 0,
-                    "last_stage": "",
-                    "merged_dual": is_dual,
-                    "closed": False,
-                }
-                _save_sessions_unlocked(sessions_path, sessions)
+                    pending_hud_events.append(
+                        bus.emit(
+                            "worker.started",
+                            phase="plan",
+                            node=model_info["node"],
+                            model=model_info["display_model"],
+                            effort=model_info["effort"],
+                            summary="正在思考与组织回复…",
+                            payload={
+                                "provider_id": host,
+                                "provider_label": model_info["provider_label"],
+                                "reason": (
+                                    f"{model_info['provider_label']} · 主控模型"
+                                    if is_dual
+                                    else (
+                                        f"{model_info['provider_label']} · {subagent_role}"
+                                        if subagent_role
+                                        else f"{model_info['provider_label']} · 日常对话同步"
+                                    )
+                                ),
+                                "i18n": {"key": "chat.thinking"},
+                                "reason_i18n": {
+                                    "key": "chat.reason_dual" if is_dual else "chat.reason_live",
+                                    "host": model_info["provider_label"],
+                                },
+                            },
+                        )
+                    )
+                    sessions[conv_id] = {
+                        "run_id": run_id,
+                        "started_ts": now,
+                        "updated_ts": now,
+                        "node": model_info["node"],
+                        "model": model_info["display_model"],
+                        "raw_model": model_info["raw_model"],
+                        "effort": model_info["effort"],
+                        "provider_label": model_info["provider_label"],
+                        "source": source_val,
+                        "workspace": ws_name,
+                        "workspace_path": ws_norm,
+                        "dialog_title": dialog_title,
+                        "title_is_official": title_is_official,
+                        "is_subagent": is_subagent,
+                        "subagent_role": subagent_role,
+                        "is_auto": bool(model_info["is_auto"]),
+                        "tool_count": 0,
+                        "last_stage": "",
+                        "merged_dual": is_dual,
+                        "closed": False,
+                    }
+                    _save_sessions_unlocked(sessions_path, sessions)
             else:
                 assert existing is not None
                 existing["updated_ts"] = now
+                # Upgrade title when Antigravity generates or updates the official sidebar title
+                if official_title and official_title != str(existing.get("dialog_title") or ""):
+                    existing["dialog_title"] = official_title
+                    existing["title_is_official"] = True
+                    bus_t = RunEventBus(
+                        str(existing["run_id"]),
+                        hud_config=hud_cfg,
+                        persist_history=True,
+                        emit_hud=False,
+                        wake_hud=False,
+                        attach_existing=True,
+                    )
+                    pending_hud_events.append(
+                        bus_t.emit(
+                            "phase.changed",
+                            phase="route",
+                            node=str(existing.get("node") or model_info["node"]),
+                            model=str(existing.get("model") or model_info["display_model"]),
+                            effort=str(existing.get("effort") or model_info["effort"]),
+                            summary="同步对话标题",
+                            payload={"dialog_title": official_title, "title_is_official": True},
+                        )
+                    )
                 # Upgrade placeholder "Auto" display name once concrete modelName is reported
                 if existing.get("is_auto") and not model_info["is_auto"]:
                     existing["node"] = model_info["node"]
@@ -555,6 +758,11 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 return response
 
             existing["updated_ts"] = now
+            if existing.get("attached_parent_run_id"):
+                sessions[conv_id] = existing
+                _save_sessions_unlocked(sessions_path, sessions)
+                return response
+
             if tool_name == "invoke_subagent":
                 role_txt = str(tool_args.get("Role") or tool_args.get("role") or "").strip()[:36]
                 pend = _prune_pending_subagents(sessions.get("__pending_subagents__"), now)
@@ -569,10 +777,47 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 )
                 sessions["__pending_subagents__"] = pend[-12:]
             if is_dual_tool:
+                inner_args = tool_args.get("Arguments") if isinstance(tool_args.get("Arguments"), dict) else tool_args
+                brief_prefix = " ".join(str(inner_args.get("brief") or "").split()).strip()[:80]
+                h_list = _prune_pending_dual_handoffs(sessions.get("__pending_dual_handoff__"), now)
+                h_list.append(
+                    {
+                        "conv_id": conv_id,
+                        "run_id": run_id,
+                        "workspace": str(existing.get("workspace") or ""),
+                        "dialog_title": str(existing.get("dialog_title") or ""),
+                        "title_is_official": bool(existing.get("title_is_official", False)),
+                        "brief_prefix": brief_prefix,
+                        "ts": now,
+                    }
+                )
+                sessions["__pending_dual_handoff__"] = h_list[-12:]
+                if not existing.get("merged_dual"):
+                    bus_u = RunEventBus(
+                        run_id,
+                        hud_config=hud_cfg,
+                        persist_history=True,
+                        emit_hud=False,
+                        wake_hud=False,
+                        attach_existing=True,
+                    )
+                    pending_hud_events.append(
+                        bus_u.emit(
+                            "phase.route",
+                            phase="route",
+                            node="hub",
+                            model=str(existing.get("model") or model_info["display_model"]),
+                            summary="已接入 /dual-ai 多模型协作",
+                            payload={"upgrade_source": "dual", "upgrade_mode": "swarm"},
+                        )
+                    )
                 existing["merged_dual"] = True
                 existing["source"] = "dual"
                 sessions[conv_id] = existing
                 _save_sessions_unlocked(sessions_path, sessions)
+                if hud_enabled:
+                    for ev in pending_hud_events:
+                        post_hud_event(ev)
                 return response
 
             stage_key, stage_label, phase_name = _TOOL_STAGE_MAP.get(tool_name, ("tool", "工具执行", "route"))
@@ -646,7 +891,42 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 wake_hud=False,
                 attach_existing=True,
             )
-            if err_text or term_reason == "ERROR":
+            if existing.get("attached_parent_run_id"):
+                # Attached subagent closes ONLY its own worker card — NEVER closes parent conversation run!
+                if err_text or term_reason == "ERROR":
+                    pending_hud_events.append(
+                        bus.emit(
+                            "worker.failed",
+                            phase="verify",
+                            node=node_id,
+                            model=disp_model,
+                            effort=effort,
+                            summary=f"子代理异常中断：{err_text[:100]}" if err_text else "子代理执行中断",
+                            payload={
+                                "duration_ms": duration_ms,
+                                "is_subagent": True,
+                                "subagent_role": str(existing.get("subagent_role") or ""),
+                                "error_tag": term_reason or "ERROR",
+                            },
+                        )
+                    )
+                else:
+                    pending_hud_events.append(
+                        bus.emit(
+                            "worker.completed",
+                            phase="verify",
+                            node=node_id,
+                            model=disp_model,
+                            effort=effort,
+                            summary=f"子代理已完成（{round(duration_ms / 1000, 1)}s）",
+                            payload={
+                                "duration_ms": duration_ms,
+                                "is_subagent": True,
+                                "subagent_role": str(existing.get("subagent_role") or ""),
+                            },
+                        )
+                    )
+            elif err_text or term_reason == "ERROR":
                 msg = f"执行中断：{err_text[:140]}" if err_text else "执行异常结束"
                 err_i18n = {"key": "chat.error", "detail": err_text[:140]}
                 pending_hud_events.append(

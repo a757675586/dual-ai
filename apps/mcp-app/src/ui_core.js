@@ -592,7 +592,14 @@ export function mountDualAIGlassUI(bridge) {
           anthropic: "http://127.0.0.1:17420",
         },
       },
-      sync: { antigravity_hooks: true, gemini_cli_hooks: true, track_tools: true },
+      sync: {
+        antigravity_hooks: true,
+        gemini_cli_hooks: true,
+        track_tools: true,
+        codex_session_watch: true,
+        codex_usage_sync: true,
+        codex_history_dismissed: false,
+      },
       routing: {
         enabled: true,
         policy: "balanced",
@@ -604,13 +611,18 @@ export function mountDualAIGlassUI(bridge) {
       },
       registry: { updated_ts: 0, auto_refresh_hours: 6, total_models: 0, providers: [] },
       hooks_installed: false,
+      codex_linkage: null,
     },
     runtimeBanner: null,
     routingBanner: null,
     usageBanner: null,
+    codexBanner: null,
     usageStats: null,
     usagePeriod: "daily", // "daily" | "weekly" | "cumulative"
     usageGroup: "model", // "model" | "provider"
+    usageSource: "all", // "all" | "dual" | "codex"
+    usageYear: null, // null (rolling 53w) | 2026 | ...
+    codexLinkage: null,
     confirmResetUsage: false,
     runtimePortDraft: "17420",
     runtimePortDirty: false,
@@ -716,7 +728,7 @@ export function mountDualAIGlassUI(bridge) {
     return pair ? L(pair[0], pair[1]) : k ? k.toUpperCase() : "—";
   }
 
-  function buildFallbackHeatmapDays(weeks = 26) {
+  function buildFallbackHeatmapDays(weeks = 53) {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const dow = (today.getDay() + 6) % 7; // Mon=0 .. Sun=6
@@ -729,9 +741,32 @@ export function mountDualAIGlassUI(bridge) {
       const cur = new Date(startMon);
       cur.setDate(startMon.getDate() + i);
       const ds = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
-      out.push({ day: ds, total_tokens: 0, requests: 0, level: 0, future: cur > today });
+      out.push({ day: ds, total_tokens: 0, requests: 0, level: 0, future: cur > today, out_of_year: false });
     }
     return out;
+  }
+
+  let hmTipEl = null;
+  function ensureHmTip() {
+    if (!hmTipEl) {
+      hmTipEl = el("div", { class: "cdx-hm-tip" });
+      document.body.appendChild(hmTipEl);
+    }
+    return hmTipEl;
+  }
+  function showHmTip(targetEl, text) {
+    if (!text) return;
+    const tip = ensureHmTip();
+    tip.textContent = text;
+    const r = targetEl.getBoundingClientRect();
+    const cx = Math.max(90, Math.min(window.innerWidth - 90, r.left + r.width / 2));
+    const cy = Math.max(46, r.top - 8);
+    tip.style.left = `${cx}px`;
+    tip.style.top = `${cy}px`;
+    tip.classList.add("show");
+  }
+  function hideHmTip() {
+    if (hmTipEl) hmTipEl.classList.remove("show");
   }
 
   function getEffectiveTodayMetrics() {
@@ -1665,9 +1700,11 @@ export function mountDualAIGlassUI(bridge) {
 
   function getRunningSessions() {
     const nowSec = Date.now() / 1000;
-    return (state.activeRuns || [])
+    const active = (state.activeRuns || [])
       .filter((r) => {
         if (!r || !r.run_id || r.status !== "running") return false;
+        const rawT = String(r.dialog_title || r.brief || "").trim();
+        if (rawT.startsWith("[DUAL_AI_WORKER]")) return false;
         const staleLimit = r.source === "dual" ? 600 : 300;
         const lastTs = Number(r.last_event_at || r.started_at || 0);
         return !lastTs || nowSec - lastTs <= staleLimit;
@@ -1678,6 +1715,9 @@ export function mountDualAIGlassUI(bridge) {
         if (aSub !== bSub) return aSub - bSub;
         return Number(b.last_event_at || b.started_at || 0) - Number(a.last_event_at || a.started_at || 0);
       });
+    // Top bar keeps primary conversations clean when any main conversation is running
+    const primaries = active.filter((r) => !r.is_subagent);
+    return primaries.length > 0 ? primaries : active;
   }
 
   // Strictly builds a dialog label ("Workspace · Dialog Title") — NEVER falls back to model name!
@@ -2087,6 +2127,12 @@ export function mountDualAIGlassUI(bridge) {
       if (live) pulseNode(hubNode);
     } else if (ev.type === "phase.changed") {
       state.running = true;
+      if (p.dialog_title && (p.title_is_official || !state.dialogTitle)) {
+        state.dialogTitle = String(p.dialog_title);
+        if (p.title_is_official && ev.summary === "同步对话标题") {
+          return;
+        }
+      }
       if (ev.summary) {
         const isToolStep = Boolean(p.stage_key || (p.i18n && p.i18n.key === "chat.tool") || /第\s*\d+\s*步/.test(String(ev.summary)));
         state.steps.push({
@@ -2106,11 +2152,15 @@ export function mountDualAIGlassUI(bridge) {
       const dec = p.decision || {};
       const modelVal = ev.model || dec.model || "";
       const effVal = ev.effort || dec.effort || "";
+      const isSub = Boolean(p.is_subagent || String(ev.node || "").startsWith("subagent:"));
+      const subRole = String(p.subagent_role || "").trim();
       const acct = upsertAcct(ev.node, {
         alias: ev.node,
         model: modelVal,
         providerLabel: p.provider_label || "",
         effort: effVal,
+        isSubagent: isSub,
+        subagentRole: subRole,
         reason: p.reason || dec.reason || ev.summary || "",
         reasonI18n: p.reason_i18n || null,
         state: "active",
@@ -2148,6 +2198,8 @@ export function mountDualAIGlassUI(bridge) {
         alias: ev.node,
         model: ev.model || dec.model || "",
         effort: ev.effort || dec.effort || "",
+        ...(p.is_subagent ? { isSubagent: true } : {}),
+        ...(p.subagent_role ? { subagentRole: String(p.subagent_role) } : {}),
         state: "done",
         durationMs: dur,
         summary: ev.summary || "",
@@ -2576,6 +2628,13 @@ export function mountDualAIGlassUI(bridge) {
             el("div", { class: "rt-acct-top" }, [
               el("span", { class: "acct-dot" }),
               el("span", { class: "acct-name", text: a.displayName }),
+              a.isSubagent
+                ? el("span", {
+                    class: "acct-sub-badge",
+                    text: L("子代理", "Sub"),
+                    title: a.subagentRole ? L(`子代理 · ${a.subagentRole}`, `Subagent · ${a.subagentRole}`) : L("当前对话子代理", "Active subagent"),
+                  })
+                : null,
               a.effort ? el("span", { class: "acct-mdl", text: String(a.effort).toUpperCase() }) : null,
               errBadge && a.state === "error" ? el("span", { class: "acct-tag", text: errBadge }) : null,
               el("span", { class: "acct-status tabular", text: statusText }),
@@ -2921,10 +2980,13 @@ export function mountDualAIGlassUI(bridge) {
       }
       if (bridge.getUsageStats) {
         try {
-          const us = await bridge.getUsageStats();
+          const us = await bridge.getUsageStats({ sourceFilter: state.usageSource, year: state.usageYear });
           if (us && us.usage) {
             state.usageStats = us.usage;
             state.usageBanner = null;
+          }
+          if (us && us.codex_linkage) {
+            state.codexLinkage = us.codex_linkage;
           }
         } catch (uErr) {
           state.usageBanner = {
@@ -3043,6 +3105,11 @@ export function mountDualAIGlassUI(bridge) {
       const rtSettingsCard = el("div", { class: "settings-card js-runtime-card" });
       renderRuntimeSettingsCard(rtSettingsCard);
       settingsView.appendChild(rtSettingsCard);
+
+      // Card 4.5: Codex Zero-Touch Bidirectional Linkage
+      const codexCard = el("div", { class: "settings-card js-codex-card" });
+      renderCodexLinkageCard(codexCard);
+      settingsView.appendChild(codexCard);
     }
 
     // Card 5: Appearance & Desktop Window Preferences (hidden while editing a provider)
@@ -4196,7 +4263,79 @@ export function mountDualAIGlassUI(bridge) {
     }
   }
 
+  async function fetchUsageFiltered(nextSource = state.usageSource, nextYear = state.usageYear) {
+    state.usageSource = nextSource;
+    state.usageYear = nextYear;
+    state.confirmResetUsage = false;
+    if (!bridge.getUsageStats) {
+      renderSettings();
+      return;
+    }
+    state.busyAction = "usage-filter";
+    renderSettings();
+    try {
+      const res = await bridge.getUsageStats({ sourceFilter: nextSource, year: nextYear });
+      if (res && res.usage) {
+        state.usageStats = res.usage;
+        state.usageBanner = null;
+      }
+      if (res && res.codex_linkage) {
+        state.codexLinkage = res.codex_linkage;
+      }
+    } catch (err) {
+      state.usageBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+    } finally {
+      state.busyAction = "";
+      if (state.view === "settings") safeRenderSettings();
+    }
+  }
+
+  async function triggerImportCodexHistory() {
+    if (!bridge.importCodexHistory) return;
+    state.busyAction = "import-codex";
+    state.usageBanner = null;
+    state.codexBanner = null;
+    renderSettings();
+    try {
+      const res = await bridge.importCodexHistory();
+      if (res && res.ok === false) {
+        const msg = res.error || L("导入 Codex 历史日志失败", "Failed to import Codex history");
+        state.usageBanner = { ok: false, text: msg };
+        state.codexBanner = { ok: false, text: msg };
+      } else {
+        if (res && res.codex_linkage) state.codexLinkage = res.codex_linkage;
+        const imp = (res && res.import_result) || {};
+        const added = safeNum(imp.events_inserted);
+        const toks = safeNum(imp.tokens_added);
+        const msg =
+          added > 0
+            ? L(
+                `已安全导入 ${added} 条 Codex 会话记录（+${fmtTokensCodex(toks)} tokens，自动幂等去重）。`,
+                `Imported ${added} Codex session records (+${fmtTokensCodex(toks)} tokens, idempotently deduplicated).`
+              )
+            : L("所有历史 Codex 日志均已同步，无需重复导入。", "All Codex session logs are already imported (0 duplicates).");
+        state.usageBanner = { ok: true, text: msg };
+        state.codexBanner = { ok: true, text: msg };
+        if (bridge.getUsageStats) {
+          const fresh = await bridge.getUsageStats({ sourceFilter: state.usageSource, year: state.usageYear });
+          if (fresh && fresh.usage) state.usageStats = fresh.usage;
+          if (fresh && fresh.codex_linkage) state.codexLinkage = fresh.codex_linkage;
+        } else if (res && res.usage) {
+          state.usageStats = res.usage;
+        }
+      }
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      state.usageBanner = { ok: false, text: msg };
+      state.codexBanner = { ok: false, text: msg };
+    } finally {
+      state.busyAction = "";
+      if (state.view === "settings") safeRenderSettings();
+    }
+  }
+
   function renderUsageStatsCard(container) {
+    hideHmTip();
     const emptyBucket = {
       requests: 0,
       input_tokens: 0,
@@ -4211,6 +4350,10 @@ export function mountDualAIGlassUI(bridge) {
     };
     const us = state.usageStats || {
       day: localTodayStr(),
+      source_filter: state.usageSource || "all",
+      year: state.usageYear,
+      available_years: [new Date().getFullYear()],
+      source_totals: { all: 0, dual: 0, codex: 0 },
       today: { ...emptyBucket },
       week: { ...emptyBucket },
       all_time: { ...emptyBucket },
@@ -4227,6 +4370,13 @@ export function mountDualAIGlassUI(bridge) {
         : rawPeriod === "cumulative" || rawPeriod === "all_time"
           ? "cumulative"
           : "daily";
+    const activeSource = state.usageSource || us.source_filter || "all";
+    const activeYear = state.usageYear;
+    const availYears =
+      Array.isArray(us.available_years) && us.available_years.length
+        ? us.available_years
+        : [new Date().getFullYear()];
+    const clink = state.codexLinkage || (state.runtime && state.runtime.codex_linkage) || null;
 
     const allTotalTok = safeNum(allBucket.total_tokens);
     const allReqs = safeNum(allBucket.requests);
@@ -4235,14 +4385,30 @@ export function mountDualAIGlassUI(bridge) {
     const curStreak = safeNum(act.current_streak_days);
     const maxStreak = safeNum(act.longest_streak_days);
     const cachePct = safeNum(ins.cache_hit_pct ?? allBucket.cache_hit_pct);
-    const hasAnyAllTime = allTotalTok > 0 || allReqs > 0;
+    const hasAnyAllTime = allTotalTok > 0 || allReqs > 0 || safeNum((us.source_totals || {}).all) > 0;
     const gwAddr = (state.runtime && state.runtime.gateway && state.runtime.gateway.addr) || "127.0.0.1:17420";
+    const isBusy = state.busyAction === "usage-filter" || state.busyAction === "import-codex" || state.busyAction === "reset-usage";
 
-    // Card header + subtle clear controls
+    // Card header + source filter tabs + clear controls
     container.appendChild(
       el("div", { class: "settings-head" }, [
         el("div", { class: "settings-head-left" }, [
           el("span", { class: "settings-title", text: t("usageTitle") }),
+          el("div", { class: "cdx-text-tabs", style: "margin-left:8px;" }, [
+            ...[
+              ["all", L("全部", "All")],
+              ["dual", "Dual AI"],
+              ["codex", "Codex"],
+            ].map(([k, lbl]) =>
+              el("button", {
+                class: "cdx-text-tab" + (activeSource === k ? " active" : ""),
+                type: "button",
+                disabled: isBusy,
+                text: lbl,
+                onClick: () => fetchUsageFiltered(k, activeYear),
+              })
+            ),
+          ]),
         ]),
         el("div", { class: "action-row" }, [
           ...(state.confirmResetUsage
@@ -4269,7 +4435,7 @@ export function mountDualAIGlassUI(bridge) {
                 el("button", {
                   class: "glass-btn",
                   type: "button",
-                  disabled: !hasAnyAllTime,
+                  disabled: !hasAnyAllTime || isBusy,
                   text: L("清空", "Clear"),
                   onClick: () => {
                     state.confirmResetUsage = true;
@@ -4291,18 +4457,55 @@ export function mountDualAIGlassUI(bridge) {
       );
     }
 
+    // One-time non-blocking Codex historical log import banner
+    if (clink && clink.unimported_history_available && !state.codexBanner) {
+      const dr = clink.date_range;
+      const rangeTxt = dr && dr.min_day && dr.max_day ? `（${dr.min_day.slice(5)} ~ ${dr.max_day.slice(5)}）` : "";
+      container.appendChild(
+        el("div", { class: "cdx-import-bar" }, [
+          el("span", {
+            class: "cdx-import-text",
+            text: L(
+              `检测到本机 ${clink.session_files_count} 个 Codex 会话日志${rangeTxt}，是否只读导入到全年热力图？（绝不修改 config.toml，也不灌入 47B 旧数据库）`,
+              `Detected ${clink.session_files_count} local Codex session logs${rangeTxt}. Import read-only into the annual heatmap?`
+            ),
+          }),
+          el("div", { class: "action-row" }, [
+            el("button", {
+              class: "glass-btn primary",
+              type: "button",
+              disabled: isBusy,
+              text: state.busyAction === "import-codex" ? L("导入中…", "Importing…") : L("导入历史日志", "Import Logs"),
+              onClick: triggerImportCodexHistory,
+            }),
+            el("button", {
+              class: "glass-btn",
+              type: "button",
+              disabled: isBusy,
+              text: L("忽略", "Dismiss"),
+              onClick: () => {
+                if (state.codexLinkage) state.codexLinkage.unimported_history_available = false;
+                saveRuntimePatch({ sync: { codex_history_dismissed: true } }, { bannerKey: "codexBanner" });
+              },
+            }),
+          ]),
+        ])
+      );
+    }
+
     // 1. Codex Desktop-style 5-Column Minimal KPI Summary Strip
     const estPct = safeNum(ins.estimated_pct);
     const kpiItems = [
       {
-        val: hasAnyAllTime ? fmtTokensCodex(allTotalTok) : "—",
+        val: allTotalTok > 0 ? fmtTokensCodex(allTotalTok) : "—",
         lbl: L("累计 Token", "Total tokens"),
-        title: hasAnyAllTime
-          ? L(
-              `累计 ${fmtExactTokens(allTotalTok)} tokens（输入 ${fmtExactTokens(allBucket.input_tokens)} · 输出 ${fmtExactTokens(allBucket.output_tokens)}）`,
-              `Total ${fmtExactTokens(allTotalTok)} tokens (In ${fmtExactTokens(allBucket.input_tokens)} · Out ${fmtExactTokens(allBucket.output_tokens)})`
-            )
-          : L("暂无记录", "No data yet"),
+        title:
+          allTotalTok > 0
+            ? L(
+                `累计 ${fmtExactTokens(allTotalTok)} tokens（输入 ${fmtExactTokens(allBucket.input_tokens)} · 输出 ${fmtExactTokens(allBucket.output_tokens)}）`,
+                `Total ${fmtExactTokens(allTotalTok)} tokens (In ${fmtExactTokens(allBucket.input_tokens)} · Out ${fmtExactTokens(allBucket.output_tokens)})`
+              )
+            : L("暂无记录", "No data yet"),
       },
       {
         val: peakTok > 0 ? fmtTokensCodex(peakTok) : "—",
@@ -4338,11 +4541,31 @@ export function mountDualAIGlassUI(bridge) {
       )
     );
 
-    // 2. Codex Desktop-style "Token 活动" Header + Minimal Text Tabs (每日 / 每周 / 累计)
+    // 2. Codex Desktop-style "Token 活动" Header + Year Switcher (近一年 / 2026) + Text Tabs (每日 / 每周 / 累计)
+    const yearBtns = [
+      el("button", {
+        class: "cdx-text-tab" + (activeYear === null ? " active" : ""),
+        type: "button",
+        disabled: isBusy,
+        text: L("近一年", "1Y"),
+        onClick: () => fetchUsageFiltered(activeSource, null),
+      }),
+      ...availYears.slice(0, 3).map((yr) =>
+        el("button", {
+          class: "cdx-text-tab tabular" + (activeYear === yr ? " active" : ""),
+          type: "button",
+          disabled: isBusy,
+          text: String(yr),
+          onClick: () => fetchUsageFiltered(activeSource, yr),
+        })
+      ),
+    ];
     container.appendChild(
       el("div", { class: "cdx-act-head" }, [
         el("span", { class: "cdx-act-title", text: L("Token 活动", "Token activity") }),
         el("div", { class: "cdx-act-right" }, [
+          el("div", { class: "cdx-text-tabs" }, yearBtns),
+          el("span", { class: "cdx-tab-sep" }),
           el("div", { class: "cdx-text-tabs" }, [
             ...[
               ["daily", L("每日", "Daily")],
@@ -4365,55 +4588,99 @@ export function mountDualAIGlassUI(bridge) {
       ])
     );
 
-    // 3. Activity Body: Daily 26-Week Dot Heatmap | Weekly 12-Week Bar Trend | Cumulative Breakdown
+    // 3. Activity Body: Full-Year 52/53/54-Week Dot Heatmap | Weekly 12-Week Bar Trend | Cumulative Breakdown
     if (viewTab === "daily") {
       const hmDays =
         Array.isArray(act.heatmap_days) && act.heatmap_days.length >= 28
           ? act.heatmap_days
-          : buildFallbackHeatmapDays(26);
+          : buildFallbackHeatmapDays(53);
       const weeksCount = Math.max(1, Math.ceil(hmDays.length / 7));
       const monthNamesEn = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
       const monthCells = [];
       let prevMonth = -1;
+      let lastLabeledCol = -10;
+      const lastDayObj = hmDays[hmDays.length - 1];
+      const lastMonNum = lastDayObj && lastDayObj.day ? Number(String(lastDayObj.day).split("-")[1]) : -1;
+
       for (let w = 0; w < weeksCount; w++) {
-        const firstDay = hmDays[w * 7];
-        const parts = String((firstDay && firstDay.day) || "").split("-");
-        const monNum = parts.length >= 2 ? Number(parts[1]) : 0;
-        let lbl = "";
-        if (monNum >= 1 && monNum <= 12 && monNum !== prevMonth) {
-          // Avoid overlapping two labels on adjacent first columns
-          if (w === 0 || w > 1 || prevMonth === -1) {
-            lbl = state.lang === "en-US" ? monthNamesEn[monNum - 1] : `${monNum}月`;
+        // Inspect the 7 days of this column to catch exact month start (day === 1) or first in-year day
+        let colMonth = -1;
+        let isExactFirst = false;
+        for (let r = 0; r < 7; r++) {
+          const cell = hmDays[w * 7 + r];
+          if (!cell || !cell.day || cell.out_of_year) continue;
+          const parts = String(cell.day).split("-");
+          const mNum = Number(parts[1] || 0);
+          const dNum = Number(parts[2] || 0);
+          if (dNum === 1) {
+            colMonth = mNum;
+            isExactFirst = true;
+            break;
           }
-          prevMonth = monNum;
+          if (colMonth === -1 && mNum >= 1 && mNum <= 12) colMonth = mNum;
+        }
+        let lbl = "";
+        const skipLeadingDup = activeYear === null && w <= 1 && colMonth === lastMonNum;
+        if (colMonth >= 1 && colMonth <= 12 && (isExactFirst || colMonth !== prevMonth)) {
+          if (!skipLeadingDup && w - lastLabeledCol >= 3) {
+            lbl = state.lang === "en-US" ? monthNamesEn[colMonth - 1] : `${colMonth}月`;
+            lastLabeledCol = w;
+          }
+          prevMonth = colMonth;
         }
         monthCells.push(el("span", { class: "cdx-hm-month", text: lbl }));
       }
+
+      const buildDotTip = (d) => {
+        if (d.out_of_year) return "";
+        if (d.future) return String(d.day || "");
+        const dTok = safeNum(d.total_tokens);
+        const dReq = safeNum(d.requests);
+        const lines = [
+          L(`${d.day} · ${fmtExactTokens(dTok)} tokens（${dReq} 次）`, `${d.day} · ${fmtExactTokens(dTok)} tokens (${dReq} runs)`),
+        ];
+        const dualT = safeNum(d.dual_tokens);
+        const codexT = safeNum(d.codex_tokens);
+        if (activeSource === "all" && (dualT > 0 || codexT > 0)) {
+          const parts = [];
+          if (codexT > 0) parts.push(`Codex ${fmtTokensCodex(codexT)}`);
+          if (dualT > 0) parts.push(`Dual AI ${fmtTokensCodex(dualT)}`);
+          const dIn = safeNum(d.input_tokens);
+          const dCac = safeNum(d.cached_tokens);
+          if (dIn > 0 && dCac > 0) {
+            parts.push(L(`缓存 ${Math.round((dCac / dIn) * 100)}%`, `Cache ${Math.round((dCac / dIn) * 100)}%`));
+          }
+          if (parts.length) lines.push(parts.join(" · "));
+        }
+        return lines.join("\n");
+      };
+
       container.appendChild(
-        el("div", { class: "cdx-hm-wrap" }, [
-          el(
-            "div",
-            { class: "cdx-hm-grid" },
-            hmDays.map((d) => {
-              const lvl = Math.max(0, Math.min(4, Math.round(safeNum(d.level))));
-              const dTok = safeNum(d.total_tokens);
-              const dReq = safeNum(d.requests);
-              const dotCls =
-                "cdx-hm-dot" +
-                (lvl > 0 ? ` l${lvl}` : "") +
-                (d.future ? " future" : "");
-              return el("div", {
-                class: dotCls,
-                title: d.future
-                  ? String(d.day || "")
-                  : L(
-                      `${d.day} · ${fmtExactTokens(dTok)} tokens（${dReq} 次调用）`,
-                      `${d.day} · ${fmtExactTokens(dTok)} tokens (${dReq} calls)`
-                    ),
-              });
-            })
-          ),
-          el("div", { class: "cdx-hm-months", style: `grid-template-columns:repeat(${weeksCount}, minmax(9px, 1fr))` }, monthCells),
+        el("div", { class: "cdx-hm-wrap", style: `--hm-weeks:${weeksCount}` }, [
+          el("div", { class: "cdx-hm-scroll" }, [
+            el("div", { class: "cdx-hm-inner" }, [
+              el(
+                "div",
+                { class: "cdx-hm-grid" },
+                hmDays.map((d) => {
+                  const lvl = Math.max(0, Math.min(4, Math.round(safeNum(d.level))));
+                  const dotCls =
+                    "cdx-hm-dot" +
+                    (lvl > 0 ? ` l${lvl}` : "") +
+                    (d.future ? " future" : "") +
+                    (d.out_of_year ? " out" : "");
+                  const tipTxt = buildDotTip(d);
+                  return el("div", {
+                    class: dotCls,
+                    title: tipTxt,
+                    onMouseenter: tipTxt ? (e) => showHmTip(e.currentTarget, tipTxt) : undefined,
+                    onMouseleave: tipTxt ? hideHmTip : undefined,
+                  });
+                })
+              ),
+              el("div", { class: "cdx-hm-months" }, monthCells),
+            ]),
+          ]),
         ])
       );
     } else if (viewTab === "weekly") {
@@ -4487,25 +4754,36 @@ export function mountDualAIGlassUI(bridge) {
 
     // 4. Codex Desktop-style Two-Column Bottom: Activity insights (Left) + Most used models/providers (Right)
     const topEffort = ins.most_used_effort;
+    const isInferredEff = Boolean(topEffort && topEffort.inferred);
     const effortDisplay =
       topEffort && topEffort.effort
-        ? `${formatEffortLabel(topEffort.effort)} · ${safeNum(topEffort.pct)}%`
+        ? `${formatEffortLabel(topEffort.effort)} · ${safeNum(topEffort.pct)}%${isInferredEff ? L(" (推断)", " (est)") : ""}`
         : "—";
     const fastDisplay =
       ins.fast_mode_pct !== null && ins.fast_mode_pct !== undefined
         ? `${safeNum(ins.fast_mode_pct)}%`
         : "—";
     const insightRows = [
-      [L("高速模式占比", "Fast Mode"), fastDisplay],
-      [L("最常用推理等级", "Most used reasoning"), effortDisplay],
-      [L("已用模型数", "Models explored"), String(safeNum(ins.models_explored ?? (allBucket.by_model || []).length))],
-      [L("已用渠道数", "Providers used"), String(safeNum(ins.providers_explored ?? (allBucket.by_provider || []).length))],
-      [
-        L("计费 / 协作调用", "Tracked calls"),
-        estPct > 0
-          ? L(`${fmtExactTokens(allReqs)}（含估算 ${estPct}%）`, `${fmtExactTokens(allReqs)} (${estPct}% est.)`)
-          : fmtExactTokens(allReqs),
-      ],
+      { key: L("高速模式占比", "Fast Mode"), val: fastDisplay, inferred: false, tip: "" },
+      {
+        key: L("最常用推理等级", "Most used reasoning"),
+        val: effortDisplay,
+        inferred: isInferredEff,
+        tip: isInferredEff
+          ? L("由模型名末尾后缀只读推断（旧版本调用未采集推理等级）", "Inferred read-only from model suffix (legacy calls omitted effort)")
+          : "",
+      },
+      { key: L("已用模型数", "Models explored"), val: String(safeNum(ins.models_explored ?? (allBucket.by_model || []).length)), inferred: false, tip: "" },
+      { key: L("已用渠道数", "Providers used"), val: String(safeNum(ins.providers_explored ?? (allBucket.by_provider || []).length)), inferred: false, tip: "" },
+      {
+        key: L("计费 / 协作调用", "Tracked calls"),
+        val:
+          estPct > 0
+            ? L(`${fmtExactTokens(allReqs)}（含估算 ${estPct}%）`, `${fmtExactTokens(allReqs)} (${estPct}% est.)`)
+            : fmtExactTokens(allReqs),
+        inferred: false,
+        tip: "",
+      },
     ];
 
     const topItems = (state.usageGroup === "provider" ? allBucket.by_provider : allBucket.by_model) || [];
@@ -4520,10 +4798,10 @@ export function mountDualAIGlassUI(bridge) {
           el(
             "div",
             { class: "cdx-kv-list" },
-            insightRows.map(([k, v]) =>
-              el("div", { class: "cdx-kv-row" }, [
-                el("span", { class: "cdx-kv-key", text: k }),
-                el("span", { class: "cdx-kv-val tabular", text: v }),
+            insightRows.map((row) =>
+              el("div", { class: "cdx-kv-row", title: row.tip || undefined }, [
+                el("span", { class: "cdx-kv-key", text: row.key }),
+                el("span", { class: "cdx-kv-val tabular" + (row.inferred ? " inferred" : ""), text: row.val }),
               ])
             )
           ),
@@ -4590,7 +4868,7 @@ export function mountDualAIGlassUI(bridge) {
               )
             : el("div", {
                 class: "usage-scope-note",
-                text: L("发起 /dual-ai 协作或接入本地网关后将自动记录。", "Calls via /dual-ai or local gateway appear here."),
+                text: L("发起 /dual-ai 协作、接入本地网关或同步 Codex 会话后将自动记录。", "Calls via /dual-ai, local gateway, or Codex sync appear here."),
               }),
         ]),
       ])
@@ -4600,11 +4878,165 @@ export function mountDualAIGlassUI(bridge) {
       el("div", {
         class: "usage-scope-note",
         text: L(
-          `统计范围：/dual-ai 协作与本地代理网关（${gwAddr}），按本地时区自然日统计；日常 IDE 直连未提供 Token 接口不计入。`,
-          `Scope: /dual-ai & local gateway (${gwAddr}) in local timezone; native IDE chats without host token APIs are excluded.`
+          `统计范围：/dual-ai 协作、本地网关（${gwAddr}）与只读 Codex 会话增量，按本地时区自然日统计；Codex 订阅用量不折算费用，Antigravity 无 Token 接口的日常直连不猜测计入。`,
+          `Scope: /dual-ai, local gateway (${gwAddr}), and read-only Codex sessions in local timezone; Codex subscriptions are not priced in USD, and host chats without token APIs are excluded.`
         ),
       })
     );
+  }
+
+  function renderCodexLinkageCard(container) {
+    const rt = state.runtime || {};
+    const sync = rt.sync || {};
+    const cl = state.codexLinkage || rt.codex_linkage || {};
+    const busy = state.busyAction === "runtime" || state.busyAction === "import-codex";
+    const fileCnt = safeNum(cl.session_files_count);
+    const dr = cl.date_range;
+    const rangeTxt = dr && dr.min_day && dr.max_day ? `${dr.min_day} ~ ${dr.max_day}` : "";
+
+    container.appendChild(
+      el("div", { class: "settings-head" }, [
+        el("div", { class: "settings-head-left" }, [
+          el("span", { class: "settings-title", text: L("Codex 双向联动（零侵入）", "Codex Bidirectional Linkage") }),
+          el("span", {
+            class: "src-badge " + (cl.codex_home_exists ? "chat" : "dual"),
+            text: cl.codex_home_exists
+              ? L(`检测到 ${fileCnt} 份日志`, `${fileCnt} session logs`)
+              : L("未检测到 ~/.codex", "~/.codex not found"),
+          }),
+        ]),
+        fileCnt > 0
+          ? el("button", {
+              class: "glass-btn",
+              type: "button",
+              disabled: busy,
+              text: state.busyAction === "import-codex" ? L("导入中…", "Importing…") : L("导入历史 Codex 日志", "Import Codex Logs"),
+              onClick: triggerImportCodexHistory,
+            })
+          : null,
+      ])
+    );
+
+    if (state.codexBanner) {
+      container.appendChild(
+        el("div", {
+          class: `notice-banner ${state.codexBanner.ok ? "ok" : "err"}`,
+          text: state.codexBanner.text,
+        })
+      );
+    }
+
+    // Layer 0 toggles
+    container.appendChild(
+      el("div", { class: "pref-grid" }, [
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: L("Layer 0 · Codex 实时活动上星图（只读）", "Layer 0 · Codex Live Star-Map (Read-Only)") }),
+            el("div", {
+              class: "pref-sub",
+              text: L(
+                "仅只读解析 ~/.codex/sessions/**/*.jsonl 元数据（绝不改写 config.toml、不存储对话正文），Codex Desktop / CLI 运行时自动点亮悬浮窗。",
+                "Read-only metadata tailer on ~/.codex/sessions/**/*.jsonl (never edits config.toml or stores prompts)."
+              ),
+            }),
+          ]),
+          el("button", {
+            class: "glass-btn" + (sync.codex_session_watch !== false ? " active" : ""),
+            type: "button",
+            disabled: busy,
+            text: sync.codex_session_watch !== false ? L("已开启", "On") : L("已关闭", "Off"),
+            onClick: () => saveRuntimePatch({ sync: { codex_session_watch: !(sync.codex_session_watch !== false) } }, { bannerKey: "codexBanner" }),
+          }),
+        ]),
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: L("Layer 0 · Codex 新增 Token 同步热力图", "Layer 0 · Sync New Codex Tokens to Heatmap") }),
+            el("div", {
+              class: "pref-sub",
+              text: L(
+                rangeTxt
+                  ? `增量去重同步真实 Token 与缓存命中率（当前检测区间 ${rangeTxt}，自动跳过本地网关避免重复计费）。`
+                  : "增量去重同步真实 Token 与缓存命中率（自动跳过本地网关避免重复计费）。",
+                "Idempotently syncs incremental Codex tokens & cache hits (auto-skips local gateway sessions to avoid double counting)."
+              ),
+            }),
+          ]),
+          el("button", {
+            class: "glass-btn" + (sync.codex_usage_sync !== false ? " active" : ""),
+            type: "button",
+            disabled: busy,
+            text: sync.codex_usage_sync !== false ? L("已开启", "On") : L("已关闭", "Off"),
+            onClick: () => saveRuntimePatch({ sync: { codex_usage_sync: !(sync.codex_usage_sync !== false) } }, { bannerKey: "codexBanner" }),
+          }),
+        ]),
+      ])
+    );
+
+    // Layer 1: Reverse MCP call from Codex -> Gemini / Claude
+    if (cl.mcp_add_command) {
+      container.appendChild(
+        el("div", { class: "cdx-link-block" }, [
+          el("div", { class: "cdx-link-head" }, [
+            el("span", { class: "cdx-link-title", text: L("Layer 1 · 在 Codex 中反向召唤 Gemini / Claude（MCP）", "Layer 1 · Summon Gemini / Claude from Codex (MCP)") }),
+            el("span", {
+              class: "status-pill " + (cl.mcp_registered ? "ok" : ""),
+              text: cl.mcp_registered ? L("MCP 已注册", "MCP Registered") : L("可选启用", "Optional Opt-In"),
+            }),
+          ]),
+          el("div", {
+            class: "cdx-link-note",
+            text: L(
+              "按需由你在终端主动执行：该命令会由 Codex 写入 ~/.codex/config.toml 的 [mcp_servers.dual-ai]（本工具绝不自动修改），启用后自动识别 Codex 宿主并阻断自调/递归。",
+              "Run manually if desired: Codex writes [mcp_servers.dual-ai] into ~/.codex/config.toml (Dual AI never edits it automatically). Auto-detects Codex host and prevents self-call/recursion."
+            ),
+          }),
+          el("div", { class: "cdx-link-cmd" }, [
+            el("span", { class: "cdx-link-cmd-code", text: cl.mcp_add_command, title: cl.mcp_add_command }),
+            el("button", {
+              class: "glass-btn",
+              type: "button",
+              text: state.copiedKey === "codex-mcp-add" ? L("已复制 ✓", "Copied ✓") : L("复制注册命令", "Copy Add"),
+              onClick: () => copyTextFeedback("codex-mcp-add", cl.mcp_add_command, { bannerKey: "codexBanner" }),
+            }),
+            cl.mcp_remove_command
+              ? el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  text: state.copiedKey === "codex-mcp-rm" ? L("已复制 ✓", "Copied ✓") : L("卸载命令", "Copy Remove"),
+                  onClick: () => copyTextFeedback("codex-mcp-rm", cl.mcp_remove_command, { bannerKey: "codexBanner" }),
+                })
+              : null,
+          ]),
+        ])
+      );
+    }
+
+    // Layer 2: Zero-touch single-run gateway override via `codex -c`
+    if (cl.gateway_ephemeral_command) {
+      container.appendChild(
+        el("div", { class: "cdx-link-block" }, [
+          el("div", { class: "cdx-link-head" }, [
+            el("span", { class: "cdx-link-title", text: L("Layer 2 · 零修改临时走本地代理网关（自动改道）", "Layer 2 · Zero-Touch Ephemeral Gateway Override") }),
+          ]),
+          el("div", {
+            class: "cdx-link-note",
+            text: L(
+              "通过 Codex 原生 -c 参数单次路由至 Dual AI 本地网关（不写入 config.toml），自动跳过会话侧重复计费。",
+              "Routes a single Codex session through Dual AI local gateway via native -c flags without editing config.toml."
+            ),
+          }),
+          el("div", { class: "cdx-link-cmd" }, [
+            el("span", { class: "cdx-link-cmd-code", text: cl.gateway_ephemeral_command, title: cl.gateway_ephemeral_command }),
+            el("button", {
+              class: "glass-btn",
+              type: "button",
+              text: state.copiedKey === "codex-gw-cmd" ? L("已复制 ✓", "Copied ✓") : L("复制启动命令", "Copy Cmd"),
+              onClick: () => copyTextFeedback("codex-gw-cmd", cl.gateway_ephemeral_command, { bannerKey: "codexBanner" }),
+            }),
+          ]),
+        ])
+      );
+    }
   }
 
   async function saveRuntimePatch(patch, { bannerKey = "runtimeBanner" } = {}) {
@@ -5144,6 +5576,10 @@ export function mountDualAIGlassUI(bridge) {
     }
     if (typeof rt.hooks_installed === "boolean") {
       state.runtime.hooks_installed = rt.hooks_installed;
+    }
+    if (rt.codex_linkage && typeof rt.codex_linkage === "object") {
+      state.runtime.codex_linkage = rt.codex_linkage;
+      state.codexLinkage = rt.codex_linkage;
     }
     renderRouteCard();
     safeRenderSettings();

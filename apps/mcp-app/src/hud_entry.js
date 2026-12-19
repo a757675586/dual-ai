@@ -83,11 +83,21 @@ const ui = mountDualAIGlassUI({
   async syncModels(force = true) {
     return apiPost("/api/models/sync", { force: Boolean(force) });
   },
-  async getUsageStats() {
-    return apiGet("/api/usage/stats");
+  async getUsageStats(opts = {}) {
+    const qs = new URLSearchParams();
+    if (opts && opts.sourceFilter) qs.set("source", String(opts.sourceFilter));
+    if (opts && typeof opts.year === "number") qs.set("year", String(opts.year));
+    const q = qs.toString();
+    return apiGet(`/api/usage/stats${q ? `?${q}` : ""}`);
   },
   async resetUsageStats() {
     return apiPost("/api/usage/reset", {});
+  },
+  async getCodexStatus() {
+    return apiGet("/api/codex/status");
+  },
+  async importCodexHistory() {
+    return apiPost("/api/codex/import-history", {});
   },
 });
 

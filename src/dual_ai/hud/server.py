@@ -22,6 +22,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
+from dual_ai.codex_watcher import get_codex_linkage_status, import_codex_history
 from dual_ai.config import get_hud_state_path, load_config
 from dual_ai.events import (
     _atomic_write_text,
@@ -393,7 +394,18 @@ def _make_handler(broker: HudBroker, html_template: str):
                 return
 
             if path == "/api/usage/stats":
-                self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "usage": get_usage_summary()}))
+                qs = parse_qs(parsed.query or "")
+                sf = str((qs.get("source") or ["all"])[0] or "all").strip().lower()
+                yr_raw = (qs.get("year") or [None])[0]
+                yr_val = int(yr_raw) if yr_raw and str(yr_raw).isdigit() else None
+                self._send_json(
+                    HTTPStatus.OK,
+                    redact_obj({"ok": True, "usage": get_usage_summary(source_filter=sf, year=yr_val), "codex_linkage": get_codex_linkage_status()}),
+                )
+                return
+
+            if path == "/api/codex/status":
+                self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "codex_linkage": get_codex_linkage_status()}))
                 return
 
             if path == "/events":
@@ -423,6 +435,17 @@ def _make_handler(broker: HudBroker, html_template: str):
                     pass
                 finally:
                     broker.unsubscribe(q)
+                return
+
+            if path == "/api/codex/import-history":
+                try:
+                    imp = import_codex_history()
+                    stats = get_usage_summary()
+                    clink = get_codex_linkage_status()
+                    broker.invalidate_runtime()
+                    self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "import_result": imp, "usage": stats, "codex_linkage": clink}))
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
@@ -612,6 +635,17 @@ def _make_handler(broker: HudBroker, html_template: str):
 
                 threading.Thread(target=_run_bg, name="HudDispatchWorker", daemon=True).start()
                 self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "dispatched": True, "run_id": run_id})
+                return
+
+            if path == "/api/codex/import-history":
+                try:
+                    imp = import_codex_history()
+                    stats = get_usage_summary()
+                    clink = get_codex_linkage_status()
+                    broker.invalidate_runtime()
+                    self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "import_result": imp, "usage": stats, "codex_linkage": clink}))
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})

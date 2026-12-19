@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from dual_ai import __version__
+from dual_ai.codex_watcher import get_codex_linkage_status, import_codex_history
 from dual_ai.config import (
     bind_http_provider,
     build_config_from_preset,
@@ -35,7 +36,7 @@ from dual_ai.usage_store import get_usage_summary, reset_usage
 
 KNOWN_ALIASES = (*sorted(ALIAS_FAMILY.keys()), "codex")
 WORKFLOW_MODES = ("auto", "status", "debate", "swarm", *ROUTES.keys())
-MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models", "usage")
+MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models", "usage", "codex")
 
 
 def _ensure_utf8_stdio() -> None:
@@ -388,13 +389,36 @@ def _handle_models(argv: list[str]) -> int:
 
 def _handle_usage(argv: list[str]) -> int:
     try:
-        sub = argv[0] if argv else "stats"
-        if sub == "reset":
+        parser = argparse.ArgumentParser(prog="dual-ai usage", description="查看或重置 Token 用量统计。")
+        parser.add_argument("action", nargs="?", default="stats", choices=("stats", "reset"))
+        parser.add_argument("--source", default="all", choices=("all", "dual", "codex"))
+        parser.add_argument("--year", type=int, default=None)
+        parser.add_argument("--json", action="store_true", help="输出 JSON（默认已为 JSON）")
+        opts = parser.parse_args(argv)
+        if opts.action == "reset":
             stats = reset_usage()
-            _print_json({"ok": True, "usage": stats})
+            _print_json({"ok": True, "usage": stats, "codex_linkage": get_codex_linkage_status()})
             return 0
-        stats = get_usage_summary()
-        _print_json({"ok": True, "usage": stats})
+        stats = get_usage_summary(source_filter=opts.source, year=opts.year)
+        _print_json({"ok": True, "usage": stats, "codex_linkage": get_codex_linkage_status()})
+        return 0
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+
+
+def _handle_codex(argv: list[str]) -> int:
+    try:
+        parser = argparse.ArgumentParser(prog="dual-ai codex", description="Codex CLI / Desktop 零侵入联动状态与历史日志导入。")
+        parser.add_argument("action", nargs="?", default="status", choices=("status", "import-history"))
+        parser.add_argument("--json", action="store_true", help="输出 JSON（默认已为 JSON）")
+        opts = parser.parse_args(argv)
+        if opts.action == "import-history":
+            imp = import_codex_history()
+            stats = get_usage_summary()
+            _print_json({"ok": True, "import_result": imp, "usage": stats, "codex_linkage": get_codex_linkage_status()})
+            return 0
+        _print_json({"ok": True, "codex_linkage": get_codex_linkage_status()})
         return 0
     except Exception as exc:
         _print_json({"ok": False, "error": redact_secrets(str(exc))})
@@ -440,6 +464,8 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             sys.exit(_handle_models(rest))
         if sub == "usage":
             sys.exit(_handle_usage(rest))
+        if sub == "codex":
+            sys.exit(_handle_codex(rest))
         if sub == "mcp":
             from dual_ai.mcp_server import serve_mcp_stdio
 

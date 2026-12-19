@@ -92,12 +92,22 @@ const ui = mountDualAIGlassUI({
   async syncModels(force = true) {
     return callTool("dual_ai_app_sync_models", { force: Boolean(force) });
   },
-  async getUsageStats() {
+  async getUsageStats(opts = {}) {
     if (!connected) return null;
-    return callTool("dual_ai_app_usage_stats", {});
+    const args = {};
+    if (opts && opts.sourceFilter) args.source_filter = String(opts.sourceFilter);
+    if (opts && typeof opts.year === "number") args.year = opts.year;
+    return callTool("dual_ai_app_usage_stats", args);
   },
   async resetUsageStats() {
     return callTool("dual_ai_app_usage_reset", {});
+  },
+  async getCodexStatus() {
+    if (!connected) return null;
+    return callTool("dual_ai_app_codex_status", {});
+  },
+  async importCodexHistory() {
+    return callTool("dual_ai_app_import_codex_history", {});
   },
 });
 

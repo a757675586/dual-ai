@@ -1430,6 +1430,7 @@ class DualAIGatewayServer:
         self._stop_event = threading.Event()
         self._request_count = 0
         self._lock = threading.Lock()
+        self._codex_watcher: Any = None
 
     def _inc_requests(self) -> int:
         with self._lock:
@@ -1477,9 +1478,23 @@ class DualAIGatewayServer:
             start_background_refresh_loop(load_config, _fetch_one, stop_event=self._stop_event)
         except Exception:
             pass
+        if os.environ.get("DUAL_AI_DISABLE_CODEX_WATCHER") != "1":
+            try:
+                from dual_ai.codex_watcher import CodexSessionWatcher
+
+                self._codex_watcher = CodexSessionWatcher(gateway_port=self.port)
+                self._codex_watcher.start()
+            except Exception:
+                self._codex_watcher = None
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._codex_watcher is not None:
+            try:
+                self._codex_watcher.stop()
+            except Exception:
+                pass
+            self._codex_watcher = None
         httpd = self._httpd
         if httpd is not None:
             try:
@@ -1994,7 +2009,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 model=used_model,
                                 usage=cli_usage,
                                 source="gateway",
-                                effort=str(effective_effort or ""),
+                                effort=str(effective_effort or cand.effort or ""),
                                 tier=str(cand.tier or ""),
                             )
                         if stream:
@@ -2086,6 +2101,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 up_resp: http.client.HTTPResponse | None = None
                 response_started = False
                 sse_tap: BoundedSSETap | None = None
+                applied_effort = ""
                 try:
                     rel_path, up_headers, up_payload, is_native, auto_injected, applied_effort = _build_upstream_request(
                         candidate=cand,
@@ -2367,7 +2383,14 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         if sse_tap is not None:
                             partial_usage = sse_tap.finalize(fallback_input_tokens=est_in_tokens)
                             if partial_usage and not partial_usage.is_empty():
-                                record_usage(provider_id=cand.provider.id, model=cand.model, usage=partial_usage, source="gateway")
+                                record_usage(
+                                    provider_id=cand.provider.id,
+                                    model=cand.model,
+                                    usage=partial_usage,
+                                    source="gateway",
+                                    effort=str(applied_effort or cand.effort or ""),
+                                    tier=str(cand.tier or ""),
+                                )
                         if up_resp is not None:
                             try:
                                 up_resp.close()
@@ -2567,6 +2590,13 @@ def get_gateway_runtime_status(
     running = live_health is not None
     active_port = int((live_health or {}).get("port") or port)
     active_host = str((live_health or {}).get("host") or host)
+    codex_link: dict[str, Any] = {}
+    try:
+        from dual_ai.codex_watcher import get_codex_linkage_status
+
+        codex_link = get_codex_linkage_status(gateway_port=active_port)
+    except Exception:
+        codex_link = {}
     return {
         "gateway": {
             "enabled": bool(gw_cfg.get("enabled", True)),
@@ -2595,6 +2625,7 @@ def get_gateway_runtime_status(
         "routing": routing_cfg,
         "registry": build_registry_summary(conf),
         "hooks_installed": is_antigravity_hooks_installed(),
+        "codex_linkage": codex_link,
     }
 
 

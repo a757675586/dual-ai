@@ -465,13 +465,15 @@ class DualAIOrchestrator:
                     base_url=adapter.config.base_url,
                 )
             if effective_usage is not None:
+                eff_val = str(decision.effort or "medium").strip().lower() or "medium"
+                tier_val = str(decision.tier or ("fast" if eff_val == "low" else "flagship")).strip().lower()
                 record_usage(
                     provider_id=decision.provider_id,
                     model=actual_model,
                     usage=effective_usage,
                     source="dual",
-                    effort=str(decision.effort or ""),
-                    tier="fast" if str(decision.effort or "").lower() == "low" else "flagship",
+                    effort=eff_val,
+                    tier=tier_val,
                 )
 
         snippet = safe_reply.splitlines()[0][:140] if safe_reply else ""

@@ -232,6 +232,9 @@ def default_sync_config() -> dict[str, Any]:
         "track_tools": True,
         "redact_prompts": True,
         "expand_desktop_on_chat": False,
+        "codex_session_watch": True,
+        "codex_usage_sync": True,
+        "codex_history_dismissed": False,
     }
 
 
@@ -282,7 +285,16 @@ def _sanitize_gateway_config(raw: Any) -> dict[str, Any]:
 def _sanitize_sync_config(raw: Any) -> dict[str, Any]:
     sync = default_sync_config()
     if isinstance(raw, dict):
-        for key in ("antigravity_hooks", "gemini_cli_hooks", "track_tools", "redact_prompts", "expand_desktop_on_chat"):
+        for key in (
+            "antigravity_hooks",
+            "gemini_cli_hooks",
+            "track_tools",
+            "redact_prompts",
+            "expand_desktop_on_chat",
+            "codex_session_watch",
+            "codex_usage_sync",
+            "codex_history_dismissed",
+        ):
             if key in raw:
                 sync[key] = bool(raw[key])
     return sync
