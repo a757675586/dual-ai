@@ -33,10 +33,12 @@ from urllib.request import proxy_bypass
 import uuid
 
 from dual_ai import __version__
+from dual_ai.complexity import VIRTUAL_MODEL_PROFILES, assess_complexity, is_virtual_auto_model
 from dual_ai.config import (
     DEFAULT_GATEWAY_PORT,
     cross_process_lock,
     default_gateway_config,
+    default_routing_config,
     default_sync_config,
     get_bindings_dir,
     get_dual_ai_home,
@@ -45,8 +47,17 @@ from dual_ai.config import (
     provider_binding_settings,
     update_runtime_config,
 )
+from dual_ai.discovery import clamp_effort, infer_model_thinking_support, parse_model_slug
 from dual_ai.events import RunEventBus, _atomic_write_text
 from dual_ai.hooks import is_antigravity_hooks_installed
+from dual_ai.model_registry import (
+    build_registry_summary,
+    get_cached_provider_models,
+    is_capability_suppressed,
+    load_registry,
+    record_negative_capability,
+    start_background_refresh_loop,
+)
 from dual_ai.providers import create_adapter
 from dual_ai.security import (
     LOCAL_HOSTS,
@@ -58,7 +69,9 @@ from dual_ai.security import (
     validate_endpoint,
     verify_provider_binding,
 )
-from dual_ai.types import ProviderConfig
+from dual_ai.sse_tap import BoundedSSETap, extract_usage_from_json, is_param_rejection_400
+from dual_ai.types import InvokeResult, ProviderConfig, TokenUsage
+from dual_ai.usage_store import record_usage
 from dual_ai.vault import load_secret, save_secret, vault_supported
 
 
@@ -92,6 +105,12 @@ class GatewayCandidate:
     score: int
     is_cli: bool
     reason_i18n: dict[str, Any] | None = None
+    effort: str = ""
+    tier: str = ""
+    complexity_score: int | None = None
+    supports_thinking: bool = True
+    effort_model_map: dict[str, str] | None = None
+    cli_capabilities: dict[str, Any] | None = None
 
 
 def _fallback_token_path() -> Path:
@@ -246,25 +265,143 @@ def _node_id_for_candidate(provider: ProviderConfig, model: str) -> str:
     return f"gw-{provider.id}"
 
 
-def _cli_default_model(provider: ProviderConfig, requested_model: str, protocol: str) -> str:
+def _is_paid_gateway_provider(provider: ProviderConfig) -> bool:
+    if provider.auth_mode in ("oauth", "local_gateway", "none"):
+        return False
+    if provider.kind in ("antigravity_cli", "claude_cli", "gemini_cli") and not provider.api_key_env and not provider.secret_ref:
+        return False
+    return True
+
+
+def _registry_remaining_pct(reg_entry: dict[str, Any] | None, family: str) -> float:
+    if not isinstance(reg_entry, dict):
+        return 100.0
+    rem_map = reg_entry.get("remaining_percent")
+    if isinstance(rem_map, dict) and rem_map:
+        scoped = [float(v) for k, v in rem_map.items() if k.startswith(f"{family}.") or "." not in k]
+        if scoped:
+            return min(scoped)
+    bal = reg_entry.get("balance_usd")
+    if isinstance(bal, (int, float)):
+        return 100.0 if float(bal) > 0 else 0.0
+    return 100.0
+
+
+def _resolve_provider_model_from_registry(
+    provider: ProviderConfig,
+    *,
+    requested_model: str,
+    protocol: str,
+    tier: str,
+    desired_effort: str,
+    registry: dict[str, Any] | None,
+) -> tuple[str, bool, dict[str, str] | None]:
+    """Resolve concrete model slug, supports_thinking, and optional effort_model_map using models_registry.json."""
     req = str(requested_model or "").strip()
     low = req.lower()
+    is_auto_req = (not req) or is_virtual_auto_model(req)
+    reg_entry = ((registry or {}).get("providers") or {}).get(provider.id)
+    cached_caps = get_cached_provider_models(provider.id, registry=registry) if isinstance(reg_entry, dict) else []
+
+    if provider.model_allowlist and cached_caps:
+        allowed = set(provider.model_allowlist)
+        cached_caps = [c for c in cached_caps if c.slug in allowed]
+
+    # Explicit concrete model name requested
+    if not is_auto_req:
+        # Check alias match in cached caps (e.g. "neon", "carbon", "opus", "sonnet", "hydrogen")
+        for cap in cached_caps:
+            if cap.slug.lower() == low or cap.alias.lower() == low or low in {v.lower() for v in cap.effort_model_map.values()}:
+                if cap.effort_model_map and cap.slug.lower() != low and low not in {v.lower() for v in cap.effort_model_map.values()}:
+                    eff, _ = clamp_effort(desired_effort or cap.default_effort, list(cap.effort_model_map.keys()))
+                    return cap.effort_model_map.get(eff, cap.slug), cap.supports_thinking, dict(cap.effort_model_map)
+                return (
+                    cap.slug if cap.alias.lower() == low else req,
+                    cap.supports_thinking,
+                    dict(cap.effort_model_map) if cap.effort_model_map else None,
+                )
+        if provider.kind in ("codex_cli", "antigravity_cli", "claude_cli", "gemini_cli"):
+            mdl = _cli_default_model(provider, req, protocol, registry=registry, tier=tier, desired_effort=desired_effort)
+            return mdl, infer_model_thinking_support(mdl), None
+        return req, infer_model_thinking_support(req), None
+
+    # Virtual auto* or empty model -> pick latest tier model from persisted registry first!
+    if cached_caps:
+        preferred_slug = ""
+        if isinstance(reg_entry, dict):
+            if tier == "large_context" and reg_entry.get("large_context"):
+                preferred_slug = str(reg_entry["large_context"])
+            elif tier == "fast" and reg_entry.get("fast"):
+                preferred_slug = str(reg_entry["fast"])
+            elif reg_entry.get("flagship"):
+                preferred_slug = str(reg_entry["flagship"])
+        chosen_cap = next((c for c in cached_caps if c.slug == preferred_slug), None)
+        if chosen_cap is None:
+            if tier == "fast":
+                chosen_cap = next((c for c in cached_caps if c.tier == "fast"), cached_caps[0])
+            elif tier == "large_context":
+                chosen_cap = next((c for c in cached_caps if c.tier == "large_context"), cached_caps[0])
+            else:
+                chosen_cap = next((c for c in cached_caps if c.tier == "flagship"), cached_caps[0])
+        if chosen_cap.effort_model_map:
+            eff, _ = clamp_effort(desired_effort or chosen_cap.default_effort, list(chosen_cap.effort_model_map.keys()))
+            return chosen_cap.effort_model_map.get(eff, chosen_cap.slug), chosen_cap.supports_thinking, dict(chosen_cap.effort_model_map)
+        return chosen_cap.slug, chosen_cap.supports_thinking, None
+
+    # Registry empty fallback: use provider.default_model or clean CLI fallback
+    if provider.kind in ("codex_cli", "antigravity_cli", "claude_cli", "gemini_cli"):
+        mdl = _cli_default_model(provider, req, protocol, registry=registry, tier=tier, desired_effort=desired_effort)
+        return mdl, infer_model_thinking_support(mdl), None
+    fallback = provider.default_model or ("claude-sonnet-4-5" if provider.kind == "anthropic_compat" else ("gemini-2.5-pro" if provider.kind == "gemini_api" else "gpt-4o"))
+    return fallback, infer_model_thinking_support(fallback), None
+
+
+def _cli_default_model(
+    provider: ProviderConfig,
+    requested_model: str,
+    protocol: str,
+    *,
+    registry: dict[str, Any] | None = None,
+    tier: str = "flagship",
+    desired_effort: str = "medium",
+) -> str:
+    req = str(requested_model or "").strip()
+    low = req.lower()
+    is_auto_req = (not req) or is_virtual_auto_model(req)
+    reg_entry = ((registry or {}).get("providers") or {}).get(provider.id)
+    if is_auto_req and isinstance(reg_entry, dict):
+        pick = (
+            reg_entry.get("fast")
+            if tier == "fast" and reg_entry.get("fast")
+            else (
+                reg_entry.get("large_context")
+                if tier == "large_context" and reg_entry.get("large_context")
+                else reg_entry.get("flagship")
+            )
+        )
+        if pick:
+            return str(pick)
+
     if provider.kind == "antigravity_cli":
-        if low in ("neon", "gemini-4-neon", "gemini-4-neon-high", "gemini-auto", "auto", ""):
-            return "gemini-4-neon-high"
+        if low in ("neon", "gemini-4-neon", "gemini-4-neon-high", "gemini-auto") or is_auto_req:
+            return provider.default_model or ("claude-sonnet-5-5-high" if protocol == "anthropic" else "gemini-4-neon-high")
         if low in ("carbon", "gemini-4-carbon", "gemini-4-carbon-high"):
             return "gemini-4-carbon-high"
         if low in ("hydrogen", "gemini-4-hydrogen", "gemini-4-hydrogen-medium"):
             return "gemini-4-hydrogen-medium"
+        if low in ("opus", "claude-opus"):
+            return "claude-opus-5-5-high"
+        if low in ("sonnet", "claude-sonnet"):
+            return "claude-sonnet-5-5-high"
         if "gemini" in low or "claude" in low:
             return req
-        return provider.default_model or ("claude-sonnet-4-5" if protocol == "anthropic" else "gemini-4-neon-high")
+        return provider.default_model or ("claude-sonnet-5-5-high" if protocol == "anthropic" else "gemini-4-neon-high")
     if provider.kind == "codex_cli":
-        return req if req and req.lower() != "auto" else (provider.default_model or "gpt-5.4")
+        return req if not is_auto_req else (provider.default_model or "codex-default")
     if provider.kind == "gemini_cli":
-        return req if req and req.lower() != "auto" else (provider.default_model or "gemini-2.5-pro")
+        return req if not is_auto_req else (provider.default_model or "gemini-2.5-pro")
     if provider.kind == "claude_cli":
-        return req if req and req.lower() != "auto" else (provider.default_model or "claude-sonnet-4-5")
+        return req if not is_auto_req else (provider.default_model or "sonnet")
     return req or provider.default_model
 
 
@@ -273,11 +410,20 @@ def rank_gateway_candidates(
     protocol: str,
     requested_model: str,
     cfg: dict[str, Any],
+    body: dict[str, Any] | None = None,
+    registry: dict[str, Any] | None = None,
 ) -> list[GatewayCandidate]:
-    """Select and rank enabled providers for a gateway request (HTTP native first, then cross-protocol, then CLI bridge)."""
+    """Select and rank enabled providers with live registry catalog, adaptive complexity & pool guard."""
     gw_cfg = cfg.get("gateway") or default_gateway_config()
+    rt_cfg = cfg.get("routing") or default_routing_config()
+    rt_enabled = bool(rt_cfg.get("enabled", True))
+    policy = str(rt_cfg.get("policy") or "balanced").strip().lower()
+    pool_mode = str(rt_cfg.get("pool_mode") or "unified").strip().lower()
+    low_quota_pct = float(rt_cfg.get("low_quota_threshold_pct", 15))
+    allow_paid_global = bool(cfg.get("allow_paid_fallback", False))
     allow_cli = bool(gw_cfg.get("allow_cli_bridge", True))
     providers: list[ProviderConfig] = [p for p in (cfg.get("providers") or []) if isinstance(p, ProviderConfig) and p.enabled]
+    reg = registry if isinstance(registry, dict) else load_registry()
 
     raw_model = str(requested_model or gw_cfg.get("default_model") or "").strip()
     explicit_pid = ""
@@ -288,8 +434,21 @@ def rank_gateway_candidates(
             explicit_pid = head
             effective_model = tail.strip()
 
-    req_family = _infer_family(effective_model)
-    if req_family == "custom":
+    is_auto_req = (not effective_model) or is_virtual_auto_model(effective_model)
+    assessment = (
+        assess_complexity(
+            raw_payload=body if isinstance(body, dict) else None,
+            brief=raw_model if body is None else "",
+            protocol=protocol,
+            policy=policy,
+            virtual_model=effective_model if is_virtual_auto_model(effective_model) else None,
+        )
+        if rt_enabled
+        else assess_complexity(brief="", protocol=protocol, policy="balanced")
+    )
+
+    req_family = "custom" if is_auto_req else _infer_family(effective_model)
+    if req_family == "custom" and not is_auto_req:
         if protocol == "gemini":
             req_family = "gemini"
         elif protocol == "anthropic":
@@ -301,7 +460,9 @@ def rank_gateway_candidates(
         "anthropic": "anthropic_compat",
     }.get(protocol, "openai_compat")
 
-    ranked: list[GatewayCandidate] = []
+    _effort_down = {"max": "xhigh", "xhigh": "high", "high": "medium", "medium": "low", "low": "low"}
+    ranked: list[tuple[int, int, int, str, GatewayCandidate]] = []
+
     for p in providers:
         if explicit_pid and p.id != explicit_pid:
             continue
@@ -310,6 +471,23 @@ def rank_gateway_candidates(
             continue
         if not _provider_has_usable_credentials(p):
             continue
+
+        # Hard billing pool filter BEFORE scoring (Claude Opus P0-1)
+        is_paid = _is_paid_gateway_provider(p)
+        if not explicit_pid and is_paid:
+            if pool_mode == "subscription_only":
+                continue
+            if pool_mode == "subscription_first" and not (allow_paid_global or p.allow_paid_fallback):
+                # Allow non-auto explicit model matches on configured HTTP endpoints for backward compat
+                if is_auto_req:
+                    continue
+
+        reg_entry = (reg.get("providers") or {}).get(p.id)
+        if isinstance(reg_entry, dict) and reg_entry.get("available") is False and reg_entry.get("synced_ts"):
+            # Demote offline/exhausted channels if healthy alternatives exist, skip if balance <= 0
+            bal = reg_entry.get("balance_usd")
+            if isinstance(bal, (int, float)) and float(bal) <= 0 and not explicit_pid:
+                continue
 
         score = 0
         reasons: list[str] = []
@@ -334,82 +512,126 @@ def rank_gateway_candidates(
             reasons.append("本机 CLI 订阅桥接")
             reason_codes.append("cli_bridge")
 
-        # Family compatibility filtering & scoring
         p_fam = str(p.family or "custom").lower()
-        exact_default = bool(effective_model and p.default_model and p.default_model.lower() == effective_model.lower())
+        exact_default = bool(not is_auto_req and effective_model and p.default_model and p.default_model.lower() == effective_model.lower())
         if exact_default:
             score += 140
             reasons.append("精确匹配默认模型")
             reason_codes.append("exact_model")
 
-        if p.kind == "antigravity_cli":
-            if req_family in ("gemini", "claude") or explicit_pid:
-                score += 55
-                if any(k in effective_model.lower() for k in ("neon", "carbon", "hydrogen")):
-                    score += 160
-                    reasons.append("Antigravity 专属模型")
-                    reason_codes.append("agy_exclusive")
+        if not is_auto_req:
+            if p.kind == "antigravity_cli":
+                if req_family in ("gemini", "claude") or explicit_pid:
+                    score += 55
+                    if any(k in effective_model.lower() for k in ("neon", "carbon", "hydrogen")):
+                        score += 160
+                        reasons.append("Antigravity 专属模型")
+                        reason_codes.append("agy_exclusive")
+                else:
+                    continue
+            elif p.kind == "gemini_cli":
+                if req_family == "gemini" or explicit_pid:
+                    score += 45
+                else:
+                    continue
+            elif p.kind == "codex_cli":
+                if req_family in ("codex", "openai", "custom") or explicit_pid:
+                    score += 45
+                else:
+                    continue
+            elif p.kind == "claude_cli":
+                if req_family == "claude" or explicit_pid:
+                    score += 45
+                else:
+                    continue
             else:
-                continue
-        elif p.kind == "gemini_cli":
-            if req_family == "gemini" or explicit_pid:
-                score += 45
-            else:
-                continue
-        elif p.kind == "codex_cli":
-            if req_family in ("codex", "openai", "custom") or explicit_pid:
-                score += 45
-            else:
-                continue
-        elif p.kind == "claude_cli":
-            if req_family == "claude" or explicit_pid:
-                score += 45
-            else:
-                continue
+                if p_fam == req_family:
+                    score += 80
+                    reasons.append(f"匹配 {req_family} 家族")
+                    reason_codes.append("family_match")
+                elif p_fam == "custom" or p.kind == "openai_compat":
+                    score += 35
+                    reasons.append("多模型中转/兼容渠道")
+                    reason_codes.append("relay_compat")
+                elif not explicit_pid and not exact_default:
+                    if p.kind == "gemini_api" and req_family != "gemini":
+                        continue
+                    if p.kind == "anthropic_compat" and req_family != "claude":
+                        continue
         else:
-            # HTTP provider matching
-            if p_fam == req_family:
-                score += 80
-                reasons.append(f"匹配 {req_family} 家族")
-                reason_codes.append("family_match")
-            elif p_fam == "custom" or p.kind == "openai_compat":
-                # OpenRouter / custom relays can serve multi-family models
-                score += 35
-                reasons.append("多模型中转/兼容渠道")
-                reason_codes.append("relay_compat")
-            elif not explicit_pid and not exact_default:
-                # Skip mismatched dedicated official endpoints (e.g. don't send gpt-* to official gemini_api)
-                if p.kind == "gemini_api" and req_family != "gemini":
-                    continue
-                if p.kind == "anthropic_compat" and req_family != "claude":
-                    continue
+            # Virtual auto* mode: reward discovered fresh catalogs matching complexity tier
+            if isinstance(reg_entry, dict) and reg_entry.get("models"):
+                score += 65
+                reasons.append(f"智能路由 {policy}·s={assessment.score} ({assessment.tier}/{assessment.effort})")
+                reason_codes.append("auto_smart")
+            else:
+                reasons.append(f"智能路由 {policy} ({assessment.tier}/{assessment.effort})")
+                reason_codes.append("auto_smart")
 
-        # Honor provider priority (lower number = preferred)
+        # Quota check & low-quota graceful downgrade
+        eff_tier = assessment.tier
+        eff_effort = assessment.effort
+        rem_pct = _registry_remaining_pct(reg_entry, p_fam if p_fam != "custom" else req_family)
+        if rem_pct <= 0 and not explicit_pid:
+            continue
+        if rem_pct < low_quota_pct:
+            score -= 110
+            eff_effort = _effort_down.get(eff_effort, eff_effort)
+            if eff_tier == "flagship":
+                eff_tier = "fast"
+            reasons.append(f"低余量降档({int(rem_pct)}%)")
+
+        chosen_model, supports_thinking, effort_map = _resolve_provider_model_from_registry(
+            p,
+            requested_model=effective_model,
+            protocol=protocol,
+            tier=eff_tier,
+            desired_effort=eff_effort,
+            registry=reg,
+        )
+        if p.model_allowlist and chosen_model not in p.model_allowlist and not explicit_pid:
+            continue
+
+        # Reward thinking-capable models when complexity demands high/xhigh effort
+        if is_auto_req and eff_effort in ("high", "xhigh", "max") and supports_thinking:
+            score += 40
+        # Reward fresher model versions slightly
+        ver_key, _, _ = parse_model_slug(chosen_model)
+        score += min(25, ver_key[1] * 3 + ver_key[2])
         score -= max(0, min(100, int(p.priority or 50))) // 2
 
-        chosen_model = _cli_default_model(p, effective_model, protocol) if is_cli else (effective_model or p.default_model or "gemini-2.5-pro")
-        ranked.append(
-            GatewayCandidate(
-                provider=p,
-                model=chosen_model,
-                node_id=_node_id_for_candidate(p, chosen_model),
-                display_name=p.display_name or p.id,
-                reason=" · ".join(reasons[:2]) or "优先级排序",
-                score=score,
-                is_cli=is_cli,
-                reason_i18n={
-                    "key": "gw.reason",
-                    "codes": reason_codes[:2],
-                    "protocol": protocol.upper(),
-                    "kind": p.kind,
-                    "family": req_family,
-                    "provider_id": p.id,
-                },
-            )
+        paid_layer = 1 if (pool_mode == "subscription_first" and is_paid and is_auto_req) else 0
+        cli_caps = dict(reg_entry.get("cli_capabilities") or {}) if isinstance(reg_entry, dict) else None
+        cand = GatewayCandidate(
+            provider=p,
+            model=chosen_model,
+            node_id=_node_id_for_candidate(p, chosen_model),
+            display_name=p.display_name or p.id,
+            reason=" · ".join(reasons[:2]) or "优先级排序",
+            score=score,
+            is_cli=is_cli,
+            reason_i18n={
+                "key": "gw.reason",
+                "codes": reason_codes[:2],
+                "protocol": protocol.upper(),
+                "kind": p.kind,
+                "family": req_family,
+                "provider_id": p.id,
+                "policy": policy,
+                "score": assessment.score,
+                "effort": eff_effort,
+            },
+            effort=eff_effort,
+            tier=eff_tier,
+            complexity_score=assessment.score,
+            supports_thinking=supports_thinking,
+            effort_model_map=effort_map,
+            cli_capabilities=cli_caps,
         )
+        ranked.append((paid_layer, -score, p.priority, p.id, cand))
 
-    ranked.sort(key=lambda c: (-c.score, c.provider.priority, c.provider.id))
-    return ranked
+    ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return [item[4] for item in ranked]
 
 
 # ---------------------------------------------------------------------------
@@ -553,11 +775,21 @@ def _canonical_to_prompt(system_text: str, messages: list[dict[str, str]]) -> st
     return "\n\n".join(chunks).strip()
 
 
-def _format_text_as_protocol_json(protocol: str, *, model: str, text: str, response_endpoint: str = "chat") -> dict[str, Any]:
+def _format_text_as_protocol_json(
+    protocol: str,
+    *,
+    model: str,
+    text: str,
+    response_endpoint: str = "chat",
+    usage: TokenUsage | None = None,
+) -> dict[str, Any]:
     now = int(time.time())
     req_id = f"dualai-{uuid.uuid4().hex[:12]}"
+    in_tok = usage.input_tokens if usage else 0
+    out_tok = usage.output_tokens if usage else max(1, len(text) // 4)
+    tot_tok = usage.total_tokens if usage else (in_tok + out_tok)
     if protocol == "gemini":
-        return {
+        res: dict[str, Any] = {
             "candidates": [
                 {
                     "content": {"role": "model", "parts": [{"text": text}]},
@@ -567,6 +799,15 @@ def _format_text_as_protocol_json(protocol: str, *, model: str, text: str, respo
             ],
             "modelVersion": model,
         }
+        if usage and not usage.is_empty():
+            res["usageMetadata"] = {
+                "promptTokenCount": usage.input_tokens,
+                "candidatesTokenCount": max(0, usage.output_tokens - usage.reasoning_tokens),
+                "thoughtsTokenCount": usage.reasoning_tokens,
+                "cachedContentTokenCount": usage.cached_tokens,
+                "totalTokenCount": usage.total_tokens,
+            }
+        return res
     if protocol == "anthropic":
         return {
             "id": f"msg_{uuid.uuid4().hex[:16]}",
@@ -576,10 +817,14 @@ def _format_text_as_protocol_json(protocol: str, *, model: str, text: str, respo
             "content": [{"type": "text", "text": text}],
             "stop_reason": "end_turn",
             "stop_sequence": None,
-            "usage": {"input_tokens": 0, "output_tokens": max(1, len(text) // 4)},
+            "usage": {
+                "input_tokens": max(0, in_tok - (usage.cached_tokens if usage else 0)),
+                "cache_read_input_tokens": usage.cached_tokens if usage else 0,
+                "output_tokens": out_tok,
+            },
         }
     if response_endpoint == "responses":
-        return {
+        resp_out: dict[str, Any] = {
             "id": f"resp_{uuid.uuid4().hex[:16]}",
             "object": "response",
             "created_at": now,
@@ -596,6 +841,15 @@ def _format_text_as_protocol_json(protocol: str, *, model: str, text: str, respo
                 }
             ],
         }
+        if usage and not usage.is_empty():
+            resp_out["usage"] = {
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+                "total_tokens": usage.total_tokens,
+                "input_tokens_details": {"cached_tokens": usage.cached_tokens},
+                "output_tokens_details": {"reasoning_tokens": usage.reasoning_tokens},
+            }
+        return resp_out
     return {
         "id": f"chatcmpl-{req_id}",
         "object": "chat.completion",
@@ -608,14 +862,29 @@ def _format_text_as_protocol_json(protocol: str, *, model: str, text: str, respo
                 "finish_reason": "stop",
             }
         ],
-        "usage": {"prompt_tokens": 0, "completion_tokens": max(1, len(text) // 4), "total_tokens": max(1, len(text) // 4)},
+        "usage": {
+            "prompt_tokens": in_tok,
+            "completion_tokens": out_tok,
+            "total_tokens": tot_tok,
+            "prompt_tokens_details": {"cached_tokens": usage.cached_tokens if usage else 0},
+            "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens if usage else 0},
+        },
     }
 
 
-def _format_text_as_protocol_sse(protocol: str, *, model: str, text: str, response_endpoint: str = "chat") -> list[bytes]:
+def _format_text_as_protocol_sse(
+    protocol: str,
+    *,
+    model: str,
+    text: str,
+    response_endpoint: str = "chat",
+    usage: TokenUsage | None = None,
+) -> list[bytes]:
     now = int(time.time())
+    in_tok = usage.input_tokens if usage else 0
+    out_tok = usage.output_tokens if usage else max(1, len(text) // 4)
     if protocol == "gemini":
-        chunk = {
+        chunk: dict[str, Any] = {
             "candidates": [
                 {
                     "content": {"role": "model", "parts": [{"text": text}]},
@@ -625,20 +894,28 @@ def _format_text_as_protocol_sse(protocol: str, *, model: str, text: str, respon
             ],
             "modelVersion": model,
         }
+        if usage and not usage.is_empty():
+            chunk["usageMetadata"] = {
+                "promptTokenCount": usage.input_tokens,
+                "candidatesTokenCount": max(0, usage.output_tokens - usage.reasoning_tokens),
+                "thoughtsTokenCount": usage.reasoning_tokens,
+                "cachedContentTokenCount": usage.cached_tokens,
+                "totalTokenCount": usage.total_tokens,
+            }
         return [f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")]
     if protocol == "anthropic":
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
         events = [
-            ("message_start", {"type": "message_start", "message": {"id": msg_id, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None, "usage": {"input_tokens": 0, "output_tokens": 0}}}),
+            ("message_start", {"type": "message_start", "message": {"id": msg_id, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None, "usage": {"input_tokens": max(0, in_tok - (usage.cached_tokens if usage else 0)), "cache_read_input_tokens": usage.cached_tokens if usage else 0, "output_tokens": 0}}}),
             ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
             ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
             ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": max(1, len(text) // 4)}}),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": out_tok}}),
             ("message_stop", {"type": "message_stop"}),
         ]
         return [f"event: {ev}\ndata: {json.dumps(pl, ensure_ascii=False)}\n\n".encode("utf-8") for ev, pl in events]
     if response_endpoint == "responses":
-        final = _format_text_as_protocol_json("openai", model=model, text=text, response_endpoint="responses")
+        final = _format_text_as_protocol_json("openai", model=model, text=text, response_endpoint="responses", usage=usage)
         return [
             f"event: response.output_text.delta\ndata: {json.dumps({'type': 'response.output_text.delta', 'delta': text}, ensure_ascii=False)}\n\n".encode("utf-8"),
             f"event: response.completed\ndata: {json.dumps({'type': 'response.completed', 'response': final}, ensure_ascii=False)}\n\n".encode("utf-8"),
@@ -646,11 +923,26 @@ def _format_text_as_protocol_sse(protocol: str, *, model: str, text: str, respon
     cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     c1 = {"id": cid, "object": "chat.completion.chunk", "created": now, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]}
     c2 = {"id": cid, "object": "chat.completion.chunk", "created": now, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
-    return [
+    frames = [
         f"data: {json.dumps(c1, ensure_ascii=False)}\n\n".encode("utf-8"),
         f"data: {json.dumps(c2, ensure_ascii=False)}\n\n".encode("utf-8"),
-        b"data: [DONE]\n\n",
     ]
+    if usage and not usage.is_empty():
+        c3 = {
+            "id": cid,
+            "object": "chat.completion.chunk",
+            "created": now,
+            "model": model,
+            "choices": [],
+            "usage": {
+                "prompt_tokens": usage.input_tokens,
+                "completion_tokens": usage.output_tokens,
+                "total_tokens": usage.total_tokens,
+            },
+        }
+        frames.append(f"data: {json.dumps(c3, ensure_ascii=False)}\n\n".encode("utf-8"))
+    frames.append(b"data: [DONE]\n\n")
+    return frames
 
 
 def _format_error_envelope(protocol: str, status: int, message: str) -> dict[str, Any]:
@@ -758,6 +1050,144 @@ def _extract_text_from_upstream_json(kind: str, data: Any) -> str:
     return "\n".join(parts)
 
 
+_ANTHROPIC_BUDGETS = {"low": 1024, "medium": 4096, "high": 10240, "xhigh": 16384, "max": 24576}
+_GEMINI_BUDGETS = {"low": 1024, "medium": 4096, "high": 12288, "xhigh": 24576, "max": 32768}
+_GEMINI_LEVELS = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH", "xhigh": "HIGH", "max": "HIGH"}
+
+
+def _extract_client_explicit_effort(in_protocol: str, in_body: dict[str, Any]) -> tuple[bool, str | None]:
+    """Return (has_explicit_reasoning_param, normalized_effort) from client request."""
+    if not isinstance(in_body, dict):
+        return False, None
+    if in_protocol == "openai":
+        if "reasoning" in in_body and isinstance(in_body["reasoning"], dict):
+            eff = str(in_body["reasoning"].get("effort") or "").strip().lower()
+            return True, eff if eff in ("low", "medium", "high", "xhigh", "max") else None
+        if "reasoning_effort" in in_body and in_body["reasoning_effort"] is not None:
+            eff = str(in_body["reasoning_effort"]).strip().lower()
+            return True, eff if eff in ("low", "medium", "high", "xhigh", "max") else None
+    elif in_protocol == "anthropic":
+        if "thinking" in in_body and isinstance(in_body["thinking"], dict):
+            b = int(in_body["thinking"].get("budget_tokens") or 0)
+            if b >= 16000:
+                return True, "xhigh"
+            if b >= 8000:
+                return True, "high"
+            if b >= 3000:
+                return True, "medium"
+            return True, "low" if b > 0 else None
+        if "output_config" in in_body and isinstance(in_body["output_config"], dict) and "effort" in in_body["output_config"]:
+            eff = str(in_body["output_config"].get("effort") or "").strip().lower()
+            return True, eff if eff in ("low", "medium", "high", "xhigh", "max") else None
+    elif in_protocol == "gemini":
+        gcfg = in_body.get("generationConfig")
+        if isinstance(gcfg, dict) and isinstance(gcfg.get("thinkingConfig"), dict):
+            tc = gcfg["thinkingConfig"]
+            lvl = str(tc.get("thinkingLevel") or "").strip().lower()
+            if lvl in ("low", "medium", "high"):
+                return True, lvl
+            b = int(tc.get("thinkingBudget") or 0)
+            if b >= 20000:
+                return True, "xhigh"
+            if b >= 8000:
+                return True, "high"
+            if b >= 3000:
+                return True, "medium"
+            return True, "low" if b > 0 else None
+    return False, None
+
+
+def _anthropic_has_thinking_conflict(payload: dict[str, Any], budget: int) -> bool:
+    """Strictly respect Anthropic invariants without ever mutating or deleting user-specified params."""
+    if not isinstance(payload, dict):
+        return True
+    temp = payload.get("temperature")
+    if temp is not None:
+        try:
+            if abs(float(temp) - 1.0) > 1e-6:
+                return True
+        except (TypeError, ValueError):
+            return True
+    if payload.get("top_k") is not None:
+        return True
+    tc = payload.get("tool_choice")
+    if isinstance(tc, dict) and str(tc.get("type") or "").lower() in ("tool", "any"):
+        return True
+    msgs = payload.get("messages")
+    if isinstance(msgs, list) and msgs and isinstance(msgs[-1], dict):
+        if str(msgs[-1].get("role") or "").lower() == "assistant":
+            return True  # Assistant prefill is incompatible with extended thinking
+    if "max_tokens" in payload and payload["max_tokens"] is not None:
+        try:
+            if int(payload["max_tokens"]) <= budget:
+                return True  # Never silently inflate client's explicit max_tokens ceiling
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
+def _inject_effort_into_payload(
+    *,
+    target_kind: str,
+    target_endpoint: str,
+    payload: dict[str, Any],
+    model: str,
+    effort: str,
+    is_auto_injected: bool,
+) -> bool:
+    """Safely inject protocol-native reasoning parameter. Returns True if injected."""
+    if not effort or effort == "default":
+        return False
+    if target_kind == "openai_compat":
+        if target_endpoint == "/v1/responses":
+            if "reasoning" in payload:
+                return False
+            payload["reasoning"] = {"effort": effort}
+            return True
+        if "reasoning_effort" in payload:
+            return False
+        mapped = "high" if effort in ("xhigh", "max") else effort
+        if mapped in ("low", "medium", "high"):
+            payload["reasoning_effort"] = mapped
+            return True
+        return False
+
+    if target_kind == "anthropic_compat":
+        if "thinking" in payload or "output_config" in payload:
+            return False
+        budget = _ANTHROPIC_BUDGETS.get(effort)
+        if not budget:
+            return False
+        if is_auto_injected and _anthropic_has_thinking_conflict(payload, budget):
+            return False
+        if "max_tokens" not in payload or payload["max_tokens"] is None:
+            payload["max_tokens"] = max(4096, budget + 4096)
+        elif int(payload["max_tokens"]) <= budget:
+            return False
+        payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        return True
+
+    if target_kind == "gemini_api":
+        gcfg = dict(payload.get("generationConfig") or {}) if isinstance(payload.get("generationConfig"), dict) else {}
+        if "thinkingConfig" in gcfg:
+            return False
+        ver_key, _, _ = parse_model_slug(model)
+        if ver_key[1] >= 3:
+            lvl = _GEMINI_LEVELS.get(effort)
+            if not lvl:
+                return False
+            gcfg["thinkingConfig"] = {"thinkingLevel": lvl}
+        else:
+            budget = _GEMINI_BUDGETS.get(effort)
+            if not budget:
+                return False
+            gcfg["thinkingConfig"] = {"thinkingBudget": budget}
+        payload["generationConfig"] = gcfg
+        return True
+
+    return False
+
+
 def _build_upstream_request(
     *,
     candidate: GatewayCandidate,
@@ -767,8 +1197,11 @@ def _build_upstream_request(
     stream: bool,
     alt_sse: bool = True,
     inbound_headers: dict[str, str] | None = None,
-) -> tuple[str, dict[str, str], dict[str, Any], bool]:
-    """Return (rel_path, headers, payload_dict, is_native_passthrough)."""
+    routing_cfg: dict[str, Any] | None = None,
+    requested_model: str = "",
+    registry: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, str], dict[str, Any], bool, set[str], str]:
+    """Return (rel_path, headers, payload_dict, is_native_passthrough, auto_injected_fields, applied_effort)."""
     p = candidate.provider
     parsed_ep = validate_endpoint(p.base_url, allow_path=True)
     is_local = (parsed_ep.hostname or "").lower() in LOCAL_HOSTS
@@ -780,6 +1213,11 @@ def _build_upstream_request(
     )
     api_key = _resolve_provider_api_key(p)
     headers: dict[str, str] = dict(p.extra_headers or {})
+    rt_cfg = routing_cfg if isinstance(routing_cfg, dict) else default_routing_config()
+    has_client_effort, client_effort = _extract_client_explicit_effort(in_protocol, in_body)
+    auto_injected: set[str] = set()
+    applied_effort = client_effort or ""
+
     if p.kind == "openai_compat":
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -787,49 +1225,126 @@ def _build_upstream_request(
             target_body = dict(in_body)
             target_body["model"] = candidate.model
             if in_endpoint == "responses" and p.wire_api == "responses":
-                return "/v1/responses", headers, target_body, True
-            if in_endpoint == "chat":
-                return "/v1/chat/completions", headers, target_body, True
-        # Cross-protocol translation -> OpenAI Chat Completions
-        sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
-        oai_msgs: list[dict[str, Any]] = []
-        if sys_text:
-            oai_msgs.append({"role": "system", "content": sys_text})
-        oai_msgs.extend(msgs)
-        payload: dict[str, Any] = {"model": candidate.model, "messages": oai_msgs, "stream": False}
-        if "temperature" in in_body:
-            payload["temperature"] = in_body["temperature"]
-        if "max_tokens" in in_body:
-            payload["max_tokens"] = in_body["max_tokens"]
-        return "/v1/chat/completions", headers, payload, False
+                rel_path, payload, is_native = "/v1/responses", target_body, True
+            elif in_endpoint == "chat":
+                rel_path, payload, is_native = "/v1/chat/completions", target_body, True
+            else:
+                sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
+                oai_msgs: list[dict[str, Any]] = ([{"role": "system", "content": sys_text}] if sys_text else []) + msgs
+                payload = {"model": candidate.model, "messages": oai_msgs, "stream": False}
+                if "temperature" in in_body:
+                    payload["temperature"] = in_body["temperature"]
+                if "max_tokens" in in_body:
+                    payload["max_tokens"] = in_body["max_tokens"]
+                rel_path, is_native = "/v1/chat/completions", False
+        else:
+            sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
+            oai_msgs = ([{"role": "system", "content": sys_text}] if sys_text else []) + msgs
+            payload = {"model": candidate.model, "messages": oai_msgs, "stream": False}
+            if "temperature" in in_body:
+                payload["temperature"] = in_body["temperature"]
+            if "max_tokens" in in_body:
+                payload["max_tokens"] = in_body["max_tokens"]
+            rel_path, is_native = "/v1/chat/completions", False
+
+        # Preserve client effort across cross-protocol translation OR auto-inject when omitted
+        if has_client_effort and not is_native and client_effort:
+            _inject_effort_into_payload(
+                target_kind=p.kind,
+                target_endpoint=rel_path,
+                payload=payload,
+                model=candidate.model,
+                effort=client_effort,
+                is_auto_injected=False,
+            )
+        elif (
+            not has_client_effort
+            and candidate.effort
+            and candidate.supports_thinking
+            and (is_virtual_auto_model(requested_model) or bool(rt_cfg.get("gateway_auto_effort", True)))
+            and not is_capability_suppressed(p.id, candidate.model, "thinking", base_url=p.base_url, registry=registry)
+        ):
+            if _inject_effort_into_payload(
+                target_kind=p.kind,
+                target_endpoint=rel_path,
+                payload=payload,
+                model=candidate.model,
+                effort=candidate.effort,
+                is_auto_injected=True,
+            ):
+                auto_injected.add("thinking")
+                applied_effort = candidate.effort
+
+        # Inject stream_options.include_usage on native OpenAI chat streaming for accurate token accounting
+        if (
+            is_native
+            and stream
+            and rel_path == "/v1/chat/completions"
+            and bool(rt_cfg.get("inject_stream_options", True))
+            and not is_capability_suppressed(p.id, candidate.model, "stream_options", base_url=p.base_url, registry=registry)
+        ):
+            existing_so = payload.get("stream_options")
+            if not (isinstance(existing_so, dict) and existing_so.get("include_usage") is True):
+                merged_so = dict(existing_so) if isinstance(existing_so, dict) else {}
+                merged_so["include_usage"] = True
+                payload["stream_options"] = merged_so
+                auto_injected.add("stream_options")
+
+        return rel_path, headers, payload, is_native, auto_injected, applied_effort
 
     if p.kind == "gemini_api":
         if api_key:
             headers["x-goog-api-key"] = api_key
         enc_model = quote(candidate.model, safe="-_.")
         if in_protocol == "gemini":
-            if stream:
-                action = "streamGenerateContent?alt=sse" if alt_sse else "streamGenerateContent"
-            else:
-                action = "generateContent"
-            return f"/v1beta/models/{enc_model}:{action}", headers, dict(in_body), True
-        # Cross-protocol translation -> Gemini generateContent
-        sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
-        contents = [
-            {"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]}
-            for m in msgs
-        ]
-        payload = {"contents": contents}
-        if sys_text:
-            payload["systemInstruction"] = {"parts": [{"text": sys_text}]}
-        gen_cfg: dict[str, Any] = {}
-        if "temperature" in in_body:
-            gen_cfg["temperature"] = in_body["temperature"]
-        if "max_tokens" in in_body:
-            gen_cfg["maxOutputTokens"] = in_body["max_tokens"]
-        if gen_cfg:
-            payload["generationConfig"] = gen_cfg
-        return f"/v1beta/models/{enc_model}:generateContent", headers, payload, False
+            action = ("streamGenerateContent?alt=sse" if alt_sse else "streamGenerateContent") if stream else "generateContent"
+            rel_path, payload, is_native = f"/v1beta/models/{enc_model}:{action}", dict(in_body), True
+        else:
+            sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
+            contents = [
+                {"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]}
+                for m in msgs
+            ]
+            payload = {"contents": contents}
+            if sys_text:
+                payload["systemInstruction"] = {"parts": [{"text": sys_text}]}
+            gen_cfg: dict[str, Any] = {}
+            if "temperature" in in_body:
+                gen_cfg["temperature"] = in_body["temperature"]
+            if "max_tokens" in in_body:
+                gen_cfg["maxOutputTokens"] = in_body["max_tokens"]
+            if gen_cfg:
+                payload["generationConfig"] = gen_cfg
+            rel_path, is_native = f"/v1beta/models/{enc_model}:generateContent", False
+
+        if has_client_effort and not is_native and client_effort:
+            _inject_effort_into_payload(
+                target_kind=p.kind,
+                target_endpoint=rel_path,
+                payload=payload,
+                model=candidate.model,
+                effort=client_effort,
+                is_auto_injected=False,
+            )
+        elif (
+            not has_client_effort
+            and candidate.effort
+            and candidate.supports_thinking
+            and (is_virtual_auto_model(requested_model) or bool(rt_cfg.get("gateway_auto_effort", True)))
+            and not is_capability_suppressed(p.id, candidate.model, "thinking", base_url=p.base_url, registry=registry)
+        ):
+            if _inject_effort_into_payload(
+                target_kind=p.kind,
+                target_endpoint=rel_path,
+                payload=payload,
+                model=candidate.model,
+                effort=candidate.effort,
+                is_auto_injected=True,
+            ):
+                auto_injected.add("thinking")
+                applied_effort = candidate.effort
+
+        return rel_path, headers, payload, is_native, auto_injected, applied_effort
 
     if p.kind == "anthropic_compat":
         if api_key:
@@ -840,19 +1355,49 @@ def _build_upstream_request(
         if in_protocol == "anthropic":
             target_body = dict(in_body)
             target_body["model"] = candidate.model
-            return "/v1/messages", headers, target_body, True
-        sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
-        payload = {
-            "model": candidate.model,
-            "max_tokens": int(in_body.get("max_tokens") or 4096),
-            "messages": msgs,
-            "stream": False,
-        }
-        if sys_text:
-            payload["system"] = sys_text
-        if "temperature" in in_body:
-            payload["temperature"] = in_body["temperature"]
-        return "/v1/messages", headers, payload, False
+            rel_path, payload, is_native = "/v1/messages", target_body, True
+        else:
+            sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
+            payload = {
+                "model": candidate.model,
+                "max_tokens": int(in_body.get("max_tokens") or 4096),
+                "messages": msgs,
+                "stream": False,
+            }
+            if sys_text:
+                payload["system"] = sys_text
+            if "temperature" in in_body:
+                payload["temperature"] = in_body["temperature"]
+            rel_path, is_native = "/v1/messages", False
+
+        if has_client_effort and not is_native and client_effort:
+            _inject_effort_into_payload(
+                target_kind=p.kind,
+                target_endpoint=rel_path,
+                payload=payload,
+                model=candidate.model,
+                effort=client_effort,
+                is_auto_injected=False,
+            )
+        elif (
+            not has_client_effort
+            and candidate.effort
+            and candidate.supports_thinking
+            and (is_virtual_auto_model(requested_model) or bool(rt_cfg.get("gateway_auto_effort", True)))
+            and not is_capability_suppressed(p.id, candidate.model, "thinking", base_url=p.base_url, registry=registry)
+        ):
+            if _inject_effort_into_payload(
+                target_kind=p.kind,
+                target_endpoint=rel_path,
+                payload=payload,
+                model=candidate.model,
+                effort=candidate.effort,
+                is_auto_injected=True,
+            ):
+                auto_injected.add("thinking")
+                applied_effort = candidate.effort
+
+        return rel_path, headers, payload, is_native, auto_injected, applied_effort
 
     raise RuntimeError(f"不支持的 HTTP 渠道类型：{p.kind}")
 
@@ -899,13 +1444,26 @@ class DualAIGatewayServer:
             t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
             t.start()
             self._thread = t
+            self._start_model_sync_loop()
         else:
+            self._start_model_sync_loop()
             try:
                 httpd.serve_forever(poll_interval=0.25)
             except KeyboardInterrupt:
                 pass
             finally:
                 self.stop()
+
+    def _start_model_sync_loop(self) -> None:
+        """Warmup and periodically refresh ~/.dual-ai/models_registry.json in the background."""
+        def _fetch_one(pc: ProviderConfig):
+            adapter = create_adapter(pc)
+            return adapter.check_status()
+
+        try:
+            start_background_refresh_loop(load_config, _fetch_one, stop_event=self._stop_event)
+        except Exception:
+            pass
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -996,8 +1554,24 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
         def _collect_models(self, cfg: dict[str, Any]) -> list[dict[str, Any]]:
             gw_cfg = cfg.get("gateway") or default_gateway_config()
             allow_cli = bool(gw_cfg.get("allow_cli_bridge", True))
+            reg = load_registry()
             items: list[dict[str, Any]] = []
             seen: set[str] = set()
+
+            # Expose adaptive virtual auto-routing models first
+            for vmodel in VIRTUAL_MODEL_PROFILES:
+                seen.add(vmodel)
+                items.append(
+                    {
+                        "id": vmodel,
+                        "object": "model",
+                        "created": int(gw.started_at),
+                        "owned_by": "Dual AI Swarm (Auto)",
+                        "dual_ai_provider": "auto",
+                        "dual_ai_kind": "virtual_auto",
+                    }
+                )
+
             for p in (cfg.get("providers") or []):
                 if not isinstance(p, ProviderConfig) or not p.enabled:
                     continue
@@ -1007,20 +1581,21 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 if not _provider_has_usable_credentials(p):
                     continue
                 models: list[str] = []
-                if p.default_model:
-                    models.append(p.default_model)
-                if p.kind == "antigravity_cli":
-                    models.extend(["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-medium", "claude-sonnet-4-5", "claude-opus-4-6"])
-                elif p.kind == "gemini_cli" and not models:
-                    models.append("gemini-2.5-pro")
-                elif p.kind == "codex_cli" and not models:
-                    models.append("gpt-5.4")
-                elif p.kind == "claude_cli" and not models:
-                    models.append("claude-sonnet-4-5")
-                elif not models:
-                    models.append(p.id)
+                cached = get_cached_provider_models(p.id, registry=reg)
+                if cached:
+                    allowset = set(p.model_allowlist) if p.model_allowlist else None
+                    for cap in cached:
+                        if allowset and cap.slug not in allowset:
+                            continue
+                        models.append(cap.slug)
+                if p.default_model and p.default_model not in models:
+                    models.insert(0, p.default_model)
+                if not models:
+                    fallback = _cli_default_model(p, "", "openai", registry=reg) if is_cli else p.id
+                    if fallback:
+                        models.append(fallback)
                 for mid in models:
-                    if mid in seen:
+                    if not mid or mid in seen:
                         continue
                     seen.add(mid)
                     items.append(
@@ -1211,11 +1786,20 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
         ) -> None:
             gw._inc_requests()
             gw_cfg = cfg.get("gateway") or default_gateway_config()
+            rt_cfg = cfg.get("routing") or default_routing_config()
             auto_reroute = bool(gw_cfg.get("auto_reroute", True))
             timeout_sec = int(gw_cfg.get("timeout_sec") or 180)
             hud_cfg = cfg.get("hud") or {}
+            reg = load_registry()
 
-            candidates = rank_gateway_candidates(protocol=protocol, requested_model=requested_model, cfg=cfg)
+            candidates = rank_gateway_candidates(
+                protocol=protocol,
+                requested_model=requested_model,
+                cfg=cfg,
+                body=body,
+                registry=reg,
+            )
+            est_in_tokens = max(0, len(json.dumps(body, ensure_ascii=False)) // 6)
             run_id = f"gw_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
             client_label = self._detect_client_label(protocol)
             brief = _extract_brief_from_body(protocol, body, requested_model)
@@ -1312,15 +1896,19 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
 
             for idx, cand in enumerate(candidates[:max_attempts]):
                 t0 = time.monotonic()
+                has_client_eff, client_eff = _extract_client_explicit_effort(protocol, body)
+                effective_effort = client_eff or (cand.effort if (is_virtual_auto_model(requested_model) or bool(rt_cfg.get("gateway_auto_effort", True))) else "")
                 bus.emit(
                     "worker.started",
                     phase="route" if idx == 0 else "review",
                     node=cand.node_id,
                     model=cand.model,
+                    effort=effective_effort,
                     summary=f"{'改道重试' if idx > 0 else '正在转发'}：{cand.display_name} · {cand.model}",
                     payload={
                         "provider_id": cand.provider.id,
                         "provider_label": cand.display_name,
+                        "complexity_score": cand.complexity_score,
                         "reason": cand.reason if idx == 0 else f"自动改道第 {idx + 1} 顺位 · {cand.reason}",
                         "reason_i18n": (
                             cand.reason_i18n
@@ -1342,11 +1930,37 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         sys_text, msgs = _body_to_canonical_messages(protocol, body)
                         prompt = _canonical_to_prompt(sys_text, msgs)
                         adapter = create_adapter(cand.provider)
-                        actual_model, reply_text = adapter.invoke(prompt, model=cand.model, timeout_sec=timeout_sec)
+                        hints: dict[str, Any] = {}
+                        if cand.effort_model_map:
+                            hints["effort_model_map"] = cand.effort_model_map
+                        if cand.cli_capabilities:
+                            hints["cli_capabilities"] = cand.cli_capabilities
+                        if hasattr(adapter, "invoke_with_usage"):
+                            inv_res = adapter.invoke_with_usage(
+                                prompt,
+                                model=cand.model,
+                                effort=effective_effort or None,
+                                timeout_sec=timeout_sec,
+                                capability_hints=hints,
+                            )
+                        else:
+                            m_out, txt_out = adapter.invoke(prompt, model=cand.model, timeout_sec=timeout_sec)
+                            inv_res = InvokeResult(model=m_out, text=txt_out, usage=None)
                         dur_ms = int((time.monotonic() - t0) * 1000)
-                        used_model = actual_model or cand.model
+                        used_model = inv_res.model or cand.model
+                        reply_text = inv_res.text
+                        cli_usage = inv_res.usage
+                        if cli_usage is None and reply_text:
+                            cli_usage = TokenUsage(
+                                input_tokens=max(1, len(prompt) // 4),
+                                output_tokens=max(1, len(reply_text) // 4),
+                                estimated=True,
+                                source="cli_est",
+                            )
+                        if cli_usage and not cli_usage.is_empty():
+                            record_usage(provider_id=cand.provider.id, model=used_model, usage=cli_usage, source="gateway")
                         if stream:
-                            chunks = _format_text_as_protocol_sse(protocol, model=used_model, text=reply_text, response_endpoint=endpoint)
+                            chunks = _format_text_as_protocol_sse(protocol, model=used_model, text=reply_text, response_endpoint=endpoint, usage=cli_usage)
                             response_started = True
                             self.send_response(200)
                             self._send_cors_headers()
@@ -1358,27 +1972,32 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 self.wfile.write(ch)
                                 self.wfile.flush()
                         else:
-                            resp_obj = _format_text_as_protocol_json(protocol, model=used_model, text=reply_text, response_endpoint=endpoint)
+                            resp_obj = _format_text_as_protocol_json(protocol, model=used_model, text=reply_text, response_endpoint=endpoint, usage=cli_usage)
                             response_started = True
                             self._send_json(200, resp_obj)
+                        ev_done_payload: dict[str, Any] = {
+                            "duration_ms": dur_ms,
+                            "response": reply_text[:1200],
+                            "status_code": 200,
+                            "i18n": {"key": "gw.worker_done", "provider": cand.display_name, "model": used_model, "ms": dur_ms},
+                        }
+                        if cli_usage and not cli_usage.is_empty():
+                            ev_done_payload["usage"] = cli_usage.to_dict()
                         bus.emit(
                             "worker.completed",
                             phase="verify",
                             node=cand.node_id,
                             model=used_model,
+                            effort=effective_effort,
                             summary=f"{cand.display_name} · {used_model} 已响应（{dur_ms}ms）",
-                            payload={
-                                "duration_ms": dur_ms,
-                                "response": reply_text[:1200],
-                                "status_code": 200,
-                                "i18n": {"key": "gw.worker_done", "provider": cand.display_name, "model": used_model, "ms": dur_ms},
-                            },
+                            payload=ev_done_payload,
                         )
                         bus.emit(
                             "run.completed",
                             phase="verify",
                             node="hub",
                             model=used_model,
+                            effort=effective_effort,
                             summary=f"网关转发完成：{cand.display_name} · {used_model}",
                             payload={"i18n": {"key": "gw.done", "provider": cand.display_name, "model": used_model}},
                         )
@@ -1428,8 +2047,9 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 conn: http.client.HTTPConnection | None = None
                 up_resp: http.client.HTTPResponse | None = None
                 response_started = False
+                sse_tap: BoundedSSETap | None = None
                 try:
-                    rel_path, up_headers, up_payload, is_native = _build_upstream_request(
+                    rel_path, up_headers, up_payload, is_native, auto_injected, applied_effort = _build_upstream_request(
                         candidate=cand,
                         in_protocol=protocol,
                         in_endpoint=endpoint,
@@ -1437,6 +2057,9 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         stream=stream,
                         alt_sse=alt_sse,
                         inbound_headers=inbound_headers,
+                        routing_cfg=rt_cfg,
+                        requested_model=requested_model,
+                        registry=reg,
                     )
                     body_bytes = json.dumps(up_payload, ensure_ascii=False).encode("utf-8")
                     conn, up_resp = _open_upstream_http(
@@ -1448,9 +2071,63 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                     )
                     status = int(up_resp.status)
 
+                    # Pre-header-commit single retry if upstream 400 explicitly rejects an auto-injected field
+                    if status == 400 and auto_injected:
+                        raw_err_400 = up_resp.read(4096).decode("utf-8", errors="replace")
+                        try:
+                            err_json_400 = json.loads(raw_err_400) if raw_err_400.strip() else None
+                        except ValueError:
+                            err_json_400 = None
+                        stripped_any = False
+                        if "stream_options" in auto_injected and is_param_rejection_400(
+                            400, err_json_400, raw_err_400, ("stream_options", "include_usage")
+                        ):
+                            up_payload.pop("stream_options", None)
+                            auto_injected.discard("stream_options")
+                            record_negative_capability(cand.provider.id, cand.model, "stream_options", base_url=cand.provider.base_url)
+                            stripped_any = True
+                        if "thinking" in auto_injected and is_param_rejection_400(
+                            400,
+                            err_json_400,
+                            raw_err_400,
+                            ("reasoning", "reasoning_effort", "thinking", "thinkingConfig", "thinkingLevel", "thinkingBudget", "budget_tokens"),
+                        ):
+                            up_payload.pop("reasoning", None)
+                            up_payload.pop("reasoning_effort", None)
+                            up_payload.pop("thinking", None)
+                            if isinstance(up_payload.get("generationConfig"), dict):
+                                up_payload["generationConfig"].pop("thinkingConfig", None)
+                                if not up_payload["generationConfig"]:
+                                    up_payload.pop("generationConfig", None)
+                            auto_injected.discard("thinking")
+                            applied_effort = ""
+                            record_negative_capability(cand.provider.id, cand.model, "thinking", base_url=cand.provider.base_url)
+                            stripped_any = True
+                        if stripped_any:
+                            try:
+                                up_resp.close()
+                                conn.close()
+                            except Exception:
+                                pass
+                            body_bytes = json.dumps(up_payload, ensure_ascii=False).encode("utf-8")
+                            conn, up_resp = _open_upstream_http(
+                                cand.provider.base_url,
+                                rel_path,
+                                headers=up_headers,
+                                body_bytes=body_bytes,
+                                timeout_sec=timeout_sec,
+                            )
+                            status = int(up_resp.status)
+
                     if 200 <= status < 300:
                         if is_native and stream:
                             ct = up_resp.getheader("Content-Type") or "text/event-stream; charset=utf-8"
+                            tap_proto = (
+                                "anthropic"
+                                if cand.provider.kind == "anthropic_compat"
+                                else ("gemini" if cand.provider.kind == "gemini_api" else "openai")
+                            )
+                            sse_tap = BoundedSSETap(tap_proto)
                             response_started = True
                             self.send_response(status)
                             self._send_cors_headers()
@@ -1465,27 +2142,36 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 if not chunk:
                                     break
                                 total_bytes += len(chunk)
+                                sse_tap.feed(chunk)
                                 self.wfile.write(chunk)
                                 self.wfile.flush()
                             dur_ms = int((time.monotonic() - t0) * 1000)
+                            stream_usage = sse_tap.finalize(fallback_input_tokens=est_in_tokens)
+                            if stream_usage and not stream_usage.is_empty():
+                                record_usage(provider_id=cand.provider.id, model=cand.model, usage=stream_usage, source="gateway")
+                            ev_stream_payload: dict[str, Any] = {
+                                "duration_ms": dur_ms,
+                                "status_code": status,
+                                "bytes": total_bytes,
+                                "i18n": {"key": "gw.stream_done", "provider": cand.display_name, "ms": dur_ms, "bytes": total_bytes},
+                            }
+                            if stream_usage and not stream_usage.is_empty():
+                                ev_stream_payload["usage"] = stream_usage.to_dict()
                             bus.emit(
                                 "worker.completed",
                                 phase="verify",
                                 node=cand.node_id,
                                 model=cand.model,
+                                effort=applied_effort,
                                 summary=f"{cand.display_name} 流式透传完成（{dur_ms}ms · {total_bytes}B）",
-                                payload={
-                                    "duration_ms": dur_ms,
-                                    "status_code": status,
-                                    "bytes": total_bytes,
-                                    "i18n": {"key": "gw.stream_done", "provider": cand.display_name, "ms": dur_ms, "bytes": total_bytes},
-                                },
+                                payload=ev_stream_payload,
                             )
                             bus.emit(
                                 "run.completed",
                                 phase="verify",
                                 node="hub",
                                 model=cand.model,
+                                effort=applied_effort,
                                 summary=f"网关流式响应完成：{cand.display_name} · {cand.model}",
                                 payload={"i18n": {"key": "gw.done", "provider": cand.display_name, "model": cand.model}},
                             )
@@ -1493,8 +2179,24 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
 
                         raw_up = up_resp.read(_MAX_REQUEST_BYTES)
                         dur_ms = int((time.monotonic() - t0) * 1000)
+                        up_proto = (
+                            "anthropic"
+                            if cand.provider.kind == "anthropic_compat"
+                            else ("gemini" if cand.provider.kind == "gemini_api" else "openai")
+                        )
+                        up_json_parsed: Any = None
+                        try:
+                            up_json_parsed = json.loads(raw_up.decode("utf-8", errors="replace"))
+                        except Exception:
+                            up_json_parsed = None
+                        http_usage = extract_usage_from_json(up_json_parsed, up_proto)
                         if is_native:
                             ct = up_resp.getheader("Content-Type") or "application/json; charset=utf-8"
+                            preview = _extract_text_from_upstream_json(cand.provider.kind, up_json_parsed)[:1000] if isinstance(up_json_parsed, dict) else ""
+                            if http_usage is None and preview:
+                                http_usage = TokenUsage(input_tokens=est_in_tokens, output_tokens=max(1, len(raw_up) // 6), estimated=True, source=f"{up_proto}_est")
+                            if http_usage and not http_usage.is_empty():
+                                record_usage(provider_id=cand.provider.id, model=cand.model, usage=http_usage, source="gateway")
                             response_started = True
                             self.send_response(status)
                             self._send_cors_headers()
@@ -1503,17 +2205,15 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             self.send_header("Cache-Control", "no-store")
                             self.end_headers()
                             self.wfile.write(raw_up)
-                            preview = ""
-                            try:
-                                preview = _extract_text_from_upstream_json(cand.provider.kind, json.loads(raw_up.decode("utf-8", errors="replace")))[:1000]
-                            except Exception:
-                                pass
                         else:
-                            up_json = json.loads(raw_up.decode("utf-8", errors="replace"))
-                            reply_text = _extract_text_from_upstream_json(cand.provider.kind, up_json)
+                            reply_text = _extract_text_from_upstream_json(cand.provider.kind, up_json_parsed)
                             preview = reply_text[:1000]
+                            if http_usage is None and reply_text:
+                                http_usage = TokenUsage(input_tokens=est_in_tokens, output_tokens=max(1, len(reply_text) // 4), estimated=True, source=f"{up_proto}_est")
+                            if http_usage and not http_usage.is_empty():
+                                record_usage(provider_id=cand.provider.id, model=cand.model, usage=http_usage, source="gateway")
                             if stream:
-                                chunks = _format_text_as_protocol_sse(protocol, model=cand.model, text=reply_text, response_endpoint=endpoint)
+                                chunks = _format_text_as_protocol_sse(protocol, model=cand.model, text=reply_text, response_endpoint=endpoint, usage=http_usage)
                                 response_started = True
                                 self.send_response(200)
                                 self._send_cors_headers()
@@ -1525,28 +2225,33 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                     self.wfile.write(ch)
                                     self.wfile.flush()
                             else:
-                                translated = _format_text_as_protocol_json(protocol, model=cand.model, text=reply_text, response_endpoint=endpoint)
+                                translated = _format_text_as_protocol_json(protocol, model=cand.model, text=reply_text, response_endpoint=endpoint, usage=http_usage)
                                 response_started = True
                                 self._send_json(200, translated)
 
+                        ev_http_payload: dict[str, Any] = {
+                            "duration_ms": dur_ms,
+                            "status_code": status,
+                            "response": preview,
+                            "i18n": {"key": "gw.worker_done", "provider": cand.display_name, "model": cand.model, "ms": dur_ms},
+                        }
+                        if http_usage and not http_usage.is_empty():
+                            ev_http_payload["usage"] = http_usage.to_dict()
                         bus.emit(
                             "worker.completed",
                             phase="verify",
                             node=cand.node_id,
                             model=cand.model,
+                            effort=applied_effort,
                             summary=f"{cand.display_name} · {cand.model} 响应成功（HTTP {status} · {dur_ms}ms）",
-                            payload={
-                                "duration_ms": dur_ms,
-                                "status_code": status,
-                                "response": preview,
-                                "i18n": {"key": "gw.worker_done", "provider": cand.display_name, "model": cand.model, "ms": dur_ms},
-                            },
+                            payload=ev_http_payload,
                         )
                         bus.emit(
                             "run.completed",
                             phase="verify",
                             node="hub",
                             model=cand.model,
+                            effort=applied_effort,
                             summary=f"网关转发完成：{cand.display_name} · {cand.model}",
                             payload={"i18n": {"key": "gw.done", "provider": cand.display_name, "model": cand.model}},
                         )
@@ -1576,7 +2281,11 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         break
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as io_exc:
                     if response_started:
-                        # Client disconnected mid-stream: immediately terminate upstream connection to stop billing & never reroute!
+                        # Client disconnected mid-stream: immediately terminate upstream connection & record partial usage!
+                        if sse_tap is not None:
+                            partial_usage = sse_tap.finalize(fallback_input_tokens=est_in_tokens)
+                            if partial_usage and not partial_usage.is_empty():
+                                record_usage(provider_id=cand.provider.id, model=cand.model, usage=partial_usage, source="gateway")
                         if up_resp is not None:
                             try:
                                 up_resp.close()
@@ -1758,14 +2467,21 @@ def get_gateway_runtime_status(
     *,
     cfg: dict[str, Any] | None = None,
     health: dict[str, Any] | None = None,
+    probe_live: bool = True,
 ) -> dict[str, Any]:
-    """Return unified runtime state (gateway + everyday chat hooks) for MCP App, Desktop, and Web HUD."""
+    """Return unified runtime state (gateway + everyday chat hooks + routing/registry) for all UIs."""
     conf = cfg if cfg is not None else load_config()
     gw_cfg = dict(conf.get("gateway") or default_gateway_config())
     sync_cfg = dict(conf.get("sync") or default_sync_config())
+    routing_cfg = dict(conf.get("routing") or default_routing_config())
     host = str(gw_cfg.get("host") or "127.0.0.1")
     port = int(gw_cfg.get("port") or DEFAULT_GATEWAY_PORT)
-    live_health = health if health is not None else probe_gateway_health(host, port, timeout_sec=0.18)
+    if health is not None:
+        live_health = health
+    elif probe_live:
+        live_health = probe_gateway_health(host, port, timeout_sec=0.18)
+    else:
+        live_health = None
     running = live_health is not None
     active_port = int((live_health or {}).get("port") or port)
     active_host = str((live_health or {}).get("host") or host)
@@ -1794,12 +2510,14 @@ def get_gateway_runtime_status(
             },
         },
         "sync": sync_cfg,
+        "routing": routing_cfg,
+        "registry": build_registry_summary(conf),
         "hooks_installed": is_antigravity_hooks_installed(),
     }
 
 
 def apply_runtime_settings(payload: dict[str, Any]) -> dict[str, Any]:
-    """Persist gateway & hook-sync preferences and apply live gateway start/stop/restart."""
+    """Persist gateway, sync & routing preferences and apply gateway lifecycle changes only when needed."""
     if not isinstance(payload, dict):
         raise ValueError("设置参数必须是 JSON 对象。")
     prev_cfg = load_config()
@@ -1808,7 +2526,8 @@ def apply_runtime_settings(payload: dict[str, Any]) -> dict[str, Any]:
 
     gw_patch = payload.get("gateway") if isinstance(payload.get("gateway"), dict) else None
     sync_patch = payload.get("sync") if isinstance(payload.get("sync"), dict) else None
-    saved = update_runtime_config(gateway_patch=gw_patch, sync_patch=sync_patch)
+    routing_patch = payload.get("routing") if isinstance(payload.get("routing"), dict) else None
+    saved = update_runtime_config(gateway_patch=gw_patch, sync_patch=sync_patch, routing_patch=routing_patch)
 
     new_gw = saved["gateway"]
     new_enabled = bool(new_gw.get("enabled", True))
@@ -1817,14 +2536,15 @@ def apply_runtime_settings(payload: dict[str, Any]) -> dict[str, Any]:
         generate_gateway_auth_token()
 
     err_msg = ""
-    if not new_enabled:
-        stop_gateway_daemon()
-    else:
-        if new_port != old_port:
+    if gw_patch is not None:
+        if not new_enabled:
             stop_gateway_daemon()
-        rt = ensure_gateway_running(force=True)
-        if rt.get("error"):
-            err_msg = str(rt["error"])
+        else:
+            if new_port != old_port:
+                stop_gateway_daemon()
+            rt = ensure_gateway_running(force=True)
+            if rt.get("error"):
+                err_msg = str(rt["error"])
 
     runtime = get_gateway_runtime_status()
     out: dict[str, Any] = {"ok": not bool(err_msg), "runtime": runtime, "revision": saved["revision"]}

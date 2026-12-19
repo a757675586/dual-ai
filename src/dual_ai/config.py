@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import threading
 import time
 from typing import Any, Iterator
 
@@ -67,14 +68,40 @@ def get_hook_sessions_path() -> Path:
     return get_dual_ai_home() / "events" / "hook_sessions.json"
 
 
+def get_model_registry_path() -> Path:
+    return get_dual_ai_home() / "models_registry.json"
+
+
+def get_usage_db_path() -> Path:
+    return get_dual_ai_home() / "usage_stats.sqlite3"
+
+
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _thread_lock_for_path(lock_path: Path) -> threading.Lock:
+    key = str(lock_path.resolve()).lower()
+    with _PROCESS_LOCKS_GUARD:
+        lk = _PROCESS_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _PROCESS_LOCKS[key] = lk
+        return lk
+
+
 @contextmanager
 def cross_process_lock(lock_path: Path, *, timeout_sec: float = 5.0) -> Iterator[None]:
-    """Acquire an advisory cross-process file lock with bounded wait and cleanup."""
+    """Acquire an in-process thread mutex + advisory cross-process file lock with bounded wait."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("a+b")
-    locked = False
+    tlock = _thread_lock_for_path(lock_path)
     deadline = time.monotonic() + timeout_sec
+    if not tlock.acquire(timeout=max(0.05, timeout_sec)):
+        raise TimeoutError(f"获取进程内锁超时：{lock_path.name}")
+    fh = None
+    locked = False
     try:
+        fh = lock_path.open("a+b")
         while True:
             try:
                 if sys.platform == "win32":
@@ -87,10 +114,10 @@ def cross_process_lock(lock_path: Path, *, timeout_sec: float = 5.0) -> Iterator
             except OSError:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"获取文件锁超时：{lock_path.name}") from None
-                time.sleep(0.02)
+                time.sleep(0.015)
         yield
     finally:
-        if locked:
+        if locked and fh is not None:
             try:
                 if sys.platform == "win32":
                     fh.seek(0)
@@ -99,10 +126,12 @@ def cross_process_lock(lock_path: Path, *, timeout_sec: float = 5.0) -> Iterator
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
-        try:
-            fh.close()
-        except OSError:
-            pass
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        tlock.release()
 
 
 def parse_toml_minimal(text: str) -> dict[str, Any]:
@@ -206,6 +235,18 @@ def default_sync_config() -> dict[str, Any]:
     }
 
 
+def default_routing_config() -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "policy": "balanced",  # eco | balanced | quality
+        "pool_mode": "unified",  # unified | subscription_first | subscription_only
+        "low_quota_threshold_pct": 15,  # 5..50
+        "auto_refresh_hours": 6,  # 0 (manual only) .. 168
+        "gateway_auto_effort": True,  # auto-inject effort on gateway requests when client omits reasoning params
+        "inject_stream_options": True,  # inject stream_options.include_usage on OpenAI chat streaming
+    }
+
+
 def _sanitize_gateway_config(raw: Any) -> dict[str, Any]:
     gw = default_gateway_config()
     if isinstance(raw, dict):
@@ -245,6 +286,36 @@ def _sanitize_sync_config(raw: Any) -> dict[str, Any]:
             if key in raw:
                 sync[key] = bool(raw[key])
     return sync
+
+
+def _sanitize_routing_config(raw: Any) -> dict[str, Any]:
+    rt = default_routing_config()
+    if isinstance(raw, dict):
+        if "enabled" in raw:
+            rt["enabled"] = bool(raw["enabled"])
+        policy = str(raw.get("policy") or rt["policy"]).strip().lower()
+        if policy in ("eco", "balanced", "quality"):
+            rt["policy"] = policy
+        pool_mode = str(raw.get("pool_mode") or rt["pool_mode"]).strip().lower()
+        if pool_mode in ("unified", "subscription_first", "subscription_only"):
+            rt["pool_mode"] = pool_mode
+        if "low_quota_threshold_pct" in raw:
+            try:
+                pct = int(raw["low_quota_threshold_pct"])
+                rt["low_quota_threshold_pct"] = max(5, min(50, pct))
+            except (TypeError, ValueError):
+                pass
+        if "auto_refresh_hours" in raw:
+            try:
+                hrs = int(raw["auto_refresh_hours"])
+                rt["auto_refresh_hours"] = max(0, min(168, hrs))
+            except (TypeError, ValueError):
+                pass
+        if "gateway_auto_effort" in raw:
+            rt["gateway_auto_effort"] = bool(raw["gateway_auto_effort"])
+        if "inject_stream_options" in raw:
+            rt["inject_stream_options"] = bool(raw["inject_stream_options"])
+    return rt
 
 
 def auto_detect_providers() -> list[ProviderConfig]:
@@ -354,6 +425,7 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
     hud = default_hud_config()
     gateway = default_gateway_config()
     sync = default_sync_config()
+    routing = default_routing_config()
     if path.is_file():
         try:
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -366,6 +438,7 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
                 "hud": hud,
                 "gateway": gateway,
                 "sync": sync,
+                "routing": routing,
                 "providers": auto_detect_providers(),
                 "dismissed_providers": [],
                 "source": "corrupted",
@@ -376,6 +449,7 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
             hud.update({k: v for k, v in (raw.get("hud") or {}).items() if k in hud})
             gateway = _sanitize_gateway_config(raw.get("gateway"))
             sync = _sanitize_sync_config(raw.get("sync"))
+            routing = _sanitize_routing_config(raw.get("routing"))
             has_providers_key = "providers" in raw and isinstance(raw.get("providers"), list)
             raw_providers = raw.get("providers")
             if has_providers_key:
@@ -400,6 +474,7 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
                 "hud": hud,
                 "gateway": gateway,
                 "sync": sync,
+                "routing": routing,
                 "providers": providers,
                 "dismissed_providers": dismissed,
                 "source": str(path),
@@ -414,6 +489,7 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
             "hud": hud,
             "gateway": gateway,
             "sync": sync,
+            "routing": routing,
             "providers": auto_detect_providers(),
             "dismissed_providers": [],
             "source": "corrupted",
@@ -429,6 +505,7 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
         "hud": hud,
         "gateway": gateway,
         "sync": sync,
+        "routing": routing,
         "providers": auto_detect_providers(),
         "dismissed_providers": [],
         "source": "auto_detected",
@@ -451,6 +528,7 @@ def save_config(cfg: dict[str, Any], config_path: Path | None = None, *, force: 
         "hud": cfg.get("hud") or default_hud_config(),
         "gateway": _sanitize_gateway_config(cfg.get("gateway")),
         "sync": _sanitize_sync_config(cfg.get("sync")),
+        "routing": _sanitize_routing_config(cfg.get("routing")),
         "dismissed_providers": list(dict.fromkeys(str(x) for x in (cfg.get("dismissed_providers") or []) if str(x).strip())),
         "providers": [
             p.to_dict() if isinstance(p, ProviderConfig) else dict(p)
@@ -459,7 +537,21 @@ def save_config(cfg: dict[str, Any], config_path: Path | None = None, *, force: 
     }
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp_path.write_text(json.dumps(serialized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp_path.replace(path)
+    last_exc: OSError | None = None
+    for attempt in range(6):
+        try:
+            tmp_path.replace(path)
+            last_exc = None
+            break
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.01 * (attempt + 1))
+    if last_exc is not None:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise last_exc
     cfg["revision"] = next_rev
     return path
 
@@ -468,9 +560,10 @@ def update_runtime_config(
     *,
     gateway_patch: dict[str, Any] | None = None,
     sync_patch: dict[str, Any] | None = None,
+    routing_patch: dict[str, Any] | None = None,
     config_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Transactionally merge gateway & sync preferences into config.json under cross-process lock."""
+    """Transactionally merge gateway, sync & routing preferences into config.json under cross-process lock."""
     path = config_path or get_config_path()
     lock_path = path.parent / "config.lock"
     with cross_process_lock(lock_path):
@@ -485,10 +578,15 @@ def update_runtime_config(
             merged_sync = dict(cfg.get("sync") or default_sync_config())
             merged_sync.update(sync_patch)
             cfg["sync"] = _sanitize_sync_config(merged_sync)
+        if isinstance(routing_patch, dict):
+            merged_rt = dict(cfg.get("routing") or default_routing_config())
+            merged_rt.update(routing_patch)
+            cfg["routing"] = _sanitize_routing_config(merged_rt)
         save_config(cfg, path)
         return {
             "gateway": dict(cfg["gateway"]),
             "sync": dict(cfg["sync"]),
+            "routing": dict(cfg["routing"]),
             "revision": int(cfg.get("revision") or 0),
         }
 
@@ -587,5 +685,6 @@ def build_config_from_preset(
         "hud": hud,
         "gateway": default_gateway_config(),
         "sync": default_sync_config(),
+        "routing": default_routing_config(),
         "providers": providers,
     }

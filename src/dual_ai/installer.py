@@ -60,7 +60,8 @@ def _render_skill_md(host: str, router_rel_expr: str) -> str:
         extra_mcp_note = (
             "\n### MCP 实时星图联动（Dual AI Swarm 面板 · 强制首帧点亮）\n"
             "- **首帧立即点亮**：只要用户通过 `/dual-ai` 发起任何任务，必须在第一轮工具调用中并行执行 `dual_ai_emit_event(action=\"start\", brief=..., leader=\"antigravity\", node=\"gemini-neon\", summary=...)`（耗时 <5ms），让右侧星图与桌面悬浮窗立即脱离旧的 DONE 记录并进入 `01 拆解 PLAN`。\n"
-            "- **阶段实时推进**：进入路由/复核/验证阶段时调用 `dual_ai_emit_event(action=\"phase\"|\"worker_start\"|\"worker_done\", run_id=..., phase=..., summary=...)`；若调用外部模型（`dual_ai_consult` / `dual_ai_debate` / `dual_ai_swarm`），将同一 `run_id` 传入以串联到同一条星图时间线。\n"
+            "- **强制异构跨家族协作（严禁仅发星图事件或同家族闭环）**：只要用户显式触发 `/dual-ai` 或 `/dual` 且不是纯状态查询，负责人必须真正调用外部异构模型（`dual_ai_consult` / `dual_ai_debate` / `dual_ai_swarm`，务必传入 `--current` 与同一 `run_id`）参与方案评审、实现核查或安全终审——例如 Antigravity (Gemini) 主持时，优先联动 **Codex**（工程实现/协议调试）与 **Claude Opus/Sonnet**（深度审查/文案体验），交付时如实列出每位外部协作者的真实贡献或不可用原因。\n"
+            "- **阶段实时推进**：进入路由/复核/验证阶段时调用 `dual_ai_emit_event(action=\"phase\"|\"worker_start\"|\"worker_done\", run_id=..., phase=..., summary=...)`；调用外部模型时传入同一 `run_id` 串联到同一条星图时间线。\n"
             "- **收尾交付**：所有实现与验证完成后，调用 `dual_ai_emit_event(action=\"complete\", run_id=..., summary=...)` 使星图收束为 `DONE`。\n"
             "- 如需打开或聚焦面板，可调用 `dual_ai_open_swarm`。\n"
         )

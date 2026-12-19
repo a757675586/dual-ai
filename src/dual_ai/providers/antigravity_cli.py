@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from dual_ai.config import detect_cli_binary
-from dual_ai.discovery import parse_antigravity_models
+from dual_ai.discovery import clamp_effort, parse_antigravity_models
 from dual_ai.providers.base import (
     ProviderAdapter,
     ProviderUnavailable,
@@ -14,7 +14,8 @@ from dual_ai.providers.base import (
     effort_timeout,
     run_isolated_cli,
 )
-from dual_ai.types import ProviderConfig, ProviderStatus
+from dual_ai.sse_tap import extract_usage_from_json
+from dual_ai.types import InvokeResult, ProviderConfig, ProviderStatus
 
 
 AGY_STRICT_SETTINGS: dict[str, Any] = {
@@ -115,21 +116,31 @@ class AntigravityCLIAdapter(ProviderAdapter):
                 notices=[str(exc)],
             )
 
-    def invoke(
+    def invoke_with_usage(
         self,
         prompt: str,
         *,
         model: str,
         effort: str | None = None,
         timeout_sec: int | None = None,
-    ) -> tuple[str, str]:
+        capability_hints: dict[str, Any] | None = None,
+    ) -> InvokeResult:
         binary = self._binary()
+        hints = capability_hints or {}
+        resolved_model = model
+        effort_map = hints.get("effort_model_map")
+        if effort and effort != "default" and isinstance(effort_map, dict) and effort_map:
+            chosen_eff, _ = clamp_effort(effort, list(effort_map.keys()))
+            mapped = effort_map.get(chosen_eff)
+            if isinstance(mapped, str) and mapped.strip():
+                resolved_model = mapped.strip()
+
         effective_timeout = timeout_sec or effort_timeout(effort, self.config.timeout_sec)
         print_timeout = f"{max(180, effective_timeout - 20)}s"
         cmd = [
             binary,
             "--model",
-            model,
+            resolved_model,
             "--disable-slash-commands",
             "--sandbox",
             "--input-format",
@@ -145,6 +156,7 @@ class AntigravityCLIAdapter(ProviderAdapter):
         res = run_isolated_cli(cmd, payload, timeout_sec=effective_timeout)
         actual: str | None = None
         result: dict[str, Any] = {}
+        usage = None
         for line in res.stdout.splitlines():
             if not line.strip():
                 continue
@@ -156,9 +168,25 @@ class AntigravityCLIAdapter(ProviderAdapter):
                 actual = (ev.get("init") or {}).get("model")
             elif ev.get("event") == "result":
                 result = ev.get("result") or {}
+                parsed_u = extract_usage_from_json(result, "antigravity_cli") or extract_usage_from_json(
+                    ev, "antigravity_cli"
+                )
+                if parsed_u is not None:
+                    usage = parsed_u
         reply = str(result.get("response") or "").strip()
         if res.returncode != 0 or result.get("status") != "SUCCESS" or not reply:
             classify_error(res.stderr + " " + str(result.get("error") or ""), "Antigravity")
-        if actual != model:
-            raise RuntimeError(f"返回的 Antigravity 型号 ({actual}) 与请求 ({model}) 不一致，未采纳响应。")
-        return actual, reply
+        if actual != resolved_model:
+            raise RuntimeError(f"返回的 Antigravity 型号 ({actual}) 与请求 ({resolved_model}) 不一致，未采纳响应。")
+        return InvokeResult(model=actual, text=reply, usage=usage)
+
+    def invoke(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        effort: str | None = None,
+        timeout_sec: int | None = None,
+    ) -> tuple[str, str]:
+        res = self.invoke_with_usage(prompt, model=model, effort=effort, timeout_sec=timeout_sec)
+        return res.model, res.text

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -101,36 +102,79 @@ def redact_secrets(text: str) -> str:
     return cleaned
 
 
-def redact_obj(obj: Any) -> Any:
-    """Recursively redact secrets inside JSON-serializable payloads."""
+_SAFE_META_KEYS = frozenset({
+    "api_key_env",
+    "secret_ref",
+    "key_hint",
+    "key_source",
+    "has_key",
+    "has_auth_token",
+})
+
+_NUMERIC_USAGE_TOKEN_KEYS = frozenset({
+    "token_count",
+    "input_tokens",
+    "output_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "max_tokens",
+    "reasoning_tokens",
+    "cached_tokens",
+    "cached_input_tokens",
+    "cache_read_tokens",
+    "cache_read_input_tokens",
+    "cache_write_tokens",
+    "cache_creation_input_tokens",
+    "thoughts_token_count",
+    "tokens_per_sec",
+    "today_tokens",
+    "week_tokens",
+    "all_time_tokens",
+    "today_input",
+    "today_output",
+    "today_reasoning",
+    "today_cached",
+    "estimated_input_tokens",
+})
+
+
+def redact_obj(obj: Any, *, _depth: int = 0) -> Any:
+    """Recursively redact secrets inside JSON-serializable payloads with strict numeric whitelist."""
+    if _depth > 24:
+        return "[REDACTED:MAX_DEPTH]"
     if isinstance(obj, str):
         return redact_secrets(obj)
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return "[REDACTED:BYTES]"
     if isinstance(obj, list):
-        return [redact_obj(item) for item in obj]
-    if isinstance(obj, tuple):
-        return [redact_obj(item) for item in obj]
+        return [redact_obj(item, _depth=_depth + 1) for item in obj]
+    if isinstance(obj, (tuple, set, frozenset)):
+        return [redact_obj(item, _depth=_depth + 1) for item in obj]
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            key_low = str(k).lower()
-            if any(tok in key_low for tok in ("api_key", "secret", "password", "token", "authorization")) and key_low not in (
-                "api_key_env",
-                "secret_ref",
-                "key_hint",
-                "key_source",
-                "has_key",
-                "has_auth_token",
-                "token_count",
-                "input_tokens",
-                "output_tokens",
-                "prompt_tokens",
-                "completion_tokens",
-                "total_tokens",
-                "max_tokens",
-            ):
-                out[k] = "[REDACTED]"
+            raw_k = str(k)
+            safe_k = redact_secrets(raw_k) if contains_secret(raw_k) else raw_k
+            key_low = raw_k.lower().replace("-", "_")
+            is_sensitive_key = any(
+                tok in key_low for tok in ("api_key", "secret", "password", "token", "authorization")
+            )
+            if is_sensitive_key:
+                if key_low in _SAFE_META_KEYS:
+                    out[safe_k] = redact_obj(v, _depth=_depth + 1)
+                elif (
+                    key_low in _NUMERIC_USAGE_TOKEN_KEYS
+                    and isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and (isinstance(v, int) or math.isfinite(v))
+                    and 0 <= v <= 1_000_000_000_000
+                ):
+                    out[safe_k] = v
+                else:
+                    out[safe_k] = "[REDACTED]"
             else:
-                out[k] = redact_obj(v)
+                out[safe_k] = redact_obj(v, _depth=_depth + 1)
         return out
     return obj
 

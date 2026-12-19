@@ -81,6 +81,15 @@ const ui = mountDualAIGlassUI({
   async runUpgrade(target = "engine") {
     return apiPost("/api/update/apply", { target });
   },
+  async syncModels(force = true) {
+    return apiPost("/api/models/sync", { force: Boolean(force) });
+  },
+  async getUsageStats() {
+    return apiGet("/api/usage/stats");
+  },
+  async resetUsageStats() {
+    return apiPost("/api/usage/reset", {});
+  },
 });
 
 window.__DUAL_AI_UI__ = ui;
@@ -123,7 +132,7 @@ async function bootHud() {
       try {
         const ev = JSON.parse(msg.data);
         ui.ingestLiveEvent(ev);
-        if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started") {
+        if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started" || ev.type === "worker.completed") {
           apiGet("/api/snapshot")
             .then((snap) => {
               if (snap) {

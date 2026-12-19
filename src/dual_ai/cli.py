@@ -30,11 +30,12 @@ from dual_ai.provider_store import (
 from dual_ai.router import ROUTES
 from dual_ai.security import redact_obj, redact_secrets
 from dual_ai.types import EFFORT_LEVELS
+from dual_ai.usage_store import get_usage_summary, reset_usage
 
 
 KNOWN_ALIASES = (*sorted(ALIAS_FAMILY.keys()), "codex")
 WORKFLOW_MODES = ("auto", "status", "debate", "swarm", *ROUTES.keys())
-MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models")
+MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models", "usage")
 
 
 def _ensure_utf8_stdio() -> None:
@@ -329,6 +330,14 @@ def _handle_uninstall(argv: list[str]) -> int:
 
 
 def _handle_models(argv: list[str]) -> int:
+    if argv and argv[0] == "sync":
+        from dual_ai.gateway import get_gateway_runtime_status
+
+        force = "--no-force" not in argv[1:]
+        orch = DualAIOrchestrator(load_config())
+        reg = orch.sync_models(force=force)
+        _print_json({"ok": True, "registry": reg, "runtime": get_gateway_runtime_status()})
+        return 0
     orch = DualAIOrchestrator(load_config())
     report = orch.build_status_report(leader="cli")
     _print_json(
@@ -336,9 +345,21 @@ def _handle_models(argv: list[str]) -> int:
             "provider_count": report["provider_count"],
             "model_count": report["model_count"],
             "providers": report["providers"],
+            "registry": report.get("registry"),
             "notices": report["notices"],
         }
     )
+    return 0
+
+
+def _handle_usage(argv: list[str]) -> int:
+    sub = argv[0] if argv else "stats"
+    if sub == "reset":
+        stats = reset_usage()
+        _print_json({"ok": True, "usage": stats})
+        return 0
+    stats = get_usage_summary()
+    _print_json({"ok": True, "usage": stats})
     return 0
 
 
@@ -379,6 +400,8 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             sys.exit(_handle_uninstall(rest))
         if sub == "models":
             sys.exit(_handle_models(rest))
+        if sub == "usage":
+            sys.exit(_handle_usage(rest))
         if sub == "mcp":
             from dual_ai.mcp_server import serve_mcp_stdio
 

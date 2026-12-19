@@ -70,6 +70,15 @@ const ui = mountDualAIGlassUI({
   async runUpgrade(target = "engine") {
     return invoke("run_upgrade", { target });
   },
+  async syncModels(force = true) {
+    return invoke("sync_models", { force: Boolean(force) });
+  },
+  async getUsageStats() {
+    return invoke("get_usage_stats");
+  },
+  async resetUsageStats() {
+    return invoke("reset_usage_stats");
+  },
   async openDownloadedInstaller(path, expectedSha256) {
     return invoke("open_downloaded_installer", { path, expectedSha256 });
   },
@@ -144,7 +153,7 @@ async function bootDesktop() {
       const ev = event && event.payload;
       if (!ev) return;
       ui.ingestLiveEvent(ev);
-      if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started") {
+      if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started" || ev.type === "worker.completed") {
         invoke("get_snapshot")
           .then((snap) => {
             if (snap) {

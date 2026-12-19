@@ -15,7 +15,7 @@ import time
 from typing import Any
 
 from dual_ai.security import SecurityError, build_safe_env, redact_secrets, validate_endpoint
-from dual_ai.types import ProviderConfig, ProviderStatus
+from dual_ai.types import InvokeResult, ProviderConfig, ProviderStatus
 from dual_ai.vault import load_secret
 
 
@@ -262,3 +262,16 @@ class ProviderAdapter(ABC):
         timeout_sec: int | None = None,
     ) -> tuple[str, str]:
         """Execute a single read-only turn and return (actual_model, reply_text)."""
+
+    def invoke_with_usage(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        effort: str | None = None,
+        timeout_sec: int | None = None,
+        capability_hints: dict[str, Any] | None = None,
+    ) -> InvokeResult:
+        """Execute a single turn returning structured InvokeResult(model, text, usage, downgraded_capability)."""
+        actual_model, reply = self.invoke(prompt, model=model, effort=effort, timeout_sec=timeout_sec)
+        return InvokeResult(model=actual_model, text=reply, usage=None, downgraded_capability=None)

@@ -1,11 +1,12 @@
-"""Intent classification, capability-first model routing, and adaptive effort selection."""
+"""Intent classification, adaptive complexity routing, and policy-aware effort selection."""
 from __future__ import annotations
 
 import re
 from typing import Any
 
+from dual_ai.complexity import assess_complexity
 from dual_ai.discovery import ALIAS_FAMILY, clamp_effort
-from dual_ai.types import ModelCapabilities, ProviderStatus, RouteDecision
+from dual_ai.types import ComplexityAssessment, ModelCapabilities, ProviderStatus, RouteDecision
 
 
 ROUTES: dict[str, tuple[tuple[str, ...], str, str]] = {
@@ -52,6 +53,13 @@ ROLE_META: dict[str, dict[str, str]] = {
 }
 
 LARGE_CONTEXT_THRESHOLD_CHARS = 220_000
+_EFFORT_STEP_DOWN: dict[str, str] = {
+    "max": "xhigh",
+    "xhigh": "high",
+    "high": "medium",
+    "medium": "low",
+    "low": "low",
+}
 
 
 def classify_intent(brief: str, files: dict[str, str] | None = None) -> str:
@@ -86,44 +94,76 @@ def recommend_effort_and_tier(
     files: dict[str, str] | None = None,
     *,
     requested_effort: str | None = None,
-) -> tuple[str, str, str]:
-    """Compute (desired_effort, preferred_tier, reason) from task mode & payload complexity."""
+    policy: str = "balanced",
+    return_assessment: bool = False,
+) -> tuple[str, str, str] | tuple[str, str, str, ComplexityAssessment]:
+    """Compute (desired_effort, preferred_tier, reason) from task mode, policy & bounded complexity."""
     files = files or {}
     payload_chars = len(brief or "") + sum(len(v) for v in files.values())
     file_count = len(files)
     head = (brief or "")[:600]
     needs_large_ctx = payload_chars >= LARGE_CONTEXT_THRESHOLD_CHARS
 
-    if mode in ("architecture", "review", "debate", "verify"):
-        tier = "large_context" if needs_large_ctx else "flagship"
-        if payload_chars >= 60_000 or file_count >= 4 or DEEP_CUE_RE.search(head):
-            effort = "xhigh"
-            reason = f"{mode}+deep({file_count}f,{payload_chars}c)"
-        else:
-            effort = "high"
-            reason = f"{mode}:high_stakes"
-    elif mode in ("build", "debug", "research"):
-        tier = "large_context" if needs_large_ctx else "flagship"
-        if payload_chars >= 24_000 or file_count >= 3 or COMPLEX_CUE_RE.search(head):
-            effort = "high"
-            reason = f"{mode}+complex({file_count}f,{payload_chars}c)"
-        else:
-            effort = "medium"
-            reason = f"{mode}:balanced"
-    else:
-        tier = "fast"
-        if payload_chars >= 12_000 or file_count >= 2 or (mode == "write" and len(brief or "") >= 300):
-            effort = "medium"
-            reason = f"{mode}+extended({file_count}f,{payload_chars}c)"
-        else:
-            effort = "low"
-            reason = f"{mode}:lightweight"
+    assessment = assess_complexity(
+        brief,
+        mode=mode,
+        files=list(files.keys()),
+        policy=policy,
+        explicit_effort=requested_effort,
+    )
 
-    if needs_large_ctx and tier == "large_context":
+    # Preserve exact high-stakes & large-payload semantics while honoring eco/balanced/quality policy
+    if policy == "balanced":
+        if mode in ("architecture", "review", "debate", "verify"):
+            tier = "large_context" if needs_large_ctx else "flagship"
+            if payload_chars >= 60_000 or file_count >= 4 or DEEP_CUE_RE.search(head) or assessment.score >= 82:
+                effort = "xhigh"
+                reason = f"{mode}+deep(s={assessment.score},{file_count}f,{payload_chars}c)"
+            else:
+                effort = "high"
+                reason = f"{mode}:high_stakes(s={assessment.score})"
+        elif mode in ("build", "debug", "research"):
+            tier = "large_context" if needs_large_ctx else "flagship"
+            if payload_chars >= 24_000 or file_count >= 3 or COMPLEX_CUE_RE.search(head) or assessment.score >= 66:
+                effort = "high"
+                reason = f"{mode}+complex(s={assessment.score},{file_count}f,{payload_chars}c)"
+            else:
+                effort = "medium"
+                reason = f"{mode}:balanced(s={assessment.score})"
+        else:
+            tier = "fast"
+            if payload_chars >= 12_000 or file_count >= 2 or (mode == "write" and len(brief or "") >= 300) or assessment.score >= 42:
+                effort = "medium"
+                reason = f"{mode}+extended(s={assessment.score},{file_count}f,{payload_chars}c)"
+            else:
+                effort = "low"
+                reason = f"{mode}:lightweight(s={assessment.score})"
+    else:
+        tier = "large_context" if needs_large_ctx else assessment.tier
+        effort = assessment.effort
+        reason = assessment.reason
+
+    if needs_large_ctx and tier == "large_context" and "large_context" not in reason:
         reason += "+large_context"
     if requested_effort:
-        return requested_effort, tier, f"manual_effort={requested_effort}({reason})"
-    return effort, tier, reason
+        final_effort = requested_effort
+        final_reason = f"manual_effort={requested_effort}({reason})"
+    else:
+        final_effort = effort
+        final_reason = reason
+
+    if return_assessment:
+        final_assessment = ComplexityAssessment(
+            mode=assessment.mode,
+            score=assessment.score,
+            tier=tier,
+            effort=final_effort,
+            factors=assessment.factors,
+            estimated_input_tokens=max(assessment.estimated_input_tokens, payload_chars // 4),
+            reason=final_reason,
+        )
+        return final_effort, tier, final_reason, final_assessment
+    return final_effort, tier, final_reason
 
 
 def _remaining_quota(status: ProviderStatus, family: str) -> float:
@@ -131,7 +171,6 @@ def _remaining_quota(status: ProviderStatus, family: str) -> float:
         if status.balance_usd is not None:
             return 100.0 if status.balance_usd > 0 else 0.0
         return 100.0
-    # Antigravity stores nested or prefixed windows (e.g. "gemini.weekly", "claude.5h")
     scoped = [
         val for key, val in status.remaining_percent.items()
         if key.startswith(f"{family}.") or "." not in key
@@ -149,10 +188,8 @@ def index_available_aliases(statuses: list[ProviderStatus]) -> dict[str, list[tu
             if _remaining_quota(st, cap.family) <= 0:
                 continue
             table.setdefault(cap.alias, []).append((st, cap))
-            # Also allow addressing directly by provider_id (e.g. custom relay name)
             if cap.provider_id != cap.alias:
                 table.setdefault(cap.provider_id, []).append((st, cap))
-            # Allow family-level fallback if standard alias isn't matched (e.g. openai-api -> codex)
             if cap.family in ("codex", "openai") and cap.alias != "codex":
                 table.setdefault("codex", []).append((st, cap))
             elif cap.family == "claude" and cap.alias not in ("opus", "sonnet", "haiku"):
@@ -160,8 +197,13 @@ def index_available_aliases(statuses: list[ProviderStatus]) -> dict[str, list[tu
                     table.setdefault("opus", []).append((st, cap))
                 elif "sonnet" in cap.slug.lower():
                     table.setdefault("sonnet", []).append((st, cap))
+                elif "haiku" in cap.slug.lower():
+                    table.setdefault("haiku", []).append((st, cap))
             elif cap.family == "gemini" and cap.alias not in ("carbon", "neon", "hydrogen"):
-                table.setdefault("neon", []).append((st, cap))
+                if cap.alias == "flash" or "flash" in cap.slug.lower():
+                    table.setdefault("hydrogen", []).append((st, cap))
+                else:
+                    table.setdefault("neon", []).append((st, cap))
     return table
 
 
@@ -185,7 +227,6 @@ def _pick_model_from_provider(
                 return cap, exact_model, chosen_eff, clamped
         raise KeyError(exact_model)
 
-    # Prefer provider-designated tier slug when present
     target_slug: str | None = None
     if tier == "large_context" and st.large_context:
         flag_cap = next((c for c in caps if c.slug == st.flagship), None)
@@ -213,6 +254,32 @@ def _is_paid_api_provider(st: ProviderStatus) -> bool:
     return True
 
 
+def _provider_allowed_in_pool(
+    st: ProviderStatus,
+    *,
+    pool_mode: str,
+    mode: str,
+    target: str | None,
+    exact_model: str | None,
+    allow_paid_fallback: bool,
+) -> bool:
+    """Enforce pool_mode & per-provider/global allow_paid_fallback boundaries strictly."""
+    if target or exact_model:
+        return True
+    if not _is_paid_api_provider(st):
+        return True
+    if pool_mode == "unified":
+        return True
+    if pool_mode == "subscription_only":
+        return False
+    # subscription_first (also legacy default when routing_config is omitted)
+    if allow_paid_fallback or st.allow_paid_fallback:
+        return True
+    if st.kind == "codex_cli" and st.auth_mode == "custom_gateway" and mode in ("build", "debug"):
+        return True
+    return False
+
+
 def select_candidates(
     mode: str,
     brief: str,
@@ -226,11 +293,25 @@ def select_candidates(
     requested_effort: str | None = None,
     exact_model: str | None = None,
     allow_paid_fallback: bool = False,
+    routing_config: dict[str, Any] | None = None,
 ) -> list[RouteDecision]:
-    """Produce ordered RouteDecisions respecting capabilities, quota, paid-API guard, and exclusions."""
+    """Produce ordered RouteDecisions respecting capabilities, policy, pool mode, quota hysteresis & exclusions."""
+    rt_cfg = routing_config if isinstance(routing_config, dict) else {}
+    rt_enabled = bool(rt_cfg.get("enabled", True))
+    policy = str(rt_cfg.get("policy") or "balanced").strip().lower() if rt_enabled else "balanced"
+    # Preserve legacy subscription_first behavior when callers omit routing_config
+    pool_mode = str(rt_cfg.get("pool_mode") or ("unified" if routing_config is not None else "subscription_first")).strip().lower()
+    low_quota_pct = float(rt_cfg.get("low_quota_threshold_pct", 15))
+    recover_quota_pct = min(95.0, low_quota_pct + 5.0)
+
     alias_table = index_available_aliases(statuses)
-    desired_effort, tier, reason = recommend_effort_and_tier(
-        mode, brief, files, requested_effort=requested_effort
+    desired_effort, tier, reason, assessment = recommend_effort_and_tier(
+        mode,
+        brief,
+        files,
+        requested_effort=requested_effort,
+        policy=policy,
+        return_assessment=True,
     )
 
     if exact_model and not target:
@@ -250,12 +331,32 @@ def select_candidates(
             if alias not in requested:
                 requested.append(alias)
 
-    # Host wrappers like "antigravity"/"cli"/"hud"/"mcp" host multiple distinct models;
-    # exclude self via `current` (model alias) rather than blocking the entire host provider.
     non_model_hosts = {"antigravity", "cli", "hud", "mcp"}
     leader_block = None if leader in non_model_hosts else leader
     blocked = {b for b in (*excluded, current, leader_block) if b}
-    decisions: list[tuple[tuple[int, int, int], RouteDecision]] = []
+    # Determine current caller's model family so cross-family collaborators (e.g. Codex/Claude when Gemini leads)
+    # are strictly preferred over same-family peers on independent review/architecture/debate/verify tasks.
+    current_family = ""
+    if current:
+        cur_low = str(current).strip().lower()
+        for alias_k, fam_v in ALIAS_FAMILY.items():
+            if cur_low == alias_k or cur_low.endswith(f"-{alias_k}") or f"-{alias_k}-" in cur_low:
+                current_family = fam_v
+                break
+        if not current_family:
+            if "gemini" in cur_low:
+                current_family = "gemini"
+            elif "claude" in cur_low or "opus" in cur_low or "sonnet" in cur_low:
+                current_family = "claude"
+            elif "codex" in cur_low or "gpt" in cur_low or "openai" in cur_low:
+                current_family = "codex"
+    prefer_cross_family = bool(
+        current_family
+        and not target
+        and not exact_model
+        and mode in ("architecture", "review", "debate", "verify", "research")
+    )
+    decisions: list[tuple[tuple[Any, ...], RouteDecision]] = []
     seen_provider_model: set[tuple[str, str]] = set()
 
     for idx, alias in enumerate(requested):
@@ -269,29 +370,44 @@ def select_candidates(
             by_provider.setdefault(st.provider_id, (st, []))[1].append(cap)
 
         for provider_id, (st, caps) in by_provider.items():
-            # Strict paid-API guard: paid / unknown-billing APIs never auto-selected unless
-            # explicitly targeted, globally opted in, or authorized codex_cli custom gateway on build/debug.
-            if _is_paid_api_provider(st) and not target and not exact_model and not allow_paid_fallback:
-                is_authorized_codex_dev = (
-                    st.kind == "codex_cli"
-                    and st.auth_mode == "custom_gateway"
-                    and mode in ("build", "debug")
-                )
-                if not is_authorized_codex_dev:
-                    continue
-            # Filter out caps whose true identity is blocked (prevents alias/provider-id self-review bypass!)
+            if not _provider_allowed_in_pool(
+                st,
+                pool_mode=pool_mode,
+                mode=mode,
+                target=target,
+                exact_model=exact_model,
+                allow_paid_fallback=allow_paid_fallback,
+            ):
+                continue
+
             eligible_caps = [
                 c for c in caps
                 if c.alias not in blocked and c.provider_id not in blocked and c.slug not in blocked
             ]
             if not eligible_caps or provider_id in blocked:
                 continue
+
+            # Check remaining quota with hysteresis band: < low_quota_pct downgrades cleanly
+            probe_family = eligible_caps[0].family
+            rem = _remaining_quota(st, probe_family)
+            is_low_quota = rem < low_quota_pct
+            is_healthy_quota = rem >= recover_quota_pct
+
+            eff_tier = tier
+            eff_desired = desired_effort
+            eff_reason = reason
+            if is_low_quota and not requested_effort and not exact_model:
+                eff_desired = _EFFORT_STEP_DOWN.get(desired_effort, desired_effort)
+                if eff_tier == "flagship":
+                    eff_tier = "fast"
+                eff_reason = f"{reason}+low_quota({int(rem)}%->downgrade:{eff_tier}/{eff_desired})"
+
             try:
                 cap, model_id, effort, clamped = _pick_model_from_provider(
                     st,
                     eligible_caps,
-                    tier,
-                    desired_effort,
+                    eff_tier,
+                    eff_desired,
                     exact_model=exact_model,
                     explicit_effort=bool(requested_effort),
                 )
@@ -303,24 +419,43 @@ def select_candidates(
             if dedup_key in seen_provider_model:
                 continue
             seen_provider_model.add(dedup_key)
-            rem = _remaining_quota(st, cap.family)
-            low_quota_penalty = 1 if rem < 10.0 else 0
+
+            # Hard billing layer comes FIRST in subscription_first mode (paid_penalty=0 for all in unified mode,
+            # and 0 for explicitly authorized codex_cli custom_gateway on build/debug), preventing
+            # same_family_penalty or low-quota downgrade from silently escalating generic paid APIs ahead of subscriptions.
+            quota_bucket = 2 if is_low_quota else (0 if is_healthy_quota else 1)
+            same_family_penalty = 1 if (prefer_cross_family and cap.family == current_family) else 0
+            is_authorized_codex_dev = (
+                st.kind == "codex_cli"
+                and st.auth_mode == "custom_gateway"
+                and mode in ("build", "debug")
+            )
+            paid_penalty = (
+                1
+                if (pool_mode == "subscription_first" and _is_paid_api_provider(st) and not is_authorized_codex_dev)
+                else 0
+            )
+            latency_bucket = 1 if (st.latency_ms is not None and st.latency_ms > 5000) else 0
+            neg_ver = tuple(-x for x in (cap.version_key or (0,)))
+
             canonical_alias = cap.alias if cap.alias in ROLE_META else alias
             meta = ROLE_META.get(canonical_alias, {"tag": ROUTES.get(mode, ROUTES["ask"])[2]})
             decisions.append(
                 (
-                    (low_quota_penalty, idx, cap.priority),
+                    (paid_penalty, quota_bucket, same_family_penalty, idx, latency_bucket, cap.priority, st.priority, neg_ver),
                     RouteDecision(
                         alias=canonical_alias,
                         provider_id=provider_id,
                         model=model_id,
                         effort=effort,
-                        tier=tier,
-                        reason=reason,
+                        tier=eff_tier,
+                        reason=eff_reason,
                         clamped=clamped,
                         family=cap.family,
                         role_tag=meta.get("tag", "COLLAB"),
                         display_name=cap.display_name or model_id,
+                        complexity_score=assessment.score,
+                        complexity_factors=list(assessment.factors),
                     ),
                 )
             )
@@ -340,6 +475,7 @@ def select_diverse_debate_panel(
     requested_effort: str | None = None,
     max_members: int = 3,
     allow_paid_fallback: bool = False,
+    routing_config: dict[str, Any] | None = None,
 ) -> list[RouteDecision]:
     """Pick 1 top candidate per distinct model family (codex, gemini, claude, custom) for blind debate."""
     all_candidates = select_candidates(
@@ -352,6 +488,7 @@ def select_diverse_debate_panel(
         excluded=excluded,
         requested_effort=requested_effort,
         allow_paid_fallback=allow_paid_fallback,
+        routing_config=routing_config,
     )
     panel: list[RouteDecision] = []
     seen_families: set[str] = set()

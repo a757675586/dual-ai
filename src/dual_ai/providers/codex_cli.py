@@ -24,7 +24,8 @@ from dual_ai.providers.base import (
     temporary_workspace,
 )
 from dual_ai.security import LOCAL_HOSTS, SecurityError, build_safe_env, validate_endpoint, verify_provider_binding
-from dual_ai.types import ModelCapabilities, ProviderConfig, ProviderStatus
+from dual_ai.sse_tap import extract_usage_from_json
+from dual_ai.types import InvokeResult, ModelCapabilities, ProviderConfig, ProviderStatus
 
 
 OPENAI_CHATGPT_FLAGS = ["-c", 'model_provider="openai"', "-c", 'forced_login_method="chatgpt"']
@@ -270,7 +271,7 @@ class CodexCLIAdapter(ProviderAdapter):
             self._cached_gateway = gateway
             if gateway:
                 cache_map = load_codex_models_cache()
-                live_ids = self._fetch_live_models(gateway["base_url"]) if gateway["mode"] == "custom_gateway" else None
+                live_ids = self._fetch_live_models(gateway["base_url"]) if gateway["mode"] in ("custom_gateway", "local_gateway") else None
                 balance = self._fetch_balance(gateway["base_url"]) if gateway["mode"] == "custom_gateway" else None
                 caps, flagship, fast, large_ctx, source = build_ranked_catalog(
                     live_ids,
@@ -281,6 +282,8 @@ class CodexCLIAdapter(ProviderAdapter):
                     fallback_model=gateway.get("config_model"),
                     allowlist=self.config.model_allowlist or None,
                     supports_responses_api=True,
+                    pin_flagship=self.config.pin_flagship or None,
+                    pin_fast=self.config.pin_fast or None,
                 )
                 notices: list[str] = []
                 available = True
@@ -345,14 +348,15 @@ class CodexCLIAdapter(ProviderAdapter):
                 notices=[str(exc)],
             )
 
-    def invoke(
+    def invoke_with_usage(
         self,
         prompt: str,
         *,
         model: str,
         effort: str | None = None,
         timeout_sec: int | None = None,
-    ) -> tuple[str, str]:
+        capability_hints: dict[str, Any] | None = None,
+    ) -> InvokeResult:
         binary = self._binary()
         gateway = self._inspect_gateway()  # Re-verify security binding before EVERY invocation!
         flags: list[str] = []
@@ -405,6 +409,7 @@ class CodexCLIAdapter(ProviderAdapter):
         answer = ""
         complete = False
         reported_model: str | None = None
+        usage = None
         for line in outcome.stdout.splitlines():
             if not line.strip():
                 continue
@@ -419,8 +424,22 @@ class CodexCLIAdapter(ProviderAdapter):
                 answer = str(ev["item"].get("text") or "").strip()
             elif kind == "turn.completed":
                 complete = True
+                parsed_u = extract_usage_from_json(ev, "codex_cli")
+                if parsed_u is not None:
+                    usage = parsed_u
             elif kind in ("error", "turn.failed"):
                 errors.append(str(ev))
         if outcome.returncode != 0 or not complete or not answer:
             classify_error(" ".join(errors), "Codex")
-        return reported_model or model or "codex", answer
+        return InvokeResult(model=reported_model or model or "codex", text=answer, usage=usage)
+
+    def invoke(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        effort: str | None = None,
+        timeout_sec: int | None = None,
+    ) -> tuple[str, str]:
+        res = self.invoke_with_usage(prompt, model=model, effort=effort, timeout_sec=timeout_sec)
+        return res.model, res.text

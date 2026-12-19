@@ -702,6 +702,38 @@ fn get_snapshot(app: AppHandle) -> Value {
         }
     }
     let history: Vec<Value> = history_all.into_iter().take(30).collect();
+    let compact_path = dual_ai_home().join("usage_compact.json");
+    let usage_compact = read_json_with_retry(&compact_path);
+    let today_tokens = usage_compact
+        .as_ref()
+        .and_then(|v| v.get("today_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let today_input = usage_compact
+        .as_ref()
+        .and_then(|v| v.get("today_input"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let today_output = usage_compact
+        .as_ref()
+        .and_then(|v| v.get("today_output"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let today_reasoning = usage_compact
+        .as_ref()
+        .and_then(|v| v.get("today_reasoning"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let today_cached = usage_compact
+        .as_ref()
+        .and_then(|v| v.get("today_cached"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let all_time_tokens = usage_compact
+        .as_ref()
+        .and_then(|v| v.get("all_time_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let state = app.state::<Arc<AppState>>();
     json!({
         "active_run": { "generation": gen, "run_id": run_id },
@@ -715,6 +747,12 @@ fn get_snapshot(app: AppHandle) -> Value {
             "reroutes": reroutes,
             "errors": errors,
             "last_error_run_id": last_error_run_id,
+            "today_tokens": today_tokens,
+            "today_input": today_input,
+            "today_output": today_output,
+            "today_reasoning": today_reasoning,
+            "today_cached": today_cached,
+            "all_time_tokens": all_time_tokens,
         },
         "pinned": state.pinned.load(Ordering::SeqCst),
         "autostart": autostart::is_enabled(),
@@ -898,6 +936,38 @@ async fn run_upgrade(target: String) -> Result<Value, String> {
     };
     tauri::async_runtime::spawn_blocking(move || {
         run_dual_ai_cli_json(&["upgrade", flag], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sync_models(force: Option<bool>) -> Result<Value, String> {
+    let force_sync = force.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        if force_sync {
+            run_dual_ai_cli_json(&["models", "sync"], None, false)
+        } else {
+            run_dual_ai_cli_json(&["models", "sync", "--no-force"], None, false)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_usage_stats() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["usage", "stats"], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reset_usage_stats() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["usage", "reset"], None, false)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1338,6 +1408,9 @@ pub fn run() {
             gateway_action,
             check_for_update,
             run_upgrade,
+            sync_models,
+            get_usage_stats,
+            reset_usage_stats,
             open_downloaded_installer,
             reveal_in_folder,
             open_release_url,

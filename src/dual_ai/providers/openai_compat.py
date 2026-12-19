@@ -16,7 +16,8 @@ from dual_ai.providers.base import (
     safe_http_json,
 )
 from dual_ai.security import LOCAL_HOSTS, SecurityError, validate_endpoint, verify_provider_binding
-from dual_ai.types import ProviderConfig, ProviderStatus
+from dual_ai.sse_tap import extract_usage_from_json, is_param_rejection_400
+from dual_ai.types import InvokeResult, ProviderConfig, ProviderStatus
 
 
 class OpenAICompatAdapter(ProviderAdapter):
@@ -112,6 +113,8 @@ class OpenAICompatAdapter(ProviderAdapter):
                 fallback_model=self.config.default_model or None,
                 allowlist=self.config.model_allowlist or None,
                 supports_responses_api=self.config.wire_api == "responses",
+                pin_flagship=self.config.pin_flagship or None,
+                pin_fast=self.config.pin_fast or None,
             )
             notices: list[str] = []
             available = bool(caps)
@@ -176,40 +179,35 @@ class OpenAICompatAdapter(ProviderAdapter):
         return ""
 
     @staticmethod
-    def _is_unsupported_param_400(status: int, body: Any, param_name: str) -> bool:
-        if status != 400 or not isinstance(body, dict):
-            return False
-        err = body.get("error")
-        if not isinstance(err, dict):
-            return False
-        code = str(err.get("code") or err.get("type") or "").lower()
-        param = str(err.get("param") or "").lower()
-        msg = str(err.get("message") or "").lower()
-        if param == param_name or (param_name in msg and any(k in (code + " " + msg) for k in ("unsupported", "unknown", "unrecognized", "extra_forbidden"))):
-            return True
-        return False
+    def _is_unsupported_param_400(status: int, body: Any, param_name: str, raw: str = "") -> bool:
+        return is_param_rejection_400(status, body, raw, (param_name,))
 
-    def invoke(
+    def invoke_with_usage(
         self,
         prompt: str,
         *,
         model: str,
         effort: str | None = None,
         timeout_sec: int | None = None,
-    ) -> tuple[str, str]:
+        capability_hints: dict[str, Any] | None = None,
+    ) -> InvokeResult:
         base_url = self._verify_channel()
         headers = self._headers()
         eff_timeout = timeout_sec or effort_timeout(effort, self.config.timeout_sec)
+        hints = capability_hints or {}
+        suppress_thinking = bool(hints.get("suppress_thinking", False))
+        downgraded: str | None = None
 
         if self.config.wire_api == "responses":
             payload: dict[str, Any] = {"model": model, "input": prompt}
-            if effort and effort != "default":
+            if effort and effort != "default" and not suppress_thinking:
                 payload["reasoning"] = {"effort": effort}
             status, body, raw = safe_http_json(
                 "POST", base_url, "/v1/responses", headers=headers, body=payload, timeout_sec=eff_timeout
             )
-            if "reasoning" in payload and self._is_unsupported_param_400(status, body, "reasoning"):
+            if "reasoning" in payload and self._is_unsupported_param_400(status, body, "reasoning", raw):
                 payload.pop("reasoning", None)
+                downgraded = "thinking"
                 status, body, raw = safe_http_json(
                     "POST", base_url, "/v1/responses", headers=headers, body=payload, timeout_sec=eff_timeout
                 )
@@ -219,19 +217,24 @@ class OpenAICompatAdapter(ProviderAdapter):
             if not text:
                 classify_error("empty responses payload", self.provider_id)
             actual = str((body or {}).get("model") or model)
-            return actual, text
+            usage = extract_usage_from_json(body, "openai_responses")
+            return InvokeResult(model=actual, text=text, usage=usage, downgraded_capability=downgraded)
 
         chat_payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
         }
-        if effort and effort in ("low", "medium", "high"):
-            chat_payload["reasoning_effort"] = effort
+        if effort and effort != "default" and not suppress_thinking:
+            # Chat Completions natively accepts low/medium/high; gracefully map xhigh/max -> high
+            mapped_eff = "high" if effort in ("xhigh", "max") else effort
+            if mapped_eff in ("low", "medium", "high"):
+                chat_payload["reasoning_effort"] = mapped_eff
         status, body, raw = safe_http_json(
             "POST", base_url, "/v1/chat/completions", headers=headers, body=chat_payload, timeout_sec=eff_timeout
         )
-        if "reasoning_effort" in chat_payload and self._is_unsupported_param_400(status, body, "reasoning_effort"):
+        if "reasoning_effort" in chat_payload and self._is_unsupported_param_400(status, body, "reasoning_effort", raw):
             chat_payload.pop("reasoning_effort", None)
+            downgraded = "thinking"
             status, body, raw = safe_http_json(
                 "POST", base_url, "/v1/chat/completions", headers=headers, body=chat_payload, timeout_sec=eff_timeout
             )
@@ -241,4 +244,16 @@ class OpenAICompatAdapter(ProviderAdapter):
         if not text:
             classify_error("empty chat completions payload", self.provider_id)
         actual = str((body or {}).get("model") or model)
-        return actual, text
+        usage = extract_usage_from_json(body, "openai")
+        return InvokeResult(model=actual, text=text, usage=usage, downgraded_capability=downgraded)
+
+    def invoke(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        effort: str | None = None,
+        timeout_sec: int | None = None,
+    ) -> tuple[str, str]:
+        res = self.invoke_with_usage(prompt, model=model, effort=effort, timeout_sec=timeout_sec)
+        return res.model, res.text

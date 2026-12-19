@@ -140,6 +140,9 @@ const I18N = {
     smartPasteLabel: "智能识别粘贴（可选：粘贴 curl 命令或「Base URL + API Key」自动解析）",
     smartPastePh: "粘贴 https://api.example.com/v1 sk-... 或 curl 命令，自动填充下方字段",
     smartPasteOk: "已自动解析协议与地址，请核对后测试连通。",
+    statTokens: "Token",
+    usageTitle: "Token 用量统计",
+    routingTitle: "智能路由与最新模型",
   },
   "en-US": {
     route: "Routing",
@@ -266,6 +269,9 @@ const I18N = {
     smartPasteLabel: "Smart Paste (optional: paste curl snippet or Base URL + API Key)",
     smartPastePh: "Paste https://api.example.com/v1 sk-... or curl command",
     smartPasteOk: "Parsed endpoint & protocol automatically.",
+    statTokens: "Tokens",
+    usageTitle: "Token Usage",
+    routingTitle: "Smart Routing & Latest Models",
   },
 };
 
@@ -582,9 +588,24 @@ export function mountDualAIGlassUI(bridge) {
         },
       },
       sync: { antigravity_hooks: true, gemini_cli_hooks: true, track_tools: true },
+      routing: {
+        enabled: true,
+        policy: "balanced",
+        pool_mode: "unified",
+        low_quota_threshold_pct: 15,
+        auto_refresh_hours: 6,
+        gateway_auto_effort: true,
+        inject_stream_options: true,
+      },
+      registry: { updated_ts: 0, auto_refresh_hours: 6, total_models: 0, providers: [] },
       hooks_installed: false,
     },
     runtimeBanner: null,
+    routingBanner: null,
+    usageStats: null,
+    usagePeriod: "today", // "today" | "week" | "all_time"
+    usageGroup: "model", // "model" | "provider"
+    confirmResetUsage: false,
     runtimePortDraft: "17420",
     runtimePortDirty: false,
     pendingSettingsRender: false,
@@ -593,7 +614,18 @@ export function mountDualAIGlassUI(bridge) {
     updateInfo: null,
     updateBanner: null,
     history: [],
-    metrics: { requests: 0, reroutes: 0, errors: 0, last_error_run_id: "" },
+    metrics: {
+      requests: 0,
+      reroutes: 0,
+      errors: 0,
+      last_error_run_id: "",
+      today_tokens: 0,
+      today_input: 0,
+      today_output: 0,
+      today_reasoning: 0,
+      today_cached: 0,
+      all_time_tokens: 0,
+    },
     _sigHistory: "",
     _sigMetrics: "",
     _sigStatus: "",
@@ -619,6 +651,28 @@ export function mountDualAIGlassUI(bridge) {
 
   const t = (key) => (I18N[state.lang] || I18N["zh-CN"])[key] || key;
   const L = (zh, en) => (state.lang === "en-US" ? en : zh);
+
+  function fmtTokens(n) {
+    const num = Math.max(0, Number(n || 0));
+    if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(num >= 10_000_000 ? 1 : 2)}M`;
+    if (num >= 10_000) return `${(num / 1_000).toFixed(1)}K`;
+    if (num >= 1_000) return `${(num / 1_000).toFixed(2).replace(/\.00$/, "")}K`;
+    return String(Math.round(num));
+  }
+
+  function fmtExactTokens(n) {
+    return Math.max(0, Math.round(Number(n || 0))).toLocaleString("en-US");
+  }
+
+  function fmtSyncAgo(tsSec) {
+    const ts = Number(tsSec || 0);
+    if (!ts) return L("尚未同步", "Not synced yet");
+    const delta = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+    if (delta < 60) return L("刚刚同步", "Synced just now");
+    if (delta < 3600) return L(`${Math.floor(delta / 60)} 分钟前同步`, `Synced ${Math.floor(delta / 60)}m ago`);
+    if (delta < 86400) return L(`${Math.floor(delta / 3600)} 小时前同步`, `Synced ${Math.floor(delta / 3600)}h ago`);
+    return L(`${Math.floor(delta / 86400)} 天前同步`, `Synced ${Math.floor(delta / 86400)}d ago`);
+  }
 
   const STAGE_LABELS = {
     edit: ["代码编辑", "Editing code"],
@@ -1132,7 +1186,7 @@ export function mountDualAIGlassUI(bridge) {
     expandBody,
   ]);
 
-  // Footer with Caption & 3 KPI Counters
+  // Footer with Caption & 4 KPI Counters (Requests / Reroutes / Errors / Today Tokens)
   const capEl = el("div", { class: "rt-cap" });
   const statReqVal = el("span", { class: "rt-stat-val tabular", text: "0" });
   const statReqLbl = el("span", { class: "rt-stat-lbl" });
@@ -1153,6 +1207,19 @@ export function mountDualAIGlassUI(bridge) {
     },
     [statErrVal, statErrLbl]
   );
+  const statTokVal = el("span", { class: "rt-stat-val tabular", text: "0" });
+  const statTokLbl = el("span", { class: "rt-stat-lbl" });
+  const statTokBtn = el(
+    "button",
+    {
+      class: "rt-stat tok-btn",
+      type: "button",
+      onClick: () => {
+        toggleSettings(true, { scrollToUsage: true });
+      },
+    },
+    [statTokVal, statTokLbl]
+  );
 
   const footEl = el("div", { class: "rt-foot" }, [
     capEl,
@@ -1160,6 +1227,7 @@ export function mountDualAIGlassUI(bridge) {
       el("div", { class: "rt-stat" }, [statReqVal, statReqLbl]),
       el("div", { class: "rt-stat" }, [statRerouteVal, statRerouteLbl]),
       statErrBtn,
+      statTokBtn,
     ]),
   ]);
 
@@ -1854,6 +1922,11 @@ export function mountDualAIGlassUI(bridge) {
         errorTag: "",
       });
       const whoLabel = acct ? acct.displayName : ev.node;
+      const uObj = p.usage && typeof p.usage === "object" ? p.usage : null;
+      const stepTokText =
+        uObj && Number(uObj.total_tokens || 0) > 0
+          ? `${uObj.estimated ? "~" : ""}${fmtTokens(uObj.total_tokens)} tok`
+          : "";
       const waitIdx = [...state.steps].reverse().findIndex((s) => s.kind === "wait" && s.acctKey === ev.node);
       const stepObj = {
         id: `s-${seq}`,
@@ -1862,7 +1935,9 @@ export function mountDualAIGlassUI(bridge) {
         text: ev.summary || "",
         i18n: p.i18n || (!ev.summary ? { key: "chat.done" } : null),
         stripModel: whoLabel,
-        meta: [fmtMs(dur), ev.effort || dec.effort].filter(Boolean).join(" · ") || fmtDuration(ev.elapsed_sec || 0),
+        meta:
+          [fmtMs(dur), ev.effort || dec.effort, stepTokText].filter(Boolean).join(" · ") ||
+          fmtDuration(ev.elapsed_sec || 0),
         files: ev.files || [],
         response: resp === ev.summary ? "" : resp,
         acctKey: ev.node,
@@ -2306,6 +2381,9 @@ export function mountDualAIGlassUI(bridge) {
     const reqCount = Math.max(state.metrics.requests || 0, state.events.length ? 1 : 0);
     const rerouteCount = state.metrics.reroutes || 0;
     const errCount = state.metrics.errors || 0;
+    const todayTok = Number(state.metrics.today_tokens || 0);
+    const allTok = Number(state.metrics.all_time_tokens || 0);
+    const displayTok = todayTok > 0 ? todayTok : allTok;
     statReqVal.textContent = String(reqCount);
     statReqLbl.textContent = t("statRequests");
     statRerouteVal.textContent = String(rerouteCount);
@@ -2314,6 +2392,12 @@ export function mountDualAIGlassUI(bridge) {
     statErrLbl.textContent = t("statErrors");
     statErrBtn.classList.toggle("clickable", errCount > 0 && Boolean(state.metrics.last_error_run_id));
     statErrBtn.title = errCount > 0 ? L("点击查看最近一次异常记录", "Click to inspect the latest error run") : "";
+    statTokVal.textContent = fmtTokens(displayTok);
+    statTokLbl.textContent = todayTok > 0 ? L("今日 Token", "Today Tok") : t("statTokens");
+    statTokBtn.title = L(
+      `今日 ${fmtExactTokens(todayTok)}（输入 ${fmtExactTokens(state.metrics.today_input)} · 输出 ${fmtExactTokens(state.metrics.today_output)} · 思考 ${fmtExactTokens(state.metrics.today_reasoning)} · 缓存 ${fmtExactTokens(state.metrics.today_cached)}）\n累计 ${fmtExactTokens(allTok)} · 点击查看详细用量`,
+      `Today ${fmtExactTokens(todayTok)} (In ${fmtExactTokens(state.metrics.today_input)} · Out ${fmtExactTokens(state.metrics.today_output)} · Reason ${fmtExactTokens(state.metrics.today_reasoning)} · Cache ${fmtExactTokens(state.metrics.today_cached)})\nAll-time ${fmtExactTokens(allTok)} · Click for breakdown`
+    );
 
     renderCapsule();
     requestAnimationFrame(() => redrawWires());
@@ -2531,9 +2615,10 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   // ---- Settings View (Magpie Provider & Auth UX + Apple Liquid Glass) ----
-  async function toggleSettings(open, { scrollToGateway = false } = {}) {
+  async function toggleSettings(open, { scrollToGateway = false, scrollToUsage = false } = {}) {
     state.view = open ? "settings" : "route";
     state.confirmDeleteId = "";
+    state.confirmResetUsage = false;
     rtCard.classList.toggle("is-hidden", state.view === "settings");
     settingsView.classList.toggle("open", state.view === "settings");
     root.scrollTop = 0;
@@ -2542,7 +2627,12 @@ export function mountDualAIGlassUI(bridge) {
       state.providerForm = null;
       state.probeResult = null;
       renderSettings();
-      if (scrollToGateway) {
+      if (scrollToUsage) {
+        requestAnimationFrame(() => {
+          const usageCard = settingsView.querySelector(".js-usage-card");
+          if (usageCard) usageCard.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      } else if (scrollToGateway) {
         requestAnimationFrame(() => {
           const gwCard = settingsView.querySelector(".js-runtime-card");
           if (gwCard) gwCard.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -2576,6 +2666,12 @@ export function mountDualAIGlassUI(bridge) {
       if (bridge.getRuntimeStatus) {
         const rt = await bridge.getRuntimeStatus();
         if (rt) applyRuntime(rt);
+      }
+      if (bridge.getUsageStats) {
+        try {
+          const us = await bridge.getUsageStats();
+          if (us && us.usage) state.usageStats = us.usage;
+        } catch {}
       }
       if (forceRefresh) {
         state.providerBanner = { ok: true, text: L("已刷新所有渠道状态、余量与模型目录。", "Refreshed all provider statuses, quotas, and model catalogs.") };
@@ -2667,8 +2763,18 @@ export function mountDualAIGlassUI(bridge) {
     }
     settingsView.appendChild(provCard);
 
-    // Card 2: Everyday Gemini Sync (Hooks) & Tri-Protocol Local Proxy Gateway
+    // Card 2: Smart Adaptive Routing & Latest Model Registry
     if (!state.providerForm) {
+      const routingCard = el("div", { class: "settings-card js-routing-card" });
+      renderSmartRoutingCard(routingCard);
+      settingsView.appendChild(routingCard);
+
+      // Card 3: Codex Desktop-style Token Usage Statistics
+      const usageCard = el("div", { class: "settings-card js-usage-card" });
+      renderUsageStatsCard(usageCard);
+      settingsView.appendChild(usageCard);
+
+      // Card 4: Everyday Gemini Sync (Hooks) & Tri-Protocol Local Proxy Gateway
       const rtSettingsCard = el("div", { class: "settings-card js-runtime-card" });
       renderRuntimeSettingsCard(rtSettingsCard);
       settingsView.appendChild(rtSettingsCard);
@@ -3492,6 +3598,435 @@ export function mountDualAIGlassUI(bridge) {
     }
   }
 
+  async function triggerSyncModels() {
+    if (!bridge.syncModels) return;
+    state.busyAction = "sync-models";
+    state.routingBanner = null;
+    renderSettings();
+    try {
+      const res = await bridge.syncModels(true);
+      if (res && res.runtime) applyRuntime(res.runtime);
+      else if (res && res.registry) state.runtime.registry = res.registry;
+      const count = (res && res.registry && res.registry.total_models) || 0;
+      state.routingBanner = {
+        ok: true,
+        text: L(`已同步所有渠道最新模型目录（共 ${count} 个模型）。`, `Synced latest model catalogs (${count} models).`),
+      };
+    } catch (err) {
+      state.routingBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+    } finally {
+      state.busyAction = "";
+      if (state.view === "settings") renderSettings();
+    }
+  }
+
+  async function triggerResetUsage() {
+    if (!bridge.resetUsageStats) return;
+    state.busyAction = "reset-usage";
+    renderSettings();
+    try {
+      const res = await bridge.resetUsageStats();
+      if (res && res.usage) state.usageStats = res.usage;
+      state.metrics = {
+        ...state.metrics,
+        today_tokens: 0,
+        today_input: 0,
+        today_output: 0,
+        today_reasoning: 0,
+        today_cached: 0,
+        all_time_tokens: 0,
+      };
+      state.confirmResetUsage = false;
+      renderRouteCard();
+    } catch {}
+    finally {
+      state.busyAction = "";
+      if (state.view === "settings") renderSettings();
+    }
+  }
+
+  function renderSmartRoutingCard(container) {
+    const rt = (state.runtime && state.runtime.routing) || {};
+    const reg = (state.runtime && state.runtime.registry) || {};
+    const policy = rt.policy || "balanced";
+    const poolMode = rt.pool_mode || "unified";
+    const lowPct = Number(rt.low_quota_threshold_pct || 15);
+    const refreshHrs = Number(rt.auto_refresh_hours ?? 6);
+    const busy = state.busyAction === "sync-models" || state.busyAction === "runtime";
+
+    container.appendChild(
+      el("div", { class: "settings-head" }, [
+        el("div", { class: "settings-head-left" }, [
+          el("span", { class: "settings-title", text: t("routingTitle") }),
+          el("span", { class: "usage-pill", text: fmtSyncAgo(reg.updated_ts) }),
+        ]),
+        el("div", { class: "settings-actions" }, [
+          el("button", {
+            class: "btn primary",
+            type: "button",
+            disabled: busy,
+            text: state.busyAction === "sync-models" ? L("同步中…", "Syncing…") : L("↻ 同步最新模型", "↻ Sync Latest Models"),
+            onClick: triggerSyncModels,
+          }),
+        ]),
+      ])
+    );
+
+    if (state.routingBanner) {
+      container.appendChild(
+        el("div", { class: `banner ${state.routingBanner.ok ? "ok" : "err"}`, text: state.routingBanner.text })
+      );
+    }
+
+    container.appendChild(
+      el("div", { class: "pref-grid" }, [
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: L("自适应推理与选型策略", "Adaptive Routing Policy") }),
+            el("div", {
+              class: "pref-sub",
+              text: L("按任务复杂度自动匹配高速/旗舰模型与思考强度", "Auto-matches fast/flagship tier & reasoning effort by complexity"),
+            }),
+          ]),
+          el("div", { class: "seg-bar" }, [
+            ...[
+              ["eco", L("极速省额", "Eco")],
+              ["balanced", L("智能均衡", "Balanced")],
+              ["quality", L("最强深度", "Quality")],
+            ].map(([k, lbl]) =>
+              el("button", {
+                class: "seg-btn" + (policy === k ? " active" : ""),
+                type: "button",
+                disabled: busy,
+                text: lbl,
+                onClick: () => saveRuntimePatch({ routing: { policy: k } }),
+              })
+            ),
+          ]),
+        ]),
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: L("渠道池混排策略", "Provider Pool Mode") }),
+            el("div", {
+              class: "pref-sub",
+              text: L("控制订阅渠道与付费中转站在自动选型时的调度规则", "Controls how OAuth subscriptions and paid relays are ranked"),
+            }),
+          ]),
+          el("div", { class: "seg-bar" }, [
+            ...[
+              ["unified", L("统一混排", "Unified")],
+              ["subscription_first", L("订阅优先", "Sub First")],
+              ["subscription_only", L("仅订阅", "Sub Only")],
+            ].map(([k, lbl]) =>
+              el("button", {
+                class: "seg-btn" + (poolMode === k ? " active" : ""),
+                type: "button",
+                disabled: busy,
+                text: lbl,
+                onClick: () => saveRuntimePatch({ routing: { pool_mode: k } }),
+              })
+            ),
+          ]),
+        ]),
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: L("网关全请求自动补全推理等级", "Auto-Inject Gateway Effort") }),
+            el("div", {
+              class: "pref-sub",
+              text: L("客户端未显式传 thinking/reasoning 时自动按复杂度补全，不支持自动剥离重试", "Injects native reasoning effort when omitted; preserves explicit client params"),
+            }),
+          ]),
+          el("button", {
+            class: "btn" + (rt.gateway_auto_effort !== false ? " primary" : ""),
+            type: "button",
+            disabled: busy,
+            text: rt.gateway_auto_effort !== false ? L("已开启", "Enabled") : L("仅虚拟模型", "Auto Only"),
+            onClick: () => saveRuntimePatch({ routing: { gateway_auto_effort: rt.gateway_auto_effort === false } }),
+          }),
+        ]),
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: L("低余量降档阈值 & 后台刷新周期", "Low-Quota Downgrade & Auto Sync") }),
+            el("div", {
+              class: "pref-sub",
+              text: L(`余量低于 ${lowPct}% 自动降档或切健康通道 · 定时拉取最新模型目录`, `Downgrades below ${lowPct}% remaining · Periodic live catalog sync`),
+            }),
+          ]),
+          el("div", { class: "gw-token-row" }, [
+            el("div", { class: "seg-bar" }, [
+              ...[10, 15, 20, 30].map((pct) =>
+                el("button", {
+                  class: "seg-btn" + (lowPct === pct ? " active" : ""),
+                  type: "button",
+                  disabled: busy,
+                  text: `${pct}%`,
+                  onClick: () => saveRuntimePatch({ routing: { low_quota_threshold_pct: pct } }),
+                })
+              ),
+            ]),
+            el("div", { class: "seg-bar" }, [
+              ...[
+                [0, L("手动", "Off")],
+                [1, "1h"],
+                [6, "6h"],
+                [24, "24h"],
+              ].map(([hrs, lbl]) =>
+                el("button", {
+                  class: "seg-btn" + (refreshHrs === hrs ? " active" : ""),
+                  type: "button",
+                  disabled: busy,
+                  text: lbl,
+                  onClick: () => saveRuntimePatch({ routing: { auto_refresh_hours: hrs } }),
+                })
+              ),
+            ]),
+          ]),
+        ]),
+      ])
+    );
+
+    // Discovered latest catalog preview + virtual auto models
+    const regProvs = Array.isArray(reg.providers) ? reg.providers.filter((p) => p.enabled !== false) : [];
+    container.appendChild(
+      el("div", { class: "gw-sub-head", text: L("本地网关智能虚拟模型（Cursor / Cline / SDK 直接填入即可自动选型）", "Gateway Virtual Auto Models (point any IDE/SDK here)") })
+    );
+    container.appendChild(
+      el("div", { class: "reg-tiers" }, [
+        ...["auto", "auto-fast", "auto-balanced", "auto-deep", "auto-code", "auto-review"].map((vm) =>
+          el("span", { class: "reg-chip flagship", text: vm })
+        ),
+      ])
+    );
+
+    if (regProvs.length) {
+      container.appendChild(
+        el("div", { class: "gw-sub-head", text: L(`已发现最新模型目录（共 ${reg.total_models || 0} 个）`, `Discovered Latest Models (${reg.total_models || 0} total)`) })
+      );
+      container.appendChild(
+        el(
+          "div",
+          { class: "reg-list" },
+          regProvs.map((rp) =>
+            el("div", { class: "reg-row" }, [
+              el("span", { class: "reg-name", text: `${rp.display_name || rp.provider_id} (${rp.model_count || 0})` }),
+              el("div", { class: "reg-tiers" }, [
+                rp.flagship ? el("span", { class: "reg-chip flagship", text: `★ ${rp.flagship}` }) : null,
+                rp.fast && rp.fast !== rp.flagship ? el("span", { class: "reg-chip fast", text: `⚡ ${rp.fast}` }) : null,
+                !rp.flagship ? el("span", { class: "reg-chip", text: L("待同步", "Pending sync") }) : null,
+              ]),
+            ])
+          )
+        )
+      );
+    }
+  }
+
+  function renderUsageStatsCard(container) {
+    const us = state.usageStats || {
+      today: { requests: 0, input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, cached_tokens: 0, total_tokens: 0, cache_hit_pct: 0, estimated_requests: 0, by_model: [], by_provider: [] },
+      week: { requests: 0, input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, cached_tokens: 0, total_tokens: 0, cache_hit_pct: 0, estimated_requests: 0, by_model: [], by_provider: [] },
+      all_time: { requests: 0, input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, cached_tokens: 0, total_tokens: 0, cache_hit_pct: 0, estimated_requests: 0, by_model: [], by_provider: [] },
+      daily_trend: [],
+    };
+    const period = state.usagePeriod || "today";
+    const bucket = us[period] || us.today || {};
+    const totalTok = Number(bucket.total_tokens || 0);
+    const inTok = Number(bucket.input_tokens || 0);
+    const outTok = Number(bucket.output_tokens || 0);
+    const reaTok = Number(bucket.reasoning_tokens || 0);
+    const cacTok = Number(bucket.cached_tokens || 0);
+    const uncachedIn = Math.max(0, inTok - cacTok);
+    const directOut = Math.max(0, outTok - reaTok);
+    const barTotal = Math.max(1, uncachedIn + cacTok + reaTok + directOut);
+
+    container.appendChild(
+      el("div", { class: "settings-head" }, [
+        el("div", { class: "settings-head-left" }, [
+          el("span", { class: "settings-title", text: t("usageTitle") }),
+        ]),
+        el("div", { class: "settings-actions" }, [
+          el("div", { class: "seg-bar" }, [
+            ...[
+              ["today", L("今日", "Today")],
+              ["week", L("近 7 天", "7D")],
+              ["all_time", L("累计", "All")],
+            ].map(([k, lbl]) =>
+              el("button", {
+                class: "seg-btn" + (period === k ? " active" : ""),
+                type: "button",
+                text: lbl,
+                onClick: () => {
+                  state.usagePeriod = k;
+                  renderSettings();
+                },
+              })
+            ),
+          ]),
+          state.confirmResetUsage
+            ? el("button", {
+                class: "btn danger",
+                type: "button",
+                disabled: state.busyAction === "reset-usage",
+                text: L("确认清空", "Confirm Clear"),
+                onClick: triggerResetUsage,
+              })
+            : el("button", {
+                class: "btn",
+                type: "button",
+                disabled: totalTok <= 0 && Number((us.all_time || {}).total_tokens || 0) <= 0,
+                text: L("清空", "Clear"),
+                onClick: () => {
+                  state.confirmResetUsage = true;
+                  renderSettings();
+                },
+              }),
+        ]),
+      ])
+    );
+
+    // Codex Desktop-style Hero Readout
+    container.appendChild(
+      el("div", { class: "usage-hero" }, [
+        el("div", { class: "usage-total-wrap" }, [
+          el("span", { class: "usage-total-val tabular", text: fmtTokens(totalTok), title: `${fmtExactTokens(totalTok)} tokens` }),
+          el("span", { class: "usage-total-unit", text: "tokens" }),
+        ]),
+        el("div", { class: "usage-meta-pills" }, [
+          el("span", { class: "usage-pill tabular", text: L(`${bucket.requests || 0} 次请求`, `${bucket.requests || 0} calls`) }),
+          inTok > 0
+            ? el("span", {
+                class: "usage-pill" + (Number(bucket.cache_hit_pct || 0) >= 20 ? " good" : ""),
+                text: L(`缓存命中 ${bucket.cache_hit_pct || 0}%`, `Cache ${bucket.cache_hit_pct || 0}%`),
+              })
+            : null,
+          Number(bucket.estimated_requests || 0) > 0
+            ? el("span", { class: "usage-pill", text: L("含估算", "Incl. est.") })
+            : null,
+        ]),
+      ])
+    );
+
+    // 4-segment glass distribution bar
+    container.appendChild(
+      el("div", { class: "usage-bar" }, [
+        el("div", { class: "usage-seg in", style: `width:${totalTok ? (uncachedIn / barTotal) * 100 : 0}%`, title: L(`新增输入 ${fmtExactTokens(uncachedIn)}`, `Fresh Input ${fmtExactTokens(uncachedIn)}`) }),
+        el("div", { class: "usage-seg cache", style: `width:${totalTok ? (cacTok / barTotal) * 100 : 0}%`, title: L(`缓存命中 ${fmtExactTokens(cacTok)}`, `Cached ${fmtExactTokens(cacTok)}`) }),
+        el("div", { class: "usage-seg reason", style: `width:${totalTok ? (reaTok / barTotal) * 100 : 0}%`, title: L(`推理思考 ${fmtExactTokens(reaTok)}`, `Reasoning ${fmtExactTokens(reaTok)}`) }),
+        el("div", { class: "usage-seg out", style: `width:${totalTok ? (directOut / barTotal) * 100 : 0}%`, title: L(`正文输出 ${fmtExactTokens(directOut)}`, `Output ${fmtExactTokens(directOut)}`) }),
+      ])
+    );
+
+    // 4-column metric legend grid
+    container.appendChild(
+      el("div", { class: "usage-grid" }, [
+        el("div", { class: "usage-cell", title: `${fmtExactTokens(inTok)} tokens` }, [
+          el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot in" }), el("span", { text: L("输入 Input", "Input") })]),
+          el("div", { class: "usage-cell-val tabular", text: fmtTokens(inTok) }),
+        ]),
+        el("div", { class: "usage-cell", title: `${fmtExactTokens(outTok)} tokens` }, [
+          el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot out" }), el("span", { text: L("输出 Output", "Output") })]),
+          el("div", { class: "usage-cell-val tabular", text: fmtTokens(outTok) }),
+        ]),
+        el("div", { class: "usage-cell", title: `${fmtExactTokens(reaTok)} tokens` }, [
+          el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot reason" }), el("span", { text: L("思考 Reasoning", "Reasoning") })]),
+          el("div", { class: "usage-cell-val tabular", text: fmtTokens(reaTok) }),
+        ]),
+        el("div", { class: "usage-cell", title: `${fmtExactTokens(cacTok)} tokens` }, [
+          el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot cache" }), el("span", { text: L("缓存 Cached", "Cached") })]),
+          el("div", { class: "usage-cell-val tabular", text: fmtTokens(cacTok) }),
+        ]),
+      ])
+    );
+
+    // 7-day trend mini sparkline on 7D tab
+    if (period === "week" && Array.isArray(us.daily_trend) && us.daily_trend.length) {
+      const maxDayTok = Math.max(1, ...us.daily_trend.map((d) => Number(d.total_tokens || 0)));
+      container.appendChild(
+        el(
+          "div",
+          { class: "usage-spark" },
+          us.daily_trend.map((d) => {
+            const hPct = d.total_tokens > 0 ? Math.max(8, Math.round((d.total_tokens / maxDayTok) * 100)) : 4;
+            return el(
+              "div",
+              { class: "usage-spark-col", title: `${d.day}: ${fmtExactTokens(d.total_tokens)} tokens (${d.requests} calls)` },
+              [
+                el("div", { class: "usage-spark-bar", style: `height:${hPct}%` }),
+                el("span", { class: "usage-spark-day tabular", text: String(d.day || "").slice(5) }),
+              ]
+            );
+          })
+        )
+      );
+    }
+
+    // Group toggle (By Model / By Provider) + ranked list
+    const rows = state.usageGroup === "provider" ? bucket.by_provider || [] : bucket.by_model || [];
+    container.appendChild(
+      el("div", { class: "rt-head", style: "margin:4px 0 8px;" }, [
+        el("span", { class: "gw-sub-head", style: "margin:0;", text: L("消费明细排行（覆盖 /dual-ai 协作与本地代理网关）", "Breakdown (/dual-ai + Local Proxy Gateway)") }),
+        el("div", { class: "seg-bar" }, [
+          el("button", {
+            class: "seg-btn" + (state.usageGroup === "model" ? " active" : ""),
+            type: "button",
+            text: L("按模型", "By Model"),
+            onClick: () => {
+              state.usageGroup = "model";
+              renderSettings();
+            },
+          }),
+          el("button", {
+            class: "seg-btn" + (state.usageGroup === "provider" ? " active" : ""),
+            type: "button",
+            text: L("按渠道", "By Provider"),
+            onClick: () => {
+              state.usageGroup = "provider";
+              renderSettings();
+            },
+          }),
+        ]),
+      ])
+    );
+
+    if (!rows.length) {
+      container.appendChild(
+        el("div", {
+          class: "pref-sub",
+          style: "padding:10px 2px;",
+          text: L("当前时间段暂无 Token 消耗记录。调用 /dual-ai 或经由 127.0.0.1:17420 本地网关后会自动统计。", "No token usage recorded in this window yet. Calls via /dual-ai or local gateway appear here automatically."),
+        })
+      );
+    } else {
+      const topVal = Math.max(1, Number(rows[0].total_tokens || 1));
+      container.appendChild(
+        el(
+          "div",
+          { class: "usage-list" },
+          rows.slice(0, 10).map((r) => {
+            const label = state.usageGroup === "provider" ? r.provider_id : `${r.model} · ${r.provider_id}`;
+            const pct = Math.max(3, Math.round((Number(r.total_tokens || 0) / topVal) * 100));
+            return el("div", { class: "usage-row" }, [
+              el("div", { class: "usage-row-top" }, [
+                el("span", { class: "usage-row-name", text: label }),
+                el("span", { class: "usage-row-total tabular", text: `${fmtTokens(r.total_tokens)} tok` }),
+              ]),
+              el("div", { class: "usage-row-sub tabular" }, [
+                el("span", {
+                  text: L(
+                    `入 ${fmtTokens(r.input_tokens)} · 出 ${fmtTokens(r.output_tokens)}${r.reasoning_tokens ? ` · 思 ${fmtTokens(r.reasoning_tokens)}` : ""}${r.cached_tokens ? ` · 缓 ${fmtTokens(r.cached_tokens)}` : ""}`,
+                    `In ${fmtTokens(r.input_tokens)} · Out ${fmtTokens(r.output_tokens)}${r.reasoning_tokens ? ` · Reason ${fmtTokens(r.reasoning_tokens)}` : ""}${r.cached_tokens ? ` · Cache ${fmtTokens(r.cached_tokens)}` : ""}`
+                  ),
+                }),
+                el("span", { text: L(`${r.requests} 次`, `${r.requests} calls`) }),
+              ]),
+              el("div", { class: "usage-row-track" }, [el("div", { class: "usage-row-fill", style: `width:${pct}%` })]),
+            ]);
+          })
+        )
+      );
+    }
+  }
+
   async function saveRuntimePatch(patch) {
     if (!bridge.saveRuntimeSettings) return;
     state.busyAction = "runtime";
@@ -4020,6 +4555,12 @@ export function mountDualAIGlassUI(bridge) {
     if (rt.sync && typeof rt.sync === "object") {
       state.runtime.sync = { ...state.runtime.sync, ...rt.sync };
     }
+    if (rt.routing && typeof rt.routing === "object") {
+      state.runtime.routing = { ...state.runtime.routing, ...rt.routing };
+    }
+    if (rt.registry && typeof rt.registry === "object") {
+      state.runtime.registry = { ...state.runtime.registry, ...rt.registry };
+    }
     if (typeof rt.hooks_installed === "boolean") {
       state.runtime.hooks_installed = rt.hooks_installed;
     }
@@ -4094,7 +4635,7 @@ export function mountDualAIGlassUI(bridge) {
       }
     }
     if (snap.metrics && typeof snap.metrics === "object") {
-      const mSig = `${snap.metrics.requests}:${snap.metrics.reroutes}:${snap.metrics.errors}:${snap.metrics.last_error_run_id || ""}`;
+      const mSig = `${snap.metrics.requests}:${snap.metrics.reroutes}:${snap.metrics.errors}:${snap.metrics.last_error_run_id || ""}:${snap.metrics.today_tokens || 0}:${snap.metrics.all_time_tokens || 0}`;
       if (mSig !== state._sigMetrics) {
         state._sigMetrics = mSig;
         state.metrics = snap.metrics;

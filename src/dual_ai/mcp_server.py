@@ -46,6 +46,7 @@ from dual_ai.provider_store import (
 )
 from dual_ai.security import SecurityError, redact_obj, redact_secrets
 from dual_ai.updater import check_for_updates, download_desktop_update, perform_engine_upgrade
+from dual_ai.usage_store import get_usage_summary, reset_usage
 
 SUPPORTED_MCP_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = "2025-11-25"
@@ -386,12 +387,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dual_ai_app_save_runtime",
-        "description": "App-only: save local proxy gateway and everyday chat hook-sync settings.",
+        "description": "App-only: save local proxy gateway, everyday chat sync, and adaptive routing settings.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "gateway": {"type": "object"},
                 "sync": {"type": "object"},
+                "routing": {"type": "object"},
             },
             "additionalProperties": False,
         },
@@ -435,6 +437,38 @@ TOOLS: list[dict[str, Any]] = [
         },
         "_meta": APP_ONLY_META,
     },
+    {
+        "name": "dual_ai_app_sync_models",
+        "description": "App-only: sync latest discovered models from all enabled providers into persistent models_registry.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force": {"type": "boolean", "default": True},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_usage_stats",
+        "description": "App-only: read detailed Codex-style token usage breakdown across today, 7d, and all-time.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_usage_reset",
+        "description": "App-only: atomically reset all persisted token usage statistics.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
 ]
 
 _FAST_METHODS = frozenset({"initialize", "ping", "resources/list", "resources/read", "tools/list"})
@@ -447,6 +481,8 @@ _FAST_APP_TOOLS = frozenset(
         "dual_ai_app_history",
         "dual_ai_app_presets",
         "dual_ai_app_dispatch",
+        "dual_ai_app_usage_stats",
+        "dual_ai_app_usage_reset",
     }
 )
 
@@ -455,7 +491,7 @@ _STATUS_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "revision": -1, "refre
 _HISTORY_CACHE_LOCK = threading.Lock()
 _HISTORY_CACHE: dict[str, Any] = {"mtime": -1.0, "ts": 0.0, "runs": []}
 _RUNTIME_CACHE_LOCK = threading.Lock()
-_RUNTIME_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "bootstrapped": False}
+_RUNTIME_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "bootstrapped": False, "refreshing": False}
 
 
 def _invalidate_runtime_cache() -> None:
@@ -464,12 +500,38 @@ def _invalidate_runtime_cache() -> None:
         _RUNTIME_CACHE["ts"] = 0.0
 
 
-def _get_cached_runtime(*, force: bool = False) -> dict[str, Any]:
+def _trigger_bg_runtime_refresh() -> None:
+    with _RUNTIME_CACHE_LOCK:
+        if _RUNTIME_CACHE["refreshing"]:
+            return
+        _RUNTIME_CACHE["refreshing"] = True
+
+    def _run() -> None:
+        try:
+            data = get_gateway_runtime_status(probe_live=True)
+            with _RUNTIME_CACHE_LOCK:
+                _RUNTIME_CACHE["data"] = data
+                _RUNTIME_CACHE["ts"] = time.monotonic()
+        except Exception:
+            pass
+        finally:
+            with _RUNTIME_CACHE_LOCK:
+                _RUNTIME_CACHE["refreshing"] = False
+
+    threading.Thread(target=_run, name="McpRuntimeRefresh", daemon=True).start()
+
+
+def _get_cached_runtime(*, force: bool = False, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     now = time.monotonic()
     with _RUNTIME_CACHE_LOCK:
-        if not force and _RUNTIME_CACHE["data"] is not None and (now - _RUNTIME_CACHE["ts"]) < 4.0:
-            return _RUNTIME_CACHE["data"]
-    data = get_gateway_runtime_status()
+        cached = _RUNTIME_CACHE["data"]
+        fresh = cached is not None and (now - _RUNTIME_CACHE["ts"]) < 4.0
+    if not force:
+        if fresh:
+            return cached
+        _trigger_bg_runtime_refresh()
+        return cached if cached is not None else get_gateway_runtime_status(cfg=cfg, probe_live=False)
+    data = get_gateway_runtime_status(cfg=cfg, probe_live=True)
     with _RUNTIME_CACHE_LOCK:
         _RUNTIME_CACHE["data"] = data
         _RUNTIME_CACHE["ts"] = time.monotonic()
@@ -652,7 +714,7 @@ def _build_snapshot_payload(
         "history": history[:30],
         "metrics": metrics,
         "status": status,
-        "runtime": _get_cached_runtime(force=refresh_status),
+        "runtime": _get_cached_runtime(force=refresh_status, cfg=orch.config),
     }
 
 
@@ -1126,6 +1188,41 @@ def handle_mcp_request(
                     {
                         "content": [{"type": "text", "text": "upgrade ok" if res.get("ok") else str(res.get("error") or "upgrade failed")}],
                         "structuredContent": res,
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_sync_models":
+                force_sync = bool(args_copy.get("force", True))
+                orch = DualAIOrchestrator(load_config())
+                reg = orch.sync_models(force=force_sync)
+                _invalidate_status_cache()
+                _invalidate_runtime_cache()
+                res = redact_obj({"ok": True, "registry": reg, "runtime": get_gateway_runtime_status()})
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"synced {reg.get('total_models', 0)} models"}],
+                        "structuredContent": res,
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_usage_stats":
+                stats = redact_obj(get_usage_summary())
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"today {stats.get('today', {}).get('total_tokens', 0)} tokens"}],
+                        "structuredContent": {"ok": True, "usage": stats},
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_usage_reset":
+                stats = redact_obj(reset_usage())
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": "usage stats cleared"}],
+                        "structuredContent": {"ok": True, "usage": stats},
                         "isError": False,
                     }
                 )

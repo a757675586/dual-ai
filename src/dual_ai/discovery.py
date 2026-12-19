@@ -1,4 +1,4 @@
-"""Dynamic model capability discovery, version parsing, and tier ranking."""
+"""Dynamic model capability discovery, universal version parsing, and tier ranking."""
 from __future__ import annotations
 
 import json
@@ -13,6 +13,8 @@ ALIAS_FAMILY: dict[str, str] = {
     "carbon": "gemini",
     "neon": "gemini",
     "hydrogen": "gemini",
+    "pro": "gemini",
+    "flash": "gemini",
     "opus": "claude",
     "sonnet": "claude",
     "haiku": "claude",
@@ -29,7 +31,7 @@ EFFORT_FALLBACK: dict[str, tuple[str, ...]] = {
 AUTO_DISALLOWED_EFFORTS = frozenset({"ultra", "persistent", "none", "minimal"})
 
 _GEMINI_MODEL_RE = re.compile(
-    r"^gemini-(\d+(?:[.-]\d+)*)-(carbon|neon|hydrogen|pro|flash)(?:-(low|medium|high|xhigh|max))?$",
+    r"^gemini-(\d+(?:[.-]\d+)*)-(carbon|neon|hydrogen|pro|flash|ultra|lite)(?:-(?:preview|exp|latest|thinking))?(?:-(low|medium|high|xhigh|max))?$",
     re.IGNORECASE,
 )
 _CLAUDE_MODEL_RE = re.compile(
@@ -42,33 +44,102 @@ _CLAUDE_ALT_RE = re.compile(
 )
 _EXCLUDE_MODEL_RE = re.compile(
     r"(?:^gpt-image|^codex-auto-review|audio|realtime|reserve|embed|whisper|tts|"
-    r"moderation|transcribe|chat-thinking|dall-e|imagen|veo|sora|orchestrator)",
+    r"moderation|transcribe|chat-thinking|dall-e|imagen|veo|sora|orchestrator|"
+    r"rerank|bge-|text-embedding|omni-moderation|computer-use)",
     re.IGNORECASE,
 )
-_DATED_RE = re.compile(r"^(.+)-20\d{2}[-]?\d{2}[-]?\d{2}$")
+_DATED_RE = re.compile(r"^(.+?)(?:-20\d{2}[-]?\d{2}[-]?\d{2}|-\d{8})$")
+_STRIP_DATE_RE = re.compile(r"(?:-20\d{2}[-]?\d{2}[-]?\d{2}|-\d{8})(?=$|[-:])")
+_STRIP_PARAM_RE = re.compile(r"-(?:\d+(?:\.\d+)?[bBmM](?:-a\d+(?:\.\d+)?[bBmM])?|a\d+(?:\.\d+)?[bBmM])(?=$|[-:])")
+_STRIP_CTX_RE = re.compile(r"-\d+[kKmM](?=$|[-:])")
+_STRIP_QUANT_RE = re.compile(r"-(?:q\d(?:_[a-z0-9]+)*|fp8|fp16|bf16|int4|int8|awq|gptq|gguf)(?=$|[-:])", re.IGNORECASE)
+
 _GPT_VER_RE = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?:-(.+))?$", re.IGNORECASE)
 _O_VER_RE = re.compile(r"^o(\d+)(?:\.(\d+))?(?:-(.+))?$", re.IGNORECASE)
-_DEEPSEEK_VER_RE = re.compile(r"^deepseek-(r\d+|v\d+(?:\.\d+)?|chat|reasoner)(?:-(.+))?$", re.IGNORECASE)
+_DEEPSEEK_VER_RE = re.compile(r"^deepseek-(r\d+(?:\.\d+)?|v\d+(?:\.\d+)?|chat|reasoner)(?:-(.+))?$", re.IGNORECASE)
+_QWEN_VER_RE = re.compile(r"^(?:qwen|qwq)-?(\d+(?:\.\d+)?)?(?:-(.+))?$", re.IGNORECASE)
+_GLM_VER_RE = re.compile(r"^glm-?(\d+(?:\.\d+)?)(?:-(.+))?$", re.IGNORECASE)
+_KIMI_VER_RE = re.compile(r"^(?:kimi-k|moonshot-v)(\d+(?:\.\d+)?)(?:-(.+))?$", re.IGNORECASE)
+_GROK_VER_RE = re.compile(r"^grok-?(\d+(?:\.\d+)?)(?:-(.+))?$", re.IGNORECASE)
+_LLAMA_VER_RE = re.compile(r"^llama-?(\d+(?:\.\d+)?)(?:-(.+))?$", re.IGNORECASE)
+_MISTRAL_VER_RE = re.compile(r"^(?:mistral|codestral|mixtral|pixtral|ministral)(?:-?(\d+(?:\.\d+)?))?(?:-(.+))?$", re.IGNORECASE)
+_GENERIC_VER_RE = re.compile(r"^([a-z][a-z0-9]*)[-_](\d+)(?:\.(\d+))?(?:-(.+))?$", re.IGNORECASE)
+
+_VENDOR_FAMILY_MAP: dict[str, str] = {
+    "openai": "codex",
+    "anthropic": "claude",
+    "google": "gemini",
+    "deepseek": "deepseek",
+    "qwen": "qwen",
+    "alibaba": "qwen",
+    "z-ai": "glm",
+    "zhipu": "glm",
+    "zhipuai": "glm",
+    "moonshotai": "kimi",
+    "moonshot": "kimi",
+    "x-ai": "grok",
+    "xai": "grok",
+    "meta-llama": "llama",
+    "mistralai": "mistral",
+}
 
 _VARIANT_FLAGSHIP_RANK: dict[str, int] = {
-    "astra": 75,
-    "opus": 72,
-    "reasoner": 65,
+    "astra": 78,
+    "opus": 75,
+    "heavy": 74,
+    "ultra": 72,
+    "max": 70,
+    "reasoner": 68,
+    "thinking": 66,
+    "carbon": 64,
+    "neon": 62,
     "pro": 60,
-    "codex": 55,
-    "sonnet": 52,
+    "large": 58,
+    "codex": 56,
+    "coder": 55,
+    "sonnet": 54,
+    "plus": 50,
     "sol": 45,
     "": 40,
+    "instruct": 38,
     "terra": 35,
-    "chat-latest": 25,
+    "turbo": 30,
+    "chat-latest": 26,
     "chat": 25,
     "flash": 24,
+    "hydrogen": 24,
+    "air": 23,
     "haiku": 22,
     "luna": 20,
-    "mini": 15,
-    "spark": 10,
+    "lite": 18,
+    "mini": 16,
+    "nano": 14,
+    "spark": 12,
 }
-_FAST_VARIANTS = frozenset({"sol", "mini", "luna", "spark", "terra", "flash", "haiku", "codex-spark"})
+_FAST_VARIANTS = frozenset({
+    "sol",
+    "mini",
+    "nano",
+    "luna",
+    "spark",
+    "terra",
+    "flash",
+    "hydrogen",
+    "haiku",
+    "lite",
+    "air",
+    "turbo",
+    "fast",
+    "codex-spark",
+})
+
+_NON_THINKING_PATTERNS = re.compile(
+    r"(?:^gpt-3\.5|^gpt-4(?:$|-(?:turbo|0\d|1\d|32k))|^gpt-4o(?!-reasoning)|"
+    r"^claude-3(?:[.-]0|[.-]5)?-(?:haiku|sonnet|opus)|"
+    r"^gemini-1\.[05]-|^gemini-2\.0-flash(?!-thinking)|"
+    r"^llama-3(?:\.[012])?-|^mistral-7b)",
+    re.IGNORECASE,
+)
 
 
 def normalize_version_tuple(raw: str) -> tuple[int, ...]:
@@ -102,6 +173,66 @@ def clamp_effort(
             return candidate, candidate != desired
     chosen = sorted(available)[0]
     return chosen, chosen != desired
+
+
+def _split_vendor_and_tags(slug: str) -> tuple[str, str, set[str]]:
+    """Strip OpenRouter vendor prefixes (`vendor/model:tag`) and return (vendor, core_slug, tags)."""
+    raw = str(slug or "").strip()
+    tags: set[str] = set()
+    if ":" in raw:
+        base, _, tag_part = raw.partition(":")
+        raw = base.strip()
+        for t in tag_part.split(":"):
+            tl = t.strip().lower()
+            if tl:
+                tags.add(tl)
+    vendor = ""
+    if "/" in raw:
+        parts = raw.split("/")
+        vendor = parts[0].strip().lower()
+        raw = parts[-1].strip()
+    return vendor, raw, tags
+
+
+def _strip_noise_tokens(core: str) -> str:
+    """Remove dates, parameter sizes (72b), context sizes (128k), and quant suffixes before version parsing."""
+    cleaned = _STRIP_DATE_RE.sub("", core)
+    cleaned = _STRIP_PARAM_RE.sub("", cleaned)
+    cleaned = _STRIP_CTX_RE.sub("", cleaned)
+    cleaned = _STRIP_QUANT_RE.sub("", cleaned)
+    return cleaned.strip("-_ ")
+
+
+def infer_model_thinking_support(slug: str, description: str = "") -> bool:
+    """Heuristically determine whether a model supports native reasoning/thinking parameters."""
+    _, core, tags = _split_vendor_and_tags(slug)
+    low = core.lower()
+    if "thinking" in tags or "thinking" in low or "reasoner" in low:
+        return True
+    if _NON_THINKING_PATTERNS.search(low):
+        return False
+    if re.match(r"^o\d", low):
+        return True
+    m_gpt = _GPT_VER_RE.match(low)
+    if m_gpt and int(m_gpt.group(1)) >= 5:
+        return True
+    if low.startswith("claude-"):
+        ver_key, _, _ = parse_model_slug(slug)
+        return (ver_key[1], ver_key[2]) >= (3, 7)
+    if low.startswith("gemini-"):
+        ver_key, _, _ = parse_model_slug(slug)
+        return (ver_key[1], ver_key[2]) >= (2, 5)
+    if low.startswith("deepseek-r") or low.startswith("qwq"):
+        return True
+    if low.startswith("grok-"):
+        ver_key, _, _ = parse_model_slug(slug)
+        return ver_key[1] >= 3
+    if low.startswith("glm-"):
+        ver_key, _, _ = parse_model_slug(slug)
+        return (ver_key[1], ver_key[2]) >= (4, 5)
+    if "reason" in description.lower() or "thinking" in description.lower():
+        return True
+    return False
 
 
 def parse_antigravity_models(
@@ -150,7 +281,7 @@ def parse_antigravity_models(
             else ("medium" if "medium" in effort_map else efforts[0])
         )
         default_slug = effort_map[default_eff]
-        tier = "flagship" if alias in ("carbon", "neon", "opus") else "fast"
+        tier = "flagship" if alias in ("carbon", "neon", "opus", "pro") else "fast"
         result.append(
             ModelCapabilities(
                 slug=default_slug,
@@ -209,47 +340,120 @@ def load_codex_models_cache(cache_path: Path | None = None) -> dict[str, dict[st
 
 
 def parse_model_slug(slug: str) -> tuple[tuple[int, int, int], str, str]:
-    """Return (version_key, variant, inferred_family) for generic OpenAI/Claude/Gemini/DeepSeek slugs."""
-    s = str(slug or "").strip()
-    m = _GPT_VER_RE.match(s)
+    """Return (version_key, variant, inferred_family) across OpenAI/Claude/Gemini/DeepSeek/Qwen/GLM/Kimi/Grok & OpenRouter."""
+    vendor, core_raw, tags = _split_vendor_and_tags(slug)
+    core = _strip_noise_tokens(core_raw)
+    vendor_family = _VENDOR_FAMILY_MAP.get(vendor, "")
+
+    m = _GPT_VER_RE.match(core)
     if m:
         major = int(m.group(1))
         minor = int(m.group(2)) if m.group(2) is not None else 0
         variant = (m.group(3) or "").lower()
         return (3, major, minor), variant, "codex"
-    m = _O_VER_RE.match(s)
+
+    m = _O_VER_RE.match(core)
     if m:
         major = int(m.group(1))
         minor = int(m.group(2)) if m.group(2) is not None else 0
         variant = (m.group(3) or "").lower()
         return (2, major, minor), variant, "codex"
-    m = _CLAUDE_MODEL_RE.match(s)
+
+    m = _CLAUDE_MODEL_RE.match(core)
     if m:
         vt = normalize_version_tuple(m.group(2))
         return (3, vt[0], vt[1] if len(vt) > 1 else 0), m.group(1).lower(), "claude"
-    m = _GEMINI_MODEL_RE.match(s)
+
+    m = _CLAUDE_ALT_RE.match(core)
+    if m:
+        vt = normalize_version_tuple(m.group(1))
+        return (3, vt[0], vt[1] if len(vt) > 1 else 0), m.group(2).lower(), "claude"
+
+    m = _GEMINI_MODEL_RE.match(core)
     if m:
         vt = normalize_version_tuple(m.group(1))
         return (3, vt[0], vt[1] if len(vt) > 1 else 0), m.group(2).lower(), "gemini"
-    m = _DEEPSEEK_VER_RE.match(s)
+
+    m = _DEEPSEEK_VER_RE.match(core)
     if m:
         tok = m.group(1).lower()
-        num = int(re.sub(r"[^\d]", "", tok) or "1")
-        return (2, num, 0), tok, "custom"
-    return (1, 0, 0), s.lower(), "custom"
+        extra_var = (m.group(2) or "").lower()
+        if tok == "reasoner":
+            return (3, 3, 2), "reasoner", "deepseek"
+        if tok == "chat":
+            return (3, 3, 1), "chat", "deepseek"
+        vt = normalize_version_tuple(re.sub(r"^[rv]", "", tok))
+        maj = vt[0]
+        mn = vt[1] if len(vt) > 1 else 0
+        if tok.startswith("r"):
+            # DeepSeek R1/R2 reasoning series competes at top flagship tier alongside V3+
+            return (3, max(3, maj + 2), mn), f"reasoner-{extra_var}".strip("-"), "deepseek"
+        return (3, maj, mn), extra_var or "chat", "deepseek"
+
+    m = _QWEN_VER_RE.match(core)
+    if m:
+        vt = normalize_version_tuple(m.group(1) or "2")
+        variant = (m.group(2) or ("thinking" if core.lower().startswith("qwq") else "")).lower()
+        return (2, vt[0], vt[1] if len(vt) > 1 else 0), variant, "qwen"
+
+    m = _GLM_VER_RE.match(core)
+    if m:
+        vt = normalize_version_tuple(m.group(1))
+        variant = (m.group(2) or "").lower()
+        return (2, vt[0], vt[1] if len(vt) > 1 else 0), variant, "glm"
+
+    m = _KIMI_VER_RE.match(core)
+    if m:
+        vt = normalize_version_tuple(m.group(1))
+        variant = (m.group(2) or "").lower()
+        return (2, vt[0], vt[1] if len(vt) > 1 else 0), variant, "kimi"
+
+    m = _GROK_VER_RE.match(core)
+    if m:
+        vt = normalize_version_tuple(m.group(1))
+        variant = (m.group(2) or "").lower()
+        return (3, vt[0], vt[1] if len(vt) > 1 else 0), variant, "grok"
+
+    m = _LLAMA_VER_RE.match(core)
+    if m:
+        vt = normalize_version_tuple(m.group(1))
+        variant = (m.group(2) or "").lower()
+        return (2, vt[0], vt[1] if len(vt) > 1 else 0), variant, "llama"
+
+    m = _MISTRAL_VER_RE.match(core)
+    if m:
+        vt = normalize_version_tuple(m.group(1) or "1")
+        variant = (m.group(2) or "").lower()
+        return (2, vt[0], vt[1] if len(vt) > 1 else 0), variant, "mistral"
+
+    m = _GENERIC_VER_RE.match(core)
+    if m:
+        major = int(m.group(2))
+        minor = int(m.group(3)) if m.group(3) is not None else 0
+        variant = (m.group(4) or "").lower()
+        fam = vendor_family or "custom"
+        return (2, major, minor), variant, fam
+
+    variant = core.lower()
+    if "thinking" in tags and "thinking" not in variant:
+        variant = f"{variant}-thinking"
+    return (1, 0, 0), variant, (vendor_family or "custom")
 
 
 def _variant_rank(variant: str) -> int:
     if variant in _VARIANT_FLAGSHIP_RANK:
         return _VARIANT_FLAGSHIP_RANK[variant]
+    best = 25
     for key, score in _VARIANT_FLAGSHIP_RANK.items():
         if key and key in variant:
-            return score
-    return 25
+            best = max(best, score)
+    return best
 
 
 def _is_fast_model(variant: str, description: str) -> bool:
-    if variant in _FAST_VARIANTS or any(k in variant for k in ("sol", "mini", "luna", "spark", "flash", "haiku")):
+    if variant in _FAST_VARIANTS or any(
+        k in variant for k in ("sol", "mini", "nano", "luna", "spark", "flash", "haiku", "lite", "air", "turbo", "fast")
+    ):
         return True
     low = description.lower()
     return "fast" in low or "affordable" in low or "efficient" in low
@@ -265,6 +469,8 @@ def build_ranked_catalog(
     fallback_model: str | None = None,
     allowlist: list[str] | None = None,
     supports_responses_api: bool = False,
+    pin_flagship: str | None = None,
+    pin_fast: str | None = None,
 ) -> tuple[list[ModelCapabilities], str | None, str | None, str | None, str]:
     """Merge live IDs & metadata cache, filter non-chat models, and identify flagship/fast/large_context."""
     if live_ids:
@@ -300,10 +506,26 @@ def build_ranked_catalog(
     entries: dict[str, dict[str, Any]] = {}
     for slug in sorted(filtered):
         meta = (cache_map or {}).get(slug)
+        _, _, tags = _split_vendor_and_tags(slug)
         ver_key, variant, inferred_family = parse_model_slug(slug)
-        family = default_family if default_family in ("codex", "claude", "gemini") else inferred_family
-        supported = tuple(meta["supported_efforts"]) if meta else ("low", "medium", "high", "xhigh")
-        auto_efforts = tuple(e for e in supported if e not in AUTO_DISALLOWED_EFFORTS) or ("low", "medium", "high")
+        if default_family in ("codex", "claude", "gemini") and inferred_family == "custom":
+            family = default_family
+        elif inferred_family != "custom":
+            family = inferred_family
+        else:
+            family = default_family or "custom"
+
+        desc = meta["description"] if meta else ""
+        supports_thinking = True if meta else infer_model_thinking_support(slug, desc)
+        if meta:
+            supported = tuple(meta["supported_efforts"])
+        elif supports_thinking:
+            supported = ("low", "medium", "high", "xhigh")
+        else:
+            supported = ("default",)
+        auto_efforts = tuple(e for e in supported if e not in AUTO_DISALLOWED_EFFORTS) or (
+            ("low", "medium", "high") if supports_thinking else ("default",)
+        )
         entries[slug] = {
             "slug": slug,
             "display_name": meta["display_name"] if meta else slug,
@@ -312,18 +534,21 @@ def build_ranked_catalog(
             "family": family,
             "priority": meta["priority"] if meta else 500,
             "context_window": meta["context_window"] if meta else None,
-            "default_effort": meta["default_effort"] if meta else "medium",
+            "default_effort": meta["default_effort"] if meta else ("medium" if supports_thinking else "default"),
             "supported_efforts": supported,
             "auto_efforts": auto_efforts,
-            "description": meta["description"] if meta else "",
+            "supports_thinking": supports_thinking,
+            "is_free_tag": "free" in tags,
+            "description": desc,
         }
 
     def flagship_sort(slug: str) -> tuple[Any, ...]:
         e = entries[slug]
-        return (e["ver_key"], _variant_rank(e["variant"]), -e["priority"], slug)
+        non_free = 0 if e["is_free_tag"] else 1
+        return (non_free, e["ver_key"], _variant_rank(e["variant"]), -e["priority"], slug)
 
     ranked = sorted(entries.keys(), key=flagship_sort, reverse=True)
-    flagship = ranked[0]
+    flagship = pin_flagship if (pin_flagship and pin_flagship in entries) else ranked[0]
     flag_ver = entries[flagship]["ver_key"]
 
     recent_pool = [
@@ -345,7 +570,7 @@ def build_ranked_catalog(
         big_ctx = 1 if (e["context_window"] or 0) >= 400_000 else 0
         return (fast_flag, e["ver_key"], big_ctx, -e["priority"], slug)
 
-    fast = sorted(recent_pool, key=fast_sort, reverse=True)[0]
+    fast = pin_fast if (pin_fast and pin_fast in entries) else sorted(recent_pool, key=fast_sort, reverse=True)[0]
 
     def large_sort(slug: str) -> tuple[Any, ...]:
         e = entries[slug]
@@ -356,8 +581,16 @@ def build_ranked_catalog(
     capabilities: list[ModelCapabilities] = []
     for slug in ranked:
         e = entries[slug]
-        tier = "flagship" if slug == flagship else ("fast" if slug == fast else ("large_context" if slug == large_context else "general"))
-        ver_str = f"{e['ver_key'][1]}.{e['ver_key'][2]}" if e["ver_key"][2] else (str(e["ver_key"][1]) if e["ver_key"][1] else "")
+        tier = (
+            "flagship"
+            if slug == flagship
+            else ("fast" if slug == fast else ("large_context" if slug == large_context else "general"))
+        )
+        ver_str = (
+            f"{e['ver_key'][1]}.{e['ver_key'][2]}"
+            if e["ver_key"][2]
+            else (str(e["ver_key"][1]) if e["ver_key"][1] else "")
+        )
         capabilities.append(
             ModelCapabilities(
                 slug=slug,
@@ -374,7 +607,7 @@ def build_ranked_catalog(
                 supported_efforts=e["supported_efforts"],
                 auto_efforts=e["auto_efforts"],
                 supports_responses_api=supports_responses_api,
-                supports_thinking=True,
+                supports_thinking=e["supports_thinking"],
                 verified=bool(live_ids),
                 description=e["description"],
             )

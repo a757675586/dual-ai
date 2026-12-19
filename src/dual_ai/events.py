@@ -116,6 +116,7 @@ def _normalize_active_runs_list(raw_runs: Any, *, now: float | None = None, prun
     out.sort(
         key=lambda r: (
             0 if str(r.get("status") or "") == "running" else 1,
+            0 if str(r.get("source") or "") in ("dual", "gateway") else 1,
             -float(r.get("last_event_at") or r.get("started_at") or 0.0),
         )
     )
@@ -276,6 +277,9 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
         entry["status"] = "running"
         entry["started_at"] = now
         entry.pop("ended_at", None)
+    elif ev_type == "worker.started" and str(entry.get("source") or "") in ("dual", "gateway"):
+        entry["status"] = "running"
+        entry.pop("ended_at", None)
     elif ev_type in ("run.completed", "run.error"):
         entry["status"] = "error" if ev_type == "run.error" else "completed"
         entry["ended_at"] = now
@@ -284,9 +288,14 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
     running = [r for r in normalized if str(r.get("status") or "") == "running"]
     running_ids = {r["run_id"] for r in running}
 
-    # Anti-flicker focus rule: switch focus on run.started, or when focused run ends (hand off to another still-running run).
+    # Anti-flicker focus rule: switch focus on run.started, external dual/gateway worker.started,
+    # or when focused run ends (hand off to another still-running run).
     focused = prev_focused
-    if ev_type == "run.started":
+    if ev_type == "run.started" or (
+        ev_type == "worker.started"
+        and str(entry.get("source") or "") in ("dual", "gateway")
+        and str(ev_dict.get("node") or "") not in ("", "hub")
+    ):
         focused = run_id
     elif ev_type in ("run.completed", "run.error"):
         if focused == run_id and running:
@@ -696,7 +705,7 @@ def list_run_history(limit: int = 50) -> list[dict[str, Any]]:
 
 
 def compute_run_metrics(history: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Compute aggregate routing KPIs (requests, reroutes, errors, last_error_run_id)."""
+    """Compute aggregate routing KPIs including compact token usage counters."""
     runs = history if history is not None else list_run_history(limit=50)
     requests = len(runs)
     reroutes = sum(int(r.get("reroutes") or 0) for r in runs)
@@ -707,11 +716,34 @@ def compute_run_metrics(history: list[dict[str, Any]] | None = None) -> dict[str
             errors += 1
             if not last_error_run_id:
                 last_error_run_id = str(r.get("run_id") or "")
+    usage_compact = {
+        "today_tokens": 0,
+        "today_input": 0,
+        "today_output": 0,
+        "today_reasoning": 0,
+        "today_cached": 0,
+        "all_time_tokens": 0,
+    }
+    try:
+        from dual_ai.usage_store import get_compact_usage_counters
+
+        u = get_compact_usage_counters()
+        usage_compact = {
+            "today_tokens": int(u.get("today_tokens") or 0),
+            "today_input": int(u.get("today_input") or 0),
+            "today_output": int(u.get("today_output") or 0),
+            "today_reasoning": int(u.get("today_reasoning") or 0),
+            "today_cached": int(u.get("today_cached") or 0),
+            "all_time_tokens": int(u.get("all_time_tokens") or 0),
+        }
+    except Exception:
+        pass
     return {
         "requests": requests,
         "reroutes": reroutes,
         "errors": errors,
         "last_error_run_id": last_error_run_id,
+        **usage_compact,
     }
 
 

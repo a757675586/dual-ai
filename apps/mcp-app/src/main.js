@@ -89,6 +89,16 @@ const ui = mountDualAIGlassUI({
   async runUpgrade(target = "engine") {
     return callTool("dual_ai_app_run_upgrade", { target });
   },
+  async syncModels(force = true) {
+    return callTool("dual_ai_app_sync_models", { force: Boolean(force) });
+  },
+  async getUsageStats() {
+    if (!connected) return null;
+    return callTool("dual_ai_app_usage_stats", {});
+  },
+  async resetUsageStats() {
+    return callTool("dual_ai_app_usage_reset", {});
+  },
 });
 
 function detectHostTheme(ctx) {

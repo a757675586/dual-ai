@@ -15,10 +15,12 @@ from dual_ai.providers.base import (
     safe_http_json,
 )
 from dual_ai.security import LOCAL_HOSTS, SecurityError, validate_endpoint, verify_provider_binding
-from dual_ai.types import ProviderConfig, ProviderStatus
+from dual_ai.sse_tap import extract_usage_from_json, is_param_rejection_400
+from dual_ai.types import InvokeResult, ProviderConfig, ProviderStatus
 
 
 THINKING_BUDGETS: dict[str, int] = {
+    "low": 1024,
     "medium": 4096,
     "high": 10240,
     "xhigh": 16384,
@@ -91,6 +93,8 @@ class AnthropicCompatAdapter(ProviderAdapter):
                 alias_override=self.provider_id,
                 fallback_model=self.config.default_model or "claude-sonnet-4-5",
                 allowlist=self.config.model_allowlist or None,
+                pin_flagship=self.config.pin_flagship or None,
+                pin_fast=self.config.pin_fast or None,
             )
             return ProviderStatus(
                 provider_id=self.provider_id,
@@ -116,19 +120,23 @@ class AnthropicCompatAdapter(ProviderAdapter):
                 notices=[str(exc)],
             )
 
-    def invoke(
+    def invoke_with_usage(
         self,
         prompt: str,
         *,
         model: str,
         effort: str | None = None,
         timeout_sec: int | None = None,
-    ) -> tuple[str, str]:
+        capability_hints: dict[str, Any] | None = None,
+    ) -> InvokeResult:
         base_url = self._verify_channel()
         headers = self._headers()
         eff_timeout = timeout_sec or effort_timeout(effort, self.config.timeout_sec)
+        hints = capability_hints or {}
+        suppress_thinking = bool(hints.get("suppress_thinking", False))
+        downgraded: str | None = None
 
-        budget = THINKING_BUDGETS.get(effort or "")
+        budget = None if suppress_thinking else THINKING_BUDGETS.get(effort or "")
         max_tokens = (budget + 4096) if budget else 4096
         payload: dict[str, Any] = {
             "model": model,
@@ -141,9 +149,10 @@ class AnthropicCompatAdapter(ProviderAdapter):
         status, body, raw = safe_http_json(
             "POST", base_url, "/v1/messages", headers=headers, body=payload, timeout_sec=eff_timeout
         )
-        if status == 400 and "thinking" in payload and "thinking" in raw.lower():
+        if "thinking" in payload and is_param_rejection_400(status, body, raw, ("thinking", "budget_tokens")):
             payload.pop("thinking", None)
             payload["max_tokens"] = 4096
+            downgraded = "thinking"
             status, body, raw = safe_http_json(
                 "POST", base_url, "/v1/messages", headers=headers, body=payload, timeout_sec=eff_timeout
             )
@@ -158,4 +167,21 @@ class AnthropicCompatAdapter(ProviderAdapter):
         reply = "\n".join(p for p in parts if p).strip()
         if not reply:
             classify_error("empty anthropic response", self.provider_id)
-        return str(body.get("model") or model), reply
+        usage = extract_usage_from_json(body, "anthropic")
+        return InvokeResult(
+            model=str(body.get("model") or model),
+            text=reply,
+            usage=usage,
+            downgraded_capability=downgraded,
+        )
+
+    def invoke(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        effort: str | None = None,
+        timeout_sec: int | None = None,
+    ) -> tuple[str, str]:
+        res = self.invoke_with_usage(prompt, model=model, effort=effort, timeout_sec=timeout_sec)
+        return res.model, res.text

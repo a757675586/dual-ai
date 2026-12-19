@@ -56,6 +56,7 @@ from dual_ai.security import (
     redact_secrets,
 )
 from dual_ai.updater import check_for_updates, download_desktop_update, perform_engine_upgrade
+from dual_ai.usage_store import get_usage_summary, reset_usage
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -391,6 +392,10 @@ def _make_handler(broker: HudBroker, html_template: str):
                 self._send_json(HTTPStatus.OK, redact_obj(check_for_updates()))
                 return
 
+            if path == "/api/usage/stats":
+                self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "usage": get_usage_summary()}))
+                return
+
             if path == "/events":
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -518,6 +523,28 @@ def _make_handler(broker: HudBroker, html_template: str):
                     broker.invalidate_runtime()
                     self._send_json(HTTPStatus.OK, redact_obj(res))
                 except (ValueError, SecurityError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/models/sync":
+                try:
+                    from dual_ai.orchestrator import DualAIOrchestrator
+
+                    force_sync = bool(body.get("force", True))
+                    orch = DualAIOrchestrator(load_config())
+                    reg = orch.sync_models(force=force_sync)
+                    broker.invalidate_status()
+                    broker.invalidate_runtime()
+                    self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "registry": reg, "runtime": get_gateway_runtime_status()}))
+                except (ValueError, SecurityError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/usage/reset":
+                try:
+                    stats = reset_usage()
+                    self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "usage": stats}))
+                except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 

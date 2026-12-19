@@ -8,8 +8,16 @@ import time
 import uuid
 from typing import Any
 
-from dual_ai.config import load_config
+from dual_ai.config import default_routing_config, load_config
 from dual_ai.events import RunEventBus, has_run_history, read_active_runs, read_current_run, sanitize_run_id
+from dual_ai.model_registry import (
+    build_registry_summary,
+    is_capability_suppressed,
+    load_registry,
+    merge_provider_snapshot,
+    record_negative_capability,
+    sync_all_providers,
+)
 from dual_ai.provider_store import describe_provider_credentials
 from dual_ai.providers import ProviderAdapter, ProviderLimitReached, ProviderUnavailable, build_adapters
 from dual_ai.router import (
@@ -20,7 +28,8 @@ from dual_ai.router import (
     select_diverse_debate_panel,
 )
 from dual_ai.security import load_safe_materials, redact_secrets
-from dual_ai.types import ModelCapabilities, ProviderConfig, ProviderStatus, RouteDecision, WorkerResult
+from dual_ai.types import InvokeResult, ModelCapabilities, ProviderConfig, ProviderStatus, RouteDecision, WorkerResult
+from dual_ai.usage_store import record_usage
 
 
 def _resolve_orchestrator_run(
@@ -87,9 +96,12 @@ class DualAIOrchestrator:
         config: dict[str, Any] | None = None,
         *,
         adapters: dict[str, ProviderAdapter] | None = None,
+        persist_telemetry: bool | None = None,
     ) -> None:
         self.config = config or load_config()
         self.adapters = adapters if adapters is not None else build_adapters(self.config.get("providers") or [])
+        self._persist_telemetry = (adapters is None) if persist_telemetry is None else bool(persist_telemetry)
+        self._last_statuses: dict[str, ProviderStatus] = {}
 
     def _enrich_status(self, st: ProviderStatus) -> ProviderStatus:
         cfg = next((p for p in (self.config.get("providers") or []) if p.id == st.provider_id), None)
@@ -140,7 +152,41 @@ class DualAIOrchestrator:
                     )
         order = {pid: i for i, pid in enumerate(selected.keys())}
         results.sort(key=lambda s: order.get(s.provider_id, 999))
+        for st in results:
+            self._last_statuses[st.provider_id] = st
+            if self._persist_telemetry:
+                try:
+                    rt_cfg = self.config.get("routing") or default_routing_config()
+                    merge_provider_snapshot(
+                        st,
+                        lease_hours=float(rt_cfg.get("auto_refresh_hours", 6) or 6),
+                    )
+                except Exception:
+                    pass
         return results
+
+    def sync_models(self, *, force: bool = True) -> dict[str, Any]:
+        """Refresh latest model catalogs for all enabled providers and persist to models_registry.json."""
+        def _fetch_one(pc: ProviderConfig) -> ProviderStatus:
+            adapter = self.adapters.get(pc.id)
+            if adapter is None:
+                built = build_adapters([pc])
+                adapter = built.get(pc.id)
+            if adapter is None:
+                return self._enrich_status(
+                    ProviderStatus(
+                        provider_id=pc.id,
+                        kind=pc.kind,
+                        display_name=pc.display_name or pc.id,
+                        available=False,
+                        error=f"找不到渠道适配器：{pc.kind}",
+                    )
+                )
+            st = self._enrich_status(adapter.check_status())
+            self._last_statuses[pc.id] = st
+            return st
+
+        return sync_all_providers(self.config, fetcher=_fetch_one, force=force)
 
     def build_status_report(self, *, leader: str = "cli") -> dict[str, Any]:
         statuses = self.check_all_status()
@@ -214,6 +260,8 @@ class DualAIOrchestrator:
             "google_models": google_models,
             "providers": [st.to_public_dict() for st in all_statuses],
             "roster": roster,
+            "routing": dict(self.config.get("routing") or default_routing_config()),
+            "registry": build_registry_summary(self.config) if self._persist_telemetry else None,
             "notices": list(dict.fromkeys(notices)),
         }
         if codex_api is not None:
@@ -320,6 +368,36 @@ class DualAIOrchestrator:
                 roster.append(entry)
         return roster
 
+    def _build_capability_hints(self, decision: RouteDecision, adapter: ProviderAdapter) -> dict[str, Any]:
+        hints: dict[str, Any] = {}
+        st = self._last_statuses.get(decision.provider_id)
+        if st is not None:
+            if isinstance(st.metadata, dict) and isinstance(st.metadata.get("cli_capabilities"), dict):
+                hints["cli_capabilities"] = dict(st.metadata["cli_capabilities"])
+            for cap in st.models:
+                if cap.slug == decision.model or decision.model in cap.effort_model_map.values() or cap.alias == decision.alias:
+                    if cap.effort_model_map:
+                        hints["effort_model_map"] = dict(cap.effort_model_map)
+                    break
+        if self._persist_telemetry:
+            try:
+                reg = load_registry()
+                if is_capability_suppressed(
+                    decision.provider_id,
+                    decision.model,
+                    "thinking",
+                    base_url=adapter.config.base_url,
+                    registry=reg,
+                ):
+                    hints["suppress_thinking"] = True
+                if "cli_capabilities" not in hints:
+                    p_entry = (reg.get("providers") or {}).get(decision.provider_id)
+                    if isinstance(p_entry, dict) and isinstance(p_entry.get("cli_capabilities"), dict):
+                        hints["cli_capabilities"] = dict(p_entry["cli_capabilities"])
+            except Exception:
+                pass
+        return hints
+
     def _run_worker(
         self,
         decision: RouteDecision,
@@ -344,11 +422,53 @@ class DualAIOrchestrator:
             files=files,
             payload={"decision": decision.to_dict()},
         )
+        hints = self._build_capability_hints(decision, adapter)
         t0 = time.monotonic()
-        actual_model, reply = adapter.invoke(prompt, model=decision.model, effort=decision.effort, timeout_sec=timeout_cap_sec)
+        if hasattr(adapter, "invoke_with_usage"):
+            inv_res = adapter.invoke_with_usage(
+                prompt,
+                model=decision.model,
+                effort=decision.effort,
+                timeout_sec=timeout_cap_sec,
+                capability_hints=hints,
+            )
+        else:
+            m_out, txt_out = adapter.invoke(
+                prompt,
+                model=decision.model,
+                effort=decision.effort,
+                timeout_sec=timeout_cap_sec,
+            )
+            inv_res = InvokeResult(model=m_out, text=txt_out, usage=None)
         dur_ms = int((time.monotonic() - t0) * 1000)
-        safe_reply = redact_secrets(reply)
+        actual_model = inv_res.model
+        safe_reply = redact_secrets(inv_res.text)
+        usage_dict = inv_res.usage.to_dict() if inv_res.usage and not inv_res.usage.is_empty() else None
+
+        if self._persist_telemetry:
+            if inv_res.downgraded_capability:
+                record_negative_capability(
+                    decision.provider_id,
+                    decision.model,
+                    inv_res.downgraded_capability,
+                    base_url=adapter.config.base_url,
+                )
+            if inv_res.usage and not inv_res.usage.is_empty():
+                record_usage(
+                    provider_id=decision.provider_id,
+                    model=actual_model,
+                    usage=inv_res.usage,
+                    source="dual",
+                )
+
         snippet = safe_reply.splitlines()[0][:140] if safe_reply else ""
+        ev_payload: dict[str, Any] = {
+            "duration_ms": dur_ms,
+            "response": safe_reply,
+            "decision": decision.to_dict(),
+        }
+        if usage_dict is not None:
+            ev_payload["usage"] = usage_dict
         bus.emit(
             "worker.completed",
             phase=stage,
@@ -357,11 +477,7 @@ class DualAIOrchestrator:
             effort=decision.effort,
             summary=snippet or f"{decision.alias} 已返回结论 ({dur_ms}ms)",
             files=files,
-            payload={
-                "duration_ms": dur_ms,
-                "response": safe_reply,
-                "decision": decision.to_dict(),
-            },
+            payload=ev_payload,
         )
         return WorkerResult(
             alias=decision.alias,
@@ -373,6 +489,7 @@ class DualAIOrchestrator:
             role_tag=decision.role_tag,
             stage=stage,
             routing_reason=decision.reason,
+            usage=usage_dict,
         )
 
     def _guard_recursion(self) -> None:
@@ -460,6 +577,7 @@ class DualAIOrchestrator:
             requested_effort=requested_effort,
             exact_model=exact_model,
             allow_paid_fallback=bool(self.config.get("allow_paid_fallback", False)),
+            routing_config=self.config.get("routing"),
         )
 
         bus.emit(
@@ -544,6 +662,7 @@ class DualAIOrchestrator:
                     effort=worker_res.effort,
                     routing_reason=worker_res.routing_reason,
                     duration_ms=worker_res.duration_ms,
+                    usage=worker_res.usage,
                     response=worker_res.response,
                 )
             except ProviderUnavailable as exc:
@@ -633,6 +752,7 @@ class DualAIOrchestrator:
             requested_effort=requested_effort,
             max_members=max_members,
             allow_paid_fallback=bool(self.config.get("allow_paid_fallback", False)),
+            routing_config=self.config.get("routing"),
         )
         bus.emit(
             "phase.route",
@@ -667,7 +787,15 @@ class DualAIOrchestrator:
         results: list[dict[str, Any]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(panel))) as pool:
             futs = {
-                pool.submit(self._run_worker, decision, prompt, stage="review", bus=bus, files=file_list): decision
+                pool.submit(
+                    self._run_worker,
+                    decision,
+                    prompt,
+                    stage="review",
+                    bus=bus,
+                    files=file_list,
+                    timeout_cap_sec=timeout_cap_sec,
+                ): decision
                 for decision in panel
             }
             for fut in concurrent.futures.as_completed(futs):
@@ -778,9 +906,10 @@ class DualAIOrchestrator:
             ("review", "review", "以独立审查者身份挑刺：找出上一阶段的逻辑漏洞、并发/安全隐患与反例。"),
             ("verify", "verify", "对照原始需求与审查意见，给出最终验收清单与是否可交付的判断。"),
         ]
-        plan_stages: list[tuple[str, str, RouteDecision]] = []
+        plan_stages: list[tuple[str, str, list[RouteDecision]]] = []
         last_alias: str | None = None
         allow_paid = bool(self.config.get("allow_paid_fallback", False))
+        rt_cfg = self.config.get("routing")
         for phase, sub_mode, directive in stage_specs:
             # Prefer a different model from the immediately preceding stage for true cross-checking!
             stage_excluded = list(excluded) + ([last_alias] if last_alias else [])
@@ -794,6 +923,7 @@ class DualAIOrchestrator:
                 excluded=stage_excluded,
                 requested_effort=requested_effort,
                 allow_paid_fallback=allow_paid,
+                routing_config=rt_cfg,
             )
             if not cands:
                 cands = select_candidates(
@@ -806,22 +936,23 @@ class DualAIOrchestrator:
                     excluded=excluded,
                     requested_effort=requested_effort,
                     allow_paid_fallback=allow_paid,
+                    routing_config=rt_cfg,
                 )
             if cands:
-                plan_stages.append((phase, directive, cands[0]))
+                plan_stages.append((phase, directive, cands))
                 last_alias = cands[0].alias
 
         bus.emit(
             "phase.route",
             phase="route",
             node="hub",
-            summary="Swarm 编排链：" + " → ".join(f"{ph.upper()}:{d.alias}({d.model})" for ph, _, d in plan_stages),
+            summary="Swarm 编排链：" + " → ".join(f"{ph.upper()}:{cs[0].alias}({cs[0].model})" for ph, _, cs in plan_stages),
             files=file_list,
             payload={
                 "roster": roster,
                 "provider_count": sum(1 for st in statuses if st.available),
                 "model_count": sum(len(st.models) for st in statuses if st.available),
-                "stages": [{"phase": ph, **d.to_dict()} for ph, _, d in plan_stages],
+                "stages": [{"phase": ph, **cs[0].to_dict()} for ph, _, cs in plan_stages],
             },
         )
         if not plan_stages:
@@ -835,14 +966,14 @@ class DualAIOrchestrator:
                 "leader": leader,
                 "mode": "swarm",
                 "dry_run": True,
-                "stages": [{"phase": ph, **d.to_dict()} for ph, _, d in plan_stages],
+                "stages": [{"phase": ph, **cs[0].to_dict()} for ph, _, cs in plan_stages],
                 "notices": notices,
             }
 
         stage_outputs: list[dict[str, Any]] = []
         accumulated = ""
         failed_stage: dict[str, Any] | None = None
-        for phase, directive, decision in plan_stages:
+        for phase, directive, stage_cands in plan_stages:
             prompt = _build_worker_prompt(
                 leader,
                 phase,
@@ -851,22 +982,36 @@ class DualAIOrchestrator:
                 role_instruction=directive,
                 stage_context=accumulated[-12000:],
             )
-            try:
-                res = self._run_worker(
-                    decision,
-                    prompt,
-                    stage=phase,
-                    bus=bus,
-                    files=file_list,
-                    stage_summary=f"[{phase.upper()}] {decision.alias} ({decision.model} · {decision.effort}) 执行中…",
-                )
-                stage_outputs.append(res.to_dict())
-                accumulated += f"\n\n### Stage {phase.upper()} ({res.alias} / {res.model}):\n{res.response[:4000]}"
-            except Exception as exc:
-                err = redact_secrets(str(exc))
-                notices.append(f"[{phase}] {decision.alias}: {err}")
-                failed_stage = {"phase": phase, "alias": decision.alias, "model": decision.model, "error": err}
-                bus.emit("worker.failed", phase=phase, node=decision.alias, model=decision.model, summary=err, files=file_list)
+            stage_ok = False
+            last_err = ""
+            last_dec = stage_cands[0]
+            for decision in stage_cands[:3]:
+                last_dec = decision
+                try:
+                    res = self._run_worker(
+                        decision,
+                        prompt,
+                        stage=phase,
+                        bus=bus,
+                        files=file_list,
+                        stage_summary=f"[{phase.upper()}] {decision.alias} ({decision.model} · {decision.effort}) 执行中…",
+                        timeout_cap_sec=timeout_cap_sec,
+                    )
+                    stage_outputs.append(res.to_dict())
+                    accumulated += f"\n\n### Stage {phase.upper()} ({res.alias} / {res.model}):\n{res.response[:4000]}"
+                    stage_ok = True
+                    break
+                except ProviderUnavailable as exc:
+                    last_err = redact_secrets(str(exc))
+                    notices.append(f"[{phase}] {decision.alias}: {last_err}")
+                    bus.emit("worker.failed", phase=phase, node=decision.alias, model=decision.model, summary=last_err, files=file_list)
+                except Exception as exc:
+                    last_err = redact_secrets(str(exc))
+                    notices.append(f"[{phase}] {decision.alias}: {last_err}")
+                    bus.emit("worker.failed", phase=phase, node=decision.alias, model=decision.model, summary=last_err, files=file_list)
+                    break
+            if not stage_ok:
+                failed_stage = {"phase": phase, "alias": last_dec.alias, "model": last_dec.model, "error": last_err}
                 break
 
         if failed_stage is not None:
