@@ -571,7 +571,8 @@ def rank_gateway_candidates(
         # Quota check & low-quota graceful downgrade
         eff_tier = assessment.tier
         eff_effort = assessment.effort
-        rem_pct = _registry_remaining_pct(reg_entry, p_fam if p_fam != "custom" else req_family)
+        quota_fam = req_family if (req_family and req_family != "custom") else p_fam
+        rem_pct = _registry_remaining_pct(reg_entry, quota_fam)
         if rem_pct <= 0 and not explicit_pid:
             continue
         if rem_pct < low_quota_pct:
@@ -1010,8 +1011,11 @@ def _open_upstream_http(
             conn.set_tunnel(host, port)
         else:
             conn = http.client.HTTPConnection(host, port, timeout=timeout_sec)
-    req_headers = {"Host": parsed.netloc, "Content-Type": "application/json", "Accept-Encoding": "identity"}
-    req_headers.update(headers)
+    req_headers = {"Host": parsed.netloc, "Content-Type": "application/json"}
+    for hk, hv in headers.items():
+        if str(hk).lower() != "accept-encoding":
+            req_headers[hk] = hv
+    req_headers["Accept-Encoding"] = "identity"
     conn.request("POST", full_path, body=body_bytes, headers=req_headers)
     resp = conn.getresponse()
     return conn, resp
@@ -1055,6 +1059,15 @@ _GEMINI_BUDGETS = {"low": 1024, "medium": 4096, "high": 12288, "xhigh": 24576, "
 _GEMINI_LEVELS = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH", "xhigh": "HIGH", "max": "HIGH"}
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    try:
+        if isinstance(val, bool):
+            return 0
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _extract_client_explicit_effort(in_protocol: str, in_body: dict[str, Any]) -> tuple[bool, str | None]:
     """Return (has_explicit_reasoning_param, normalized_effort) from client request."""
     if not isinstance(in_body, dict):
@@ -1068,7 +1081,7 @@ def _extract_client_explicit_effort(in_protocol: str, in_body: dict[str, Any]) -
             return True, eff if eff in ("low", "medium", "high", "xhigh", "max") else None
     elif in_protocol == "anthropic":
         if "thinking" in in_body and isinstance(in_body["thinking"], dict):
-            b = int(in_body["thinking"].get("budget_tokens") or 0)
+            b = _safe_nonneg_int(in_body["thinking"].get("budget_tokens"))
             if b >= 16000:
                 return True, "xhigh"
             if b >= 8000:
@@ -1086,7 +1099,7 @@ def _extract_client_explicit_effort(in_protocol: str, in_body: dict[str, Any]) -
             lvl = str(tc.get("thinkingLevel") or "").strip().lower()
             if lvl in ("low", "medium", "high"):
                 return True, lvl
-            b = int(tc.get("thinkingBudget") or 0)
+            b = _safe_nonneg_int(tc.get("thinkingBudget"))
             if b >= 20000:
                 return True, "xhigh"
             if b >= 8000:
@@ -1542,8 +1555,21 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
             return bool(provided) and hmac.compare_digest(provided, expected)
 
         def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or 0)
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                raise ValueError("不支持 Transfer-Encoding 分块请求体，请提供明确 Content-Length。")
+            cl_values = self.headers.get_all("Content-Length") or []
+            if len(cl_values) > 1 and len({str(v).strip() for v in cl_values}) > 1:
+                self.close_connection = True
+                raise ValueError("存在冲突的 Content-Length 请求头。")
+            raw_cl = str(cl_values[0]).strip() if cl_values else "0"
+            try:
+                length = int(raw_cl)
+            except (TypeError, ValueError) as exc:
+                self.close_connection = True
+                raise ValueError("非法 Content-Length 请求头。") from exc
             if length < 0 or length > _MAX_REQUEST_BYTES:
+                self.close_connection = True
                 raise ValueError("请求体体积超出安全上限（16 MiB）。")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             data = json.loads(raw.decode("utf-8", errors="replace"))
@@ -1944,7 +1970,12 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 capability_hints=hints,
                             )
                         else:
-                            m_out, txt_out = adapter.invoke(prompt, model=cand.model, timeout_sec=timeout_sec)
+                            m_out, txt_out = adapter.invoke(
+                                prompt,
+                                model=cand.model,
+                                effort=effective_effort or None,
+                                timeout_sec=timeout_sec,
+                            )
                             inv_res = InvokeResult(model=m_out, text=txt_out, usage=None)
                         dur_ms = int((time.monotonic() - t0) * 1000)
                         used_model = inv_res.model or cand.model
@@ -1958,7 +1989,14 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 source="cli_est",
                             )
                         if cli_usage and not cli_usage.is_empty():
-                            record_usage(provider_id=cand.provider.id, model=used_model, usage=cli_usage, source="gateway")
+                            record_usage(
+                                provider_id=cand.provider.id,
+                                model=used_model,
+                                usage=cli_usage,
+                                source="gateway",
+                                effort=str(effective_effort or ""),
+                                tier=str(cand.tier or ""),
+                            )
                         if stream:
                             chunks = _format_text_as_protocol_sse(protocol, model=used_model, text=reply_text, response_endpoint=endpoint, usage=cli_usage)
                             response_started = True
@@ -2070,10 +2108,12 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         timeout_sec=timeout_sec,
                     )
                     status = int(up_resp.status)
+                    prefetched_err_body: str | None = None
 
                     # Pre-header-commit single retry if upstream 400 explicitly rejects an auto-injected field
                     if status == 400 and auto_injected:
                         raw_err_400 = up_resp.read(4096).decode("utf-8", errors="replace")
+                        prefetched_err_body = raw_err_400
                         try:
                             err_json_400 = json.loads(raw_err_400) if raw_err_400.strip() else None
                         except ValueError:
@@ -2104,6 +2144,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             record_negative_capability(cand.provider.id, cand.model, "thinking", base_url=cand.provider.base_url)
                             stripped_any = True
                         if stripped_any:
+                            prefetched_err_body = None
                             try:
                                 up_resp.close()
                                 conn.close()
@@ -2122,16 +2163,20 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                     if 200 <= status < 300:
                         if is_native and stream:
                             ct = up_resp.getheader("Content-Type") or "text/event-stream; charset=utf-8"
+                            ce = str(up_resp.getheader("Content-Encoding") or "").strip().lower()
+                            is_compressed = bool(ce and ce != "identity")
                             tap_proto = (
                                 "anthropic"
                                 if cand.provider.kind == "anthropic_compat"
                                 else ("gemini" if cand.provider.kind == "gemini_api" else "openai")
                             )
-                            sse_tap = BoundedSSETap(tap_proto)
+                            sse_tap = None if is_compressed else BoundedSSETap(tap_proto)
                             response_started = True
                             self.send_response(status)
                             self._send_cors_headers()
                             self.send_header("Content-Type", ct)
+                            if is_compressed:
+                                self.send_header("Content-Encoding", ce)
                             self.send_header("Cache-Control", "no-cache")
                             self.send_header("Connection", "close")
                             self.end_headers()
@@ -2142,13 +2187,31 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 if not chunk:
                                     break
                                 total_bytes += len(chunk)
-                                sse_tap.feed(chunk)
+                                if sse_tap is not None:
+                                    sse_tap.feed(chunk)
                                 self.wfile.write(chunk)
                                 self.wfile.flush()
                             dur_ms = int((time.monotonic() - t0) * 1000)
-                            stream_usage = sse_tap.finalize(fallback_input_tokens=est_in_tokens)
+                            if sse_tap is not None:
+                                stream_usage = sse_tap.finalize(fallback_input_tokens=est_in_tokens)
+                            elif total_bytes > 0 or est_in_tokens > 0:
+                                stream_usage = TokenUsage(
+                                    input_tokens=est_in_tokens,
+                                    output_tokens=max(1, total_bytes // 6),
+                                    estimated=True,
+                                    source=f"{tap_proto}_compressed_est",
+                                )
+                            else:
+                                stream_usage = None
                             if stream_usage and not stream_usage.is_empty():
-                                record_usage(provider_id=cand.provider.id, model=cand.model, usage=stream_usage, source="gateway")
+                                record_usage(
+                                    provider_id=cand.provider.id,
+                                    model=cand.model,
+                                    usage=stream_usage,
+                                    source="gateway",
+                                    effort=str(applied_effort or cand.effort or ""),
+                                    tier=str(cand.tier or ""),
+                                )
                             ev_stream_payload: dict[str, Any] = {
                                 "duration_ms": dur_ms,
                                 "status_code": status,
@@ -2193,10 +2256,17 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         if is_native:
                             ct = up_resp.getheader("Content-Type") or "application/json; charset=utf-8"
                             preview = _extract_text_from_upstream_json(cand.provider.kind, up_json_parsed)[:1000] if isinstance(up_json_parsed, dict) else ""
-                            if http_usage is None and preview:
+                            if http_usage is None and (raw_up or est_in_tokens > 0):
                                 http_usage = TokenUsage(input_tokens=est_in_tokens, output_tokens=max(1, len(raw_up) // 6), estimated=True, source=f"{up_proto}_est")
                             if http_usage and not http_usage.is_empty():
-                                record_usage(provider_id=cand.provider.id, model=cand.model, usage=http_usage, source="gateway")
+                                record_usage(
+                                    provider_id=cand.provider.id,
+                                    model=cand.model,
+                                    usage=http_usage,
+                                    source="gateway",
+                                    effort=str(applied_effort or cand.effort or ""),
+                                    tier=str(cand.tier or ""),
+                                )
                             response_started = True
                             self.send_response(status)
                             self._send_cors_headers()
@@ -2208,10 +2278,18 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         else:
                             reply_text = _extract_text_from_upstream_json(cand.provider.kind, up_json_parsed)
                             preview = reply_text[:1000]
-                            if http_usage is None and reply_text:
-                                http_usage = TokenUsage(input_tokens=est_in_tokens, output_tokens=max(1, len(reply_text) // 4), estimated=True, source=f"{up_proto}_est")
+                            if http_usage is None and (reply_text or raw_up or est_in_tokens > 0):
+                                est_out_tok = max(1, len(reply_text) // 4) if reply_text else max(1, len(raw_up) // 6)
+                                http_usage = TokenUsage(input_tokens=est_in_tokens, output_tokens=est_out_tok, estimated=True, source=f"{up_proto}_est")
                             if http_usage and not http_usage.is_empty():
-                                record_usage(provider_id=cand.provider.id, model=cand.model, usage=http_usage, source="gateway")
+                                record_usage(
+                                    provider_id=cand.provider.id,
+                                    model=cand.model,
+                                    usage=http_usage,
+                                    source="gateway",
+                                    effort=str(applied_effort or cand.effort or ""),
+                                    tier=str(cand.tier or ""),
+                                )
                             if stream:
                                 chunks = _format_text_as_protocol_sse(protocol, model=cand.model, text=reply_text, response_endpoint=endpoint, usage=http_usage)
                                 response_started = True
@@ -2258,7 +2336,11 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         return
 
                     # Non-2xx upstream status
-                    err_body = up_resp.read(4096).decode("utf-8", errors="replace")
+                    err_body = (
+                        prefetched_err_body
+                        if prefetched_err_body is not None
+                        else up_resp.read(4096).decode("utf-8", errors="replace")
+                    )
                     dur_ms = int((time.monotonic() - t0) * 1000)
                     err_tag = f"HTTP {status}" + (" 限流" if status == 429 else "")
                     safe_err = redact_secrets(err_body.strip())[:180] or err_tag

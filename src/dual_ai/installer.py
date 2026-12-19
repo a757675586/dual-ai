@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import uuid
@@ -403,10 +404,17 @@ def install_hosts(
         "targets": all_installed_targets,
         "records": merged_records,
     }
-    with cross_process_lock(mpath.parent / "install.lock"):
-        tmp_m = mpath.with_name(f".{mpath.name}.{os.getpid()}.tmp")
-        tmp_m.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp_m.replace(mpath)
+    def _write_manifest_atomic(obj: dict[str, Any]) -> None:
+        with cross_process_lock(mpath.parent / "install.lock"):
+            tmp_m = mpath.with_name(f".{mpath.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                tmp_m.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                tmp_m.replace(mpath)
+            except Exception:
+                tmp_m.unlink(missing_ok=True)
+                raise
+
+    _write_manifest_atomic(manifest)
 
     # Phase 2: Atomic writes with automatic reverse-order rollback on ANY partial failure.
     applied: list[dict[str, Any]] = []
@@ -439,11 +447,11 @@ def install_hosts(
             except Exception:
                 pass
         manifest["status"] = "rolled_back"
-        mpath.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _write_manifest_atomic(manifest)
         raise
 
     manifest["status"] = "completed"
-    mpath.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _write_manifest_atomic(manifest)
     return {
         "ok": True,
         "installed_at": stamp,

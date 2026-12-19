@@ -225,6 +225,11 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
             "protocol": str(payload.get("protocol") or ""),
             "leader": str(payload.get("leader") or ""),
             "workspace": str(payload.get("workspace") or ""),
+            "workspace_path": str(payload.get("workspace_path") or ""),
+            "dialog_title": str(payload.get("dialog_title") or "")[:64],
+            "is_subagent": bool(payload.get("is_subagent", False)),
+            "subagent_role": str(payload.get("subagent_role") or "")[:40],
+            "workflow": str(payload.get("workflow") or ""),
             "conversation_id": str(payload.get("conversation_id") or ""),
             "node": str(ev_dict.get("node") or "hub"),
             "model": str(ev_dict.get("model") or payload.get("requested_model") or ""),
@@ -266,6 +271,16 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
             entry["brief"] = str(payload["brief"])[:160]
         if payload.get("workspace") and not entry.get("workspace"):
             entry["workspace"] = str(payload["workspace"])
+        if payload.get("workspace_path") and not entry.get("workspace_path"):
+            entry["workspace_path"] = str(payload["workspace_path"])
+        if payload.get("dialog_title") and not entry.get("dialog_title"):
+            entry["dialog_title"] = str(payload["dialog_title"])[:64]
+        if payload.get("subagent_role") and not entry.get("subagent_role"):
+            entry["subagent_role"] = str(payload["subagent_role"])[:40]
+        if payload.get("is_subagent"):
+            entry["is_subagent"] = True
+        if payload.get("workflow") and not entry.get("workflow"):
+            entry["workflow"] = str(payload["workflow"])
         if payload.get("conversation_id") and not entry.get("conversation_id"):
             entry["conversation_id"] = str(payload["conversation_id"])
         if payload.get("upgrade_source"):
@@ -273,11 +288,12 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
         if payload.get("upgrade_mode"):
             entry["mode"] = str(payload["upgrade_mode"])
 
-    if ev_type == "run.started":
+    already_terminal = str(entry.get("status") or "") in ("completed", "error")
+    if ev_type == "run.started" and not already_terminal:
         entry["status"] = "running"
         entry["started_at"] = now
         entry.pop("ended_at", None)
-    elif ev_type == "worker.started" and str(entry.get("source") or "") in ("dual", "gateway"):
+    elif ev_type == "worker.started" and not already_terminal and str(entry.get("source") or "") in ("dual", "gateway"):
         entry["status"] = "running"
         entry.pop("ended_at", None)
     elif ev_type in ("run.completed", "run.error"):
@@ -288,10 +304,10 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
     running = [r for r in normalized if str(r.get("status") or "") == "running"]
     running_ids = {r["run_id"] for r in running}
 
-    # Anti-flicker focus rule: switch focus on run.started, external dual/gateway worker.started,
+    # Anti-flicker focus rule: switch focus on non-subagent run.started, external dual/gateway worker.started,
     # or when focused run ends (hand off to another still-running run).
     focused = prev_focused
-    if ev_type == "run.started" or (
+    if (ev_type == "run.started" and not bool(entry.get("is_subagent", False))) or (
         ev_type == "worker.started"
         and str(entry.get("source") or "") in ("dual", "gateway")
         and str(ev_dict.get("node") or "") not in ("", "hub")
@@ -717,6 +733,7 @@ def compute_run_metrics(history: list[dict[str, Any]] | None = None) -> dict[str
             if not last_error_run_id:
                 last_error_run_id = str(r.get("run_id") or "")
     usage_compact = {
+        "usage_day": "",
         "today_tokens": 0,
         "today_input": 0,
         "today_output": 0,
@@ -729,6 +746,7 @@ def compute_run_metrics(history: list[dict[str, Any]] | None = None) -> dict[str
 
         u = get_compact_usage_counters()
         usage_compact = {
+            "usage_day": str(u.get("day") or ""),
             "today_tokens": int(u.get("today_tokens") or 0),
             "today_input": int(u.get("today_input") or 0),
             "today_output": int(u.get("today_output") or 0),
@@ -777,6 +795,8 @@ def emit_session_event(
     duration_ms: int = 0,
     leader: str = "antigravity",
     mode: str = "swarm",
+    workspace: str = "",
+    dialog_title: str = "",
     roster: list[dict[str, Any]] | None = None,
     provider_count: int | None = None,
     model_count: int | None = None,
@@ -794,30 +814,45 @@ def emit_session_event(
     safe_files = [str(f) for f in (files or ()) if str(f).strip()][:12]
     safe_node = str(node or "").strip() or "hub"
     safe_phase = str(phase or "").strip().lower()
+    clean_ws = str(workspace or "").strip()[:64]
+    clean_title = str(dialog_title or "").strip()[:48] or (" ".join(str(brief or "").split()).strip()[:28])
 
     if act == "start":
         resolved_run_id = sanitize_run_id(run_id)
-        # Seamlessly merge with an active everyday chat run ONLY when exactly 1 chat run is active
-        # (prevents cross-conversation hijacking when multiple chats run concurrently!).
+        # Seamlessly attach to an active hook-spawned turn ONLY when unambiguous (unique candidate
+        # or unique workspace match), preventing cross-conversation hijacking when multiple chats run!
         attach_chat = False
         if not resolved_run_id:
-            active_chats = [
+            now_ts = time.time()
+            hook_candidates = [
                 r for r in read_active_runs(running_only=True)
-                if str(r.get("source") or "") == "chat"
-                and (time.time() - float(r.get("started_at") or 0.0)) < 180.0
+                if not bool(r.get("is_subagent", False))
+                and (
+                    str(r.get("source") or "") == "chat"
+                    or (
+                        str(r.get("source") or "") == "dual"
+                        and str(r.get("run_id") or "").startswith("dual_")
+                    )
+                )
+                and (now_ts - float(r.get("started_at") or 0.0)) < 180.0
                 and has_run_history(str(r.get("run_id") or ""))
             ]
-            if len(active_chats) == 1:
-                resolved_run_id = sanitize_run_id(str(active_chats[0]["run_id"]))
+            if clean_ws:
+                ws_matches = [r for r in hook_candidates if str(r.get("workspace") or "").lower() == clean_ws.lower()]
+                if len(ws_matches) == 1:
+                    resolved_run_id = sanitize_run_id(str(ws_matches[0]["run_id"]))
+                    attach_chat = True
+            if not resolved_run_id and len(hook_candidates) == 1:
+                resolved_run_id = sanitize_run_id(str(hook_candidates[0]["run_id"]))
                 attach_chat = True
-            elif not active_chats:
+            elif not resolved_run_id and not hook_candidates:
                 cur = read_current_run()
                 if (
                     cur
                     and str(cur.get("status") or "") == "running"
                     and str(cur.get("source") or "") == "chat"
                     and cur.get("run_id")
-                    and (time.time() - float(cur.get("started_at") or 0.0)) < 180.0
+                    and (now_ts - float(cur.get("started_at") or 0.0)) < 180.0
                     and has_run_history(str(cur.get("run_id")))
                 ):
                     resolved_run_id = sanitize_run_id(str(cur.get("run_id")))
@@ -844,6 +879,8 @@ def emit_session_event(
                     "upgrade_source": "dual",
                     "upgrade_mode": str(mode or "swarm"),
                     "brief": str(brief or summary or ""),
+                    "workspace": clean_ws,
+                    "dialog_title": clean_title,
                 },
             )
             emitted.append(ev)
@@ -853,6 +890,8 @@ def emit_session_event(
                 "source": "dual",
                 "leader": str(leader or "antigravity"),
                 "brief": str(brief or summary or "Dual AI 协作任务"),
+                "workspace": clean_ws,
+                "dialog_title": clean_title,
                 "workflow": "leader_session",
             }
             if roster:

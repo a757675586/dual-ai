@@ -34,7 +34,44 @@ from dual_ai.events import (
 from dual_ai.security import redact_secrets
 
 
-_DUAL_CMD_RE = re.compile(r"^\s*(?:/goal\s+|/grill-me\s+|/plan\s+|/boost\s+)*/dual(?:-ai)?\b", re.IGNORECASE)
+_DUAL_CMD_RE = re.compile(r"^\s*(?:/goal\s+|/grill-me\s+|/plan\s+|/boost\s+|/learn\s+)*/dual(?:-ai)?\b", re.IGNORECASE)
+_LEADING_SLASH_CMDS_RE = re.compile(r"^(?:\s*/[a-zA-Z0-9_-]+)+(?:\s+|$)")
+
+
+def _norm_ws_path(raw_path: str) -> str:
+    txt = str(raw_path or "").strip()
+    if not txt:
+        return ""
+    try:
+        norm = os.path.normcase(os.path.normpath(os.path.abspath(txt)))
+        return norm.rstrip("\\/")
+    except Exception:
+        return txt.lower().rstrip("\\/")
+
+
+def _extract_dialog_title(raw_input: str) -> str:
+    """Extract a clean, human-readable dialog title stripped of leading slash commands."""
+    text = " ".join(str(raw_input or "").split()).strip()
+    if not text:
+        return ""
+    cleaned = _LEADING_SLASH_CMDS_RE.sub("", text).strip(" :-—·\t")
+    if not cleaned:
+        return ""
+    safe = redact_secrets(cleaned)
+    return safe[:28].rstrip()
+
+
+def _prune_pending_subagents(items: Any, now: float) -> list[dict[str, Any]]:
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        ts = float(it.get("ts") or 0.0)
+        if 0.0 < (now - ts) < 20.0:
+            out.append(it)
+    return out[-12:]
 _EFFORT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:\bextra\s*high\b|\bxhigh\b|-xhigh\b)", re.IGNORECASE), "xhigh"),
     (re.compile(r"(?:\bhigh\b|-high\b)", re.IGNORECASE), "high"),
@@ -175,11 +212,15 @@ def _load_sessions_unlocked(path: Path) -> dict[str, Any]:
 
 def _save_sessions_unlocked(path: Path, data: dict[str, Any]) -> None:
     now = time.time()
-    pruned = {
-        k: v
-        for k, v in data.items()
-        if isinstance(v, dict) and (now - float(v.get("updated_ts") or v.get("started_ts") or 0.0)) < 21600.0
-    }
+    pruned: dict[str, Any] = {}
+    for k, v in data.items():
+        if k == "__pending_subagents__":
+            pend = _prune_pending_subagents(v, now)
+            if pend:
+                pruned[k] = pend
+            continue
+        if isinstance(v, dict) and (now - float(v.get("updated_ts") or v.get("started_ts") or 0.0)) < 21600.0:
+            pruned[k] = v
     _atomic_write_text(path, json.dumps(pruned, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -327,11 +368,44 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 )
                 leader_label = "Antigravity" if host == "antigravity" else "Gemini CLI"
                 ws_name = ""
+                ws_full = ""
                 ws_list = payload.get("workspacePaths")
                 if isinstance(ws_list, list) and ws_list:
-                    ws_name = Path(str(ws_list[0])).name
+                    ws_full = str(ws_list[0])
+                    ws_name = Path(ws_full).name
                 elif payload.get("cwd"):
-                    ws_name = Path(str(payload["cwd"])).name
+                    ws_full = str(payload["cwd"])
+                    ws_name = Path(ws_full).name
+                ws_norm = _norm_ws_path(ws_full)
+
+                prev_title = str((existing or {}).get("dialog_title") or "").strip()
+                new_title = _extract_dialog_title(raw_input)
+                # Preserve the conversation's original meaningful title when follow-up turns send bare /goal
+                dialog_title = new_title or prev_title
+                is_subagent = bool((existing or {}).get("is_subagent", False))
+                subagent_role = str((existing or {}).get("subagent_role") or "").strip()
+
+                # Only borrow a pending subagent role label when raw_input is empty AND a matching workspace
+                # recently invoked invoke_subagent; never merge separate conversation run_ids!
+                if not raw_input.strip() and not dialog_title and not subagent_role:
+                    pend = _prune_pending_subagents(sessions.get("__pending_subagents__"), now)
+                    matched_idx = -1
+                    for idx_p, item_p in enumerate(pend):
+                        if str(item_p.get("parent_conv_id") or "") == conv_id:
+                            continue
+                        p_ws = str(item_p.get("ws_norm") or "")
+                        if (ws_norm and p_ws and p_ws == ws_norm) or (ws_name and str(item_p.get("ws_name") or "") == ws_name):
+                            matched_idx = idx_p
+                            break
+                    if matched_idx >= 0:
+                        claimed = pend.pop(matched_idx)
+                        sessions["__pending_subagents__"] = pend
+                        is_subagent = True
+                        subagent_role = str(claimed.get("role") or "").strip()[:36]
+                        if subagent_role:
+                            dialog_title = f"子代理 · {subagent_role}"
+                    elif inv_num == 0 and existing is None:
+                        is_subagent = True
 
                 pending_hud_events.append(
                     bus.emit(
@@ -351,9 +425,13 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                             "protocol": "",
                             "leader": leader_label,
                             "brief": brief,
+                            "dialog_title": dialog_title,
+                            "is_subagent": is_subagent,
+                            "subagent_role": subagent_role,
                             "requested_model": model_info["raw_model"],
                             "conversation_id": conv_id[:48],
                             "workspace": ws_name,
+                            "workspace_path": ws_norm,
                             "workflow": "antigravity_hook" if host == "antigravity" else "gemini_cli_hook",
                             "i18n": {
                                 "key": "chat.started_dual" if is_dual else "chat.started",
@@ -376,7 +454,11 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                             "reason": (
                                 f"{model_info['provider_label']} · 主控模型"
                                 if is_dual
-                                else f"{model_info['provider_label']} · 日常对话同步"
+                                else (
+                                    f"{model_info['provider_label']} · {subagent_role}"
+                                    if subagent_role
+                                    else f"{model_info['provider_label']} · 日常对话同步"
+                                )
                             ),
                             "i18n": {"key": "chat.thinking"},
                             "reason_i18n": {
@@ -396,6 +478,11 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     "effort": model_info["effort"],
                     "provider_label": model_info["provider_label"],
                     "source": source_val,
+                    "workspace": ws_name,
+                    "workspace_path": ws_norm,
+                    "dialog_title": dialog_title,
+                    "is_subagent": is_subagent,
+                    "subagent_role": subagent_role,
                     "is_auto": bool(model_info["is_auto"]),
                     "tool_count": 0,
                     "last_stage": "",
@@ -468,6 +555,19 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 return response
 
             existing["updated_ts"] = now
+            if tool_name == "invoke_subagent":
+                role_txt = str(tool_args.get("Role") or tool_args.get("role") or "").strip()[:36]
+                pend = _prune_pending_subagents(sessions.get("__pending_subagents__"), now)
+                pend.append(
+                    {
+                        "role": role_txt or "Subagent",
+                        "parent_conv_id": conv_id,
+                        "ws_name": str(existing.get("workspace") or ""),
+                        "ws_norm": str(existing.get("workspace_path") or ""),
+                        "ts": now,
+                    }
+                )
+                sessions["__pending_subagents__"] = pend[-12:]
             if is_dual_tool:
                 existing["merged_dual"] = True
                 existing["source"] = "dual"

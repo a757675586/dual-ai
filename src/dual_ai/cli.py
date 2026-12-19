@@ -261,7 +261,7 @@ def _handle_gateway(argv: list[str]) -> int:
             srv.start(background=False)
             return 0
         if opts.action == "save-settings":
-            raw = sys.stdin.read()
+            raw = sys.stdin.read().lstrip("\ufeff")
             payload = json.loads(raw) if raw.strip() else {}
             res = apply_runtime_settings(payload if isinstance(payload, dict) else {})
             _print_json(res)
@@ -306,61 +306,99 @@ def _handle_upgrade(argv: list[str], *, default_apply: bool = False) -> int:
 
 
 def _handle_install(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="dual-ai install", description="将 Dual AI 技能与 MCP 配置安全安装到各宿主工具。")
-    parser.add_argument(
-        "--targets",
-        default=",".join(ALL_TARGETS),
-        help=f"逗号分隔的安装目标（默认全部：{','.join(ALL_TARGETS)}）",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="仅预览变更清单，不写入文件")
-    opts = parser.parse_args(argv)
-    targets = [t.strip().lower() for t in opts.targets.split(",") if t.strip()]
-    res = install_hosts(targets, dry_run=opts.dry_run)
-    _print_json(res)
-    return 0
+    try:
+        parser = argparse.ArgumentParser(prog="dual-ai install", description="将 Dual AI 技能与 MCP 配置安全安装到各宿主工具。")
+        parser.add_argument(
+            "--targets",
+            default=",".join(ALL_TARGETS),
+            help=f"逗号分隔的安装目标（默认全部：{','.join(ALL_TARGETS)}）",
+        )
+        parser.add_argument("--dry-run", action="store_true", help="仅预览变更清单，不写入文件")
+        opts = parser.parse_args(argv)
+        targets = [t.strip().lower() for t in opts.targets.split(",") if t.strip()]
+        res = install_hosts(targets, dry_run=opts.dry_run)
+        _print_json(res)
+        return 0
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
 
 
 def _handle_uninstall(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="dual-ai uninstall", description="卸载或回滚 Dual AI 安装的宿主配置。")
-    parser.add_argument("--no-rollback", action="store_true", help="仅删除安装文件，不恢复备份")
-    opts = parser.parse_args(argv)
-    res = uninstall_hosts(rollback=not opts.no_rollback)
-    _print_json(res)
-    return 0 if res.get("ok") else 1
+    try:
+        parser = argparse.ArgumentParser(prog="dual-ai uninstall", description="卸载或回滚 Dual AI 安装的宿主配置。")
+        parser.add_argument("--no-rollback", action="store_true", help="仅删除安装文件，不恢复备份")
+        opts = parser.parse_args(argv)
+        res = uninstall_hosts(rollback=not opts.no_rollback)
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
 
 
 def _handle_models(argv: list[str]) -> int:
-    if argv and argv[0] == "sync":
-        from dual_ai.gateway import get_gateway_runtime_status
+    try:
+        if argv and argv[0] == "sync":
+            from dual_ai.gateway import get_gateway_runtime_status
 
-        force = "--no-force" not in argv[1:]
-        orch = DualAIOrchestrator(load_config())
-        reg = orch.sync_models(force=force)
-        _print_json({"ok": True, "registry": reg, "runtime": get_gateway_runtime_status()})
+            force = "--no-force" not in argv[1:]
+            orch = DualAIOrchestrator(load_config())
+            reg = orch.sync_models(force=force)
+            _print_json({"ok": True, "registry": reg, "runtime": get_gateway_runtime_status()})
+            return 0
+        do_refresh = "--refresh" in argv
+        cfg = load_config()
+        if do_refresh:
+            orch = DualAIOrchestrator(cfg)
+            report = orch.build_status_report(leader="cli")
+            _print_json(
+                {
+                    "ok": True,
+                    "provider_count": report["provider_count"],
+                    "model_count": report["model_count"],
+                    "providers": report["providers"],
+                    "registry": report.get("registry"),
+                    "notices": report["notices"],
+                }
+            )
+            return 0
+        from dual_ai.model_registry import build_registry_summary, load_registry
+
+        reg_summary = build_registry_summary(cfg, registry=load_registry())
+        provs = reg_summary.get("providers") or []
+        enabled_provs = [p for p in provs if p.get("enabled", True)]
+        _print_json(
+            {
+                "ok": True,
+                "cached": True,
+                "provider_count": len(enabled_provs),
+                "model_count": int(reg_summary.get("total_models") or 0),
+                "unique_model_count": int(reg_summary.get("unique_models") or 0),
+                "providers": provs,
+                "registry": reg_summary,
+                "notices": [],
+            }
+        )
         return 0
-    orch = DualAIOrchestrator(load_config())
-    report = orch.build_status_report(leader="cli")
-    _print_json(
-        {
-            "provider_count": report["provider_count"],
-            "model_count": report["model_count"],
-            "providers": report["providers"],
-            "registry": report.get("registry"),
-            "notices": report["notices"],
-        }
-    )
-    return 0
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
 
 
 def _handle_usage(argv: list[str]) -> int:
-    sub = argv[0] if argv else "stats"
-    if sub == "reset":
-        stats = reset_usage()
+    try:
+        sub = argv[0] if argv else "stats"
+        if sub == "reset":
+            stats = reset_usage()
+            _print_json({"ok": True, "usage": stats})
+            return 0
+        stats = get_usage_summary()
         _print_json({"ok": True, "usage": stats})
         return 0
-    stats = get_usage_summary()
-    _print_json({"ok": True, "usage": stats})
-    return 0
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
 
 
 def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:

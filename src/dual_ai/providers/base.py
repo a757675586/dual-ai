@@ -86,6 +86,7 @@ def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
             )
         else:
             try:

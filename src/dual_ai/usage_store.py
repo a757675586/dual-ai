@@ -14,8 +14,9 @@ from dual_ai.config import cross_process_lock, get_usage_db_path
 from dual_ai.types import TokenUsage
 
 
-SCHEMA_VERSION = 1
-RETENTION_DAYS = 90
+SCHEMA_VERSION = 2
+RETENTION_DAYS = 365
+HEATMAP_WEEKS = 26
 _ARCHIVED_KEYS = (
     "archived_requests",
     "archived_input_tokens",
@@ -67,7 +68,20 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_usage_day ON daily_usage(day)")
     conn.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+        """
+        CREATE TABLE IF NOT EXISTS effort_usage (
+            day TEXT NOT NULL,
+            effort TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            requests INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, effort, tier)
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_effort_usage_day ON effort_usage(day)")
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
         (str(SCHEMA_VERSION),),
     )
     return conn
@@ -81,20 +95,29 @@ def _refresh_compact_sidecar(db_path: Path, now_ts: float) -> None:
     """Serialize usage_compact.json updates under a sentinel lock, always re-reading committed SQLite state."""
     sidecar = _compact_sidecar_path(db_path)
     lock_path = db_path.parent / "usage_compact.lock"
+    tmp: Path | None = None
     try:
         with cross_process_lock(lock_path, timeout_sec=1.5):
             counters = get_compact_usage_counters(db_path=db_path, now_ts=now_ts)
             counters["day"] = _today_str(now_ts)
             tmp = sidecar.with_name(f".{sidecar.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps(counters, ensure_ascii=False) + "\n", encoding="utf-8")
+            replaced = False
             for attempt in range(4):
                 try:
                     tmp.replace(sidecar)
+                    replaced = True
                     break
                 except PermissionError:
                     time.sleep(0.01 * (attempt + 1))
+            if not replaced and tmp.exists():
+                tmp.unlink(missing_ok=True)
     except Exception:
-        pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _prune_old_rows_in_tx(conn: sqlite3.Connection, cutoff_day: str) -> None:
@@ -122,6 +145,7 @@ def _prune_old_rows_in_tx(conn: sqlite3.Connection, cutoff_day: str) -> None:
             (key, str(prev + int(delta or 0))),
         )
     conn.execute("DELETE FROM daily_usage WHERE day < ?", (cutoff_day,))
+    conn.execute("DELETE FROM effort_usage WHERE day < ?", (cutoff_day,))
 
 
 def record_usage(
@@ -130,8 +154,11 @@ def record_usage(
     model: str,
     usage: TokenUsage | dict[str, Any] | None,
     source: str = "gateway",
+    effort: str = "",
+    tier: str = "",
     db_path: Path | None = None,
     now_ts: float | None = None,
+    event_ts: float | None = None,
 ) -> bool:
     """Best-effort atomic increment into ~/.dual-ai/usage_stats.sqlite3. Never raises into data plane."""
     u = usage if isinstance(usage, TokenUsage) else TokenUsage.from_dict(usage if isinstance(usage, dict) else None)
@@ -142,7 +169,16 @@ def record_usage(
     pid = str(provider_id or "unknown").strip()[:80]
     mdl = str(model or "unknown").strip()[:160]
     src = str(source or "gateway").strip()[:40]
-    est_inc = 1 if u.estimated else 0
+    eff_clean = str(effort or "").strip().lower()[:24]
+    tier_clean = str(tier or "").strip().lower()[:24]
+    inp_val = int(u.input_tokens)
+    out_val = int(u.output_tokens)
+    est_flag = bool(u.estimated)
+    if inp_val == 0 and out_val == 0 and int(u.total_tokens) > 0:
+        out_val = int(u.total_tokens)
+        est_flag = True
+    est_inc = 1 if est_flag else 0
+    row_total = inp_val + out_val
 
     path = db_path or get_usage_db_path()
     deadline = time.monotonic() + 5.0
@@ -152,6 +188,15 @@ def record_usage(
         try:
             conn = _connect(path)
             conn.execute("BEGIN IMMEDIATE")
+            if event_ts is not None:
+                reset_row = conn.execute("SELECT value FROM meta WHERE key = 'reset_epoch_ts'").fetchone()
+                if reset_row:
+                    try:
+                        if float(reset_row[0]) > float(event_ts):
+                            conn.execute("ROLLBACK")
+                            return False
+                    except (TypeError, ValueError):
+                        pass
             conn.execute(
                 """
                 INSERT INTO daily_usage (
@@ -168,8 +213,19 @@ def record_usage(
                     estimated_requests = estimated_requests + excluded.estimated_requests,
                     updated_ts = excluded.updated_ts
                 """,
-                (day, pid, mdl, src, u.input_tokens, u.output_tokens, u.reasoning_tokens, u.cached_tokens, est_inc, ts),
+                (day, pid, mdl, src, inp_val, out_val, u.reasoning_tokens, u.cached_tokens, est_inc, ts),
             )
+            if eff_clean or tier_clean:
+                conn.execute(
+                    """
+                    INSERT INTO effort_usage (day, effort, tier, requests, total_tokens)
+                    VALUES (?, ?, ?, 1, ?)
+                    ON CONFLICT(day, effort, tier) DO UPDATE SET
+                        requests = requests + 1,
+                        total_tokens = total_tokens + excluded.total_tokens
+                    """,
+                    (day, eff_clean or "default", tier_clean or "general", row_total),
+                )
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('updated_ts', ?)", (str(ts),))
             # Prune at most once per calendar day inside the write transaction
             pruned_row = conn.execute("SELECT value FROM meta WHERE key = 'last_pruned_day'").fetchone()
@@ -301,21 +357,207 @@ def _aggregate_bucket(rows: list[tuple[Any, ...]], *, archived: dict[str, int] |
     }
 
 
+def _build_activity_insights(
+    all_day_rows: list[tuple[Any, ...]],
+    effort_rows: list[tuple[Any, ...]],
+    all_bucket: dict[str, Any],
+    *,
+    ts: float,
+) -> dict[str, Any]:
+    """Compute Codex-Desktop-style activity heatmap (26 weeks), streaks, peaks, and insights."""
+    today_dt = datetime.fromtimestamp(ts).date()
+    today_str = today_dt.strftime("%Y-%m-%d")
+
+    day_map: dict[str, dict[str, Any]] = {}
+    for d, r, i_t, o_t, re_t, ca_t in all_day_rows:
+        ds = str(d)
+        tot = int(i_t or 0) + int(o_t or 0)
+        req = int(r or 0)
+        day_map[ds] = {
+            "day": ds,
+            "requests": req,
+            "input_tokens": int(i_t or 0),
+            "output_tokens": int(o_t or 0),
+            "reasoning_tokens": int(re_t or 0),
+            "cached_tokens": int(ca_t or 0),
+            "total_tokens": tot,
+        }
+
+    # Peak single-day tokens & streaks across all retained days
+    peak_day = {"day": "", "tokens": 0, "requests": 0}
+    active_dates: list[datetime.date] = []
+    for ds, item in day_map.items():
+        if item["total_tokens"] > peak_day["tokens"]:
+            peak_day = {"day": ds, "tokens": item["total_tokens"], "requests": item["requests"]}
+        if item["requests"] > 0 or item["total_tokens"] > 0:
+            try:
+                active_dates.append(datetime.strptime(ds, "%Y-%m-%d").date())
+            except ValueError:
+                pass
+
+    active_dates.sort()
+    longest_streak = 0
+    cur_run = 0
+    prev_d = None
+    for d in active_dates:
+        if prev_d is not None and (d - prev_d).days == 1:
+            cur_run += 1
+        else:
+            cur_run = 1
+        if cur_run > longest_streak:
+            longest_streak = cur_run
+        prev_d = d
+
+    active_set = set(active_dates)
+    current_streak = 0
+    probe_d = today_dt
+    if probe_d not in active_set and (probe_d - timedelta(days=1)) in active_set:
+        probe_d = probe_d - timedelta(days=1)
+    while probe_d in active_set:
+        current_streak += 1
+        probe_d = probe_d - timedelta(days=1)
+
+    # 26-week dot heatmap aligned to Monday..Sunday columns ending on the week containing today
+    # Weekday: Monday=0 .. Sunday=6
+    days_since_monday = today_dt.weekday()
+    end_sunday = today_dt + timedelta(days=(6 - days_since_monday))
+    start_monday = end_sunday - timedelta(days=HEATMAP_WEEKS * 7 - 1)
+
+    positive_vals = sorted(
+        item["total_tokens"]
+        for ds, item in day_map.items()
+        if item["total_tokens"] > 0 and ds >= start_monday.strftime("%Y-%m-%d")
+    )
+    if positive_vals:
+        def _q(frac: float) -> int:
+            idx = min(len(positive_vals) - 1, max(0, int(len(positive_vals) * frac)))
+            return positive_vals[idx]
+        t1, t2, t3 = _q(0.25), _q(0.55), _q(0.82)
+    else:
+        t1 = t2 = t3 = 0
+
+    def _level(val: int) -> int:
+        if val <= 0:
+            return 0
+        if len(positive_vals) <= 1 or val >= t3:
+            return 4
+        if val >= t2:
+            return 3
+        if val >= t1:
+            return 2
+        return 1
+
+    heatmap_days: list[dict[str, Any]] = []
+    cur_d = start_monday
+    while cur_d <= end_sunday:
+        ds = cur_d.strftime("%Y-%m-%d")
+        is_future = cur_d > today_dt
+        rec = day_map.get(ds)
+        tok = 0 if is_future else (rec["total_tokens"] if rec else 0)
+        req = 0 if is_future else (rec["requests"] if rec else 0)
+        heatmap_days.append(
+            {
+                "day": ds,
+                "total_tokens": tok,
+                "requests": req,
+                "level": 0 if is_future else _level(tok),
+                "future": is_future,
+            }
+        )
+        cur_d = cur_d + timedelta(days=1)
+
+    # 12-week weekly aggregation for the "Weekly" tab
+    weekly_trend: list[dict[str, Any]] = []
+    cur_week_mon = today_dt - timedelta(days=today_dt.weekday())
+    for w_off in range(11, -1, -1):
+        w_start = cur_week_mon - timedelta(days=w_off * 7)
+        w_end = min(today_dt, w_start + timedelta(days=6))
+        w_tok = 0
+        w_req = 0
+        d_iter = w_start
+        while d_iter <= w_end:
+            rec = day_map.get(d_iter.strftime("%Y-%m-%d"))
+            if rec:
+                w_tok += rec["total_tokens"]
+                w_req += rec["requests"]
+            d_iter = d_iter + timedelta(days=1)
+        weekly_trend.append(
+            {
+                "week_start": w_start.strftime("%Y-%m-%d"),
+                "label": w_start.strftime("%m/%d"),
+                "total_tokens": w_tok,
+                "requests": w_req,
+            }
+        )
+
+    # Effort & Fast Mode insights from effort_usage
+    effort_counts: dict[str, int] = {}
+    fast_reqs = 0
+    tracked_effort_reqs = 0
+    for eff, tier, reqs in effort_rows:
+        r_int = int(reqs or 0)
+        if r_int <= 0:
+            continue
+        tracked_effort_reqs += r_int
+        e_key = str(eff or "default").lower()
+        t_key = str(tier or "general").lower()
+        if e_key and e_key != "default":
+            effort_counts[e_key] = effort_counts.get(e_key, 0) + r_int
+        if t_key == "fast" or e_key == "low":
+            fast_reqs += r_int
+
+    most_used_effort = None
+    if effort_counts:
+        top_eff, top_cnt = max(effort_counts.items(), key=lambda kv: kv[1])
+        eff_total = sum(effort_counts.values())
+        most_used_effort = {
+            "effort": top_eff,
+            "count": top_cnt,
+            "pct": round((top_cnt / max(1, eff_total)) * 100),
+        }
+    fast_mode_pct = round((fast_reqs / tracked_effort_reqs) * 100) if tracked_effort_reqs > 0 else None
+
+    total_calls = int(all_bucket.get("requests") or 0)
+    est_calls = int(all_bucket.get("estimated_requests") or 0)
+    return {
+        "day": today_str,
+        "weeks": HEATMAP_WEEKS,
+        "peak_day": peak_day,
+        "current_streak_days": current_streak,
+        "longest_streak_days": longest_streak,
+        "active_days": len(active_set),
+        "heatmap_days": heatmap_days,
+        "weekly_trend": weekly_trend,
+        "insights": {
+            "fast_mode_pct": fast_mode_pct,
+            "most_used_effort": most_used_effort,
+            "models_explored": len(all_bucket.get("by_model") or []),
+            "providers_explored": len(all_bucket.get("by_provider") or []),
+            "cache_hit_pct": float(all_bucket.get("cache_hit_pct") or 0.0),
+            "total_calls": total_calls,
+            "estimated_pct": round((est_calls / max(1, total_calls)) * 100) if total_calls > 0 else 0,
+        },
+    }
+
+
 def get_usage_summary(*, db_path: Path | None = None, now_ts: float | None = None) -> dict[str, Any]:
-    """Return Codex-Desktop-style token usage breakdown across today / 7d / all-time."""
+    """Return Codex-Desktop-style token usage breakdown across today / 7d / all-time + activity heatmap."""
     path = db_path or get_usage_db_path()
     ts = now_ts if now_ts is not None else time.time()
     today = _today_str(ts)
     week_start = (datetime.fromtimestamp(ts) - timedelta(days=6)).strftime("%Y-%m-%d")
 
     empty_bucket = _aggregate_bucket([])
+    empty_activity = _build_activity_insights([], [], empty_bucket, ts=ts)
     if not path.is_file():
         return {
             "schema_version": SCHEMA_VERSION,
+            "day": today,
             "today": dict(empty_bucket),
             "week": dict(empty_bucket),
             "all_time": dict(empty_bucket),
             "daily_trend": [],
+            "activity": empty_activity,
             "reset_epoch_ts": 0.0,
             "updated_ts": 0.0,
         }
@@ -401,22 +643,47 @@ def get_usage_summary(*, db_path: Path | None = None, now_ts: float | None = Non
                 )
             )
 
+        all_day_rows = conn.execute(
+            """
+            SELECT day, SUM(requests), SUM(input_tokens), SUM(output_tokens),
+                   SUM(reasoning_tokens), SUM(cached_tokens)
+            FROM daily_usage
+            GROUP BY day
+            ORDER BY day ASC
+            """
+        ).fetchall()
+
+        effort_rows = conn.execute(
+            """
+            SELECT effort, tier, SUM(requests)
+            FROM effort_usage
+            GROUP BY effort, tier
+            """
+        ).fetchall()
+
+        all_bucket = _aggregate_bucket(all_rows, archived=archived)
+        activity = _build_activity_insights(all_day_rows, effort_rows, all_bucket, ts=ts)
+
         return {
             "schema_version": SCHEMA_VERSION,
+            "day": today,
             "today": _aggregate_bucket(today_rows),
             "week": _aggregate_bucket(week_rows),
-            "all_time": _aggregate_bucket(all_rows, archived=archived),
+            "all_time": all_bucket,
             "daily_trend": daily_trend,
+            "activity": activity,
             "reset_epoch_ts": reset_ts,
             "updated_ts": updated_ts,
         }
     except Exception:
         return {
             "schema_version": SCHEMA_VERSION,
+            "day": today,
             "today": dict(empty_bucket),
             "week": dict(empty_bucket),
             "all_time": dict(empty_bucket),
             "daily_trend": [],
+            "activity": empty_activity,
             "reset_epoch_ts": 0.0,
             "updated_ts": 0.0,
         }
@@ -434,6 +701,7 @@ def get_compact_usage_counters(*, db_path: Path | None = None, now_ts: float | N
     ts = now_ts if now_ts is not None else time.time()
     today = _today_str(ts)
     empty = {
+        "day": today,
         "today_tokens": 0,
         "today_input": 0,
         "today_output": 0,
@@ -468,6 +736,7 @@ def get_compact_usage_counters(*, db_path: Path | None = None, now_ts: float | N
         t_req, t_in, t_out, t_rea, t_cac = [int(x or 0) for x in (t_row or (0, 0, 0, 0, 0))]
         a_in, a_out = [int(x or 0) for x in (a_row or (0, 0))]
         return {
+            "day": today,
             "today_tokens": t_in + t_out,
             "today_input": t_in,
             "today_output": t_out,
@@ -496,6 +765,7 @@ def reset_usage(*, db_path: Path | None = None) -> dict[str, Any]:
         conn = _connect(path)
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM daily_usage")
+        conn.execute("DELETE FROM effort_usage")
         for key in _ARCHIVED_KEYS:
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '0')", (key,))
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('reset_epoch_ts', ?)", (str(now),))

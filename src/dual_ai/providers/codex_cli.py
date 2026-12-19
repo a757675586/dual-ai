@@ -25,7 +25,7 @@ from dual_ai.providers.base import (
 )
 from dual_ai.security import LOCAL_HOSTS, SecurityError, build_safe_env, validate_endpoint, verify_provider_binding
 from dual_ai.sse_tap import extract_usage_from_json
-from dual_ai.types import InvokeResult, ModelCapabilities, ProviderConfig, ProviderStatus
+from dual_ai.types import InvokeResult, ModelCapabilities, ProviderConfig, ProviderStatus, TokenUsage
 
 
 OPENAI_CHATGPT_FLAGS = ["-c", 'model_provider="openai"', "-c", 'forced_login_method="chatgpt"']
@@ -426,7 +426,19 @@ class CodexCLIAdapter(ProviderAdapter):
                 complete = True
                 parsed_u = extract_usage_from_json(ev, "codex_cli")
                 if parsed_u is not None:
-                    usage = parsed_u
+                    if usage is None:
+                        usage = parsed_u
+                    else:
+                        usage = TokenUsage(
+                            input_tokens=usage.input_tokens + parsed_u.input_tokens,
+                            output_tokens=usage.output_tokens + parsed_u.output_tokens,
+                            reasoning_tokens=usage.reasoning_tokens + parsed_u.reasoning_tokens,
+                            cached_tokens=usage.cached_tokens + parsed_u.cached_tokens,
+                            total_tokens=(usage.input_tokens + parsed_u.input_tokens)
+                            + (usage.output_tokens + parsed_u.output_tokens),
+                            estimated=usage.estimated or parsed_u.estimated,
+                            source="codex_cli",
+                        )
             elif kind in ("error", "turn.failed"):
                 errors.append(str(ev))
         if outcome.returncode != 0 or not complete or not answer:

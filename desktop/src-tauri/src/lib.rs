@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -33,7 +33,107 @@ const MARGIN_LOGICAL: f64 = 20.0;
 struct AppState {
     collapsed: AtomicBool,
     pinned: AtomicBool,
+    autostart_enabled: AtomicBool,
     autostart_menu: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinSystemTime {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[cfg(target_os = "windows")]
+extern "system" {
+    fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+}
+
+#[cfg(target_os = "windows")]
+fn local_today_ymd() -> String {
+    let mut st = WinSystemTime {
+        w_year: 0,
+        w_month: 0,
+        w_day_of_week: 0,
+        w_day: 0,
+        w_hour: 0,
+        w_minute: 0,
+        w_second: 0,
+        w_milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    format!("{:04}-{:02}-{:02}", st.w_year, st.w_month, st.w_day)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_today_ymd() -> String {
+    if let Ok(out) = Command::new("date").arg("+%Y-%m-%d").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.len() == 10 {
+                return s;
+            }
+        }
+    }
+    String::new()
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(target_os = "windows")]
+    {
+        let pid = child.id().to_string();
+        let mut tk = Command::new("taskkill");
+        tk.args(["/F", "/T", "/PID", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = tk.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn cli_timeout_for_args(args: &[&str]) -> Duration {
+    let joined = args.join(" ");
+    if joined.contains("sync")
+        || joined.contains("upgrade")
+        || joined.contains("consult")
+        || joined.contains("debate")
+        || joined.contains("swarm")
+        || joined.contains("discover")
+        || joined.contains("test")
+    {
+        Duration::from_secs(150)
+    } else {
+        Duration::from_secs(35)
+    }
+}
+
+fn read_pipe_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
 }
 
 fn dual_ai_home() -> PathBuf {
@@ -477,7 +577,8 @@ fn apply_collapse(app: &AppHandle) {
         let _ = win.show();
         let _ = win.set_always_on_top(true);
         state.collapsed.store(true, Ordering::SeqCst);
-        let _ = app.emit("dual-ai-ui-state", json!({ "collapsed": true }));
+        let pinned = state.pinned.load(Ordering::SeqCst);
+        let _ = app.emit("dual-ai-ui-state", json!({ "collapsed": true, "pinned": pinned }));
     }
 }
 
@@ -493,6 +594,8 @@ fn run_dual_ai_cli_raw(args: &[&str], stdin_payload: Option<&str>) -> Result<Cli
         ("python", [vec!["-B", "-X", "utf8", "-m", "dual_ai"], args.to_vec()].concat()),
         ("python3", [vec!["-B", "-X", "utf8", "-m", "dual_ai"], args.to_vec()].concat()),
     ];
+    let timeout = cli_timeout_for_args(args);
+    let cap_bytes: usize = 4 * 1024 * 1024;
 
     let mut last_err = String::from("DUAL_AI_CLI_NOT_FOUND: 未找到 dual-ai 或 python 可执行程序");
     for (bin, full_args) in candidates {
@@ -517,13 +620,58 @@ fn run_dual_ai_cli_raw(args: &[&str], stdin_payload: Option<&str>) -> Result<Cli
                         let _ = sin.write_all(body.as_bytes());
                     }
                 }
-                let output = child.wait_with_output().map_err(|e| e.to_string())?;
-                let code = output.status.code().unwrap_or(-1);
-                let stdout = String::from_utf8_lossy(&output.stdout)
+                let out_handle = child
+                    .stdout
+                    .take()
+                    .map(|s| thread::spawn(move || read_pipe_bounded(s, cap_bytes)));
+                let err_handle = child
+                    .stderr
+                    .take()
+                    .map(|s| thread::spawn(move || read_pipe_bounded(s, cap_bytes)));
+
+                let deadline = Instant::now() + timeout;
+                let mut exit_status = None;
+                let mut timed_out = false;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            exit_status = Some(st);
+                            break;
+                        }
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                timed_out = true;
+                                kill_child_tree(&mut child);
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(e) => {
+                            kill_child_tree(&mut child);
+                            let _ = out_handle.map(|h| h.join());
+                            let _ = err_handle.map(|h| h.join());
+                            return Err(e.to_string());
+                        }
+                    }
+                }
+                let raw_stdout = out_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let raw_stderr = err_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                if timed_out {
+                    return Err(format!(
+                        "dual-ai CLI 执行超时（>{}s），已安全中止进程树。",
+                        timeout.as_secs()
+                    ));
+                }
+                let code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
+                let stdout = String::from_utf8_lossy(&raw_stdout)
                     .trim_start_matches('\u{feff}')
                     .trim()
                     .to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr)
+                let stderr = String::from_utf8_lossy(&raw_stderr)
                     .trim_start_matches('\u{feff}')
                     .trim()
                     .to_string();
@@ -564,6 +712,7 @@ fn run_dual_ai_cli_json(args: &[&str], stdin_payload: Option<&str>, allow_code_2
 fn spawn_live_event_watcher(app: AppHandle) {
     thread::spawn(move || {
         let mut last_seq_by_run: HashMap<String, u64> = HashMap::new();
+        let mut last_file_sig: HashMap<String, (u64, u128)> = HashMap::new();
         let mut last_ar_rev: u64 = 0;
 
         // Seed initial state so opening desktop doesn't re-emit historical events as live alerts
@@ -624,12 +773,27 @@ fn spawn_live_event_watcher(app: AppHandle) {
             // Prune stale run cursors to avoid unbounded HashMap growth
             let watch_set: HashSet<&String> = watch_ids.iter().collect();
             last_seq_by_run.retain(|k, _| watch_set.contains(k));
+            last_file_sig.retain(|k, _| watch_set.contains(k));
 
             for rid in &watch_ids {
                 let hist = history_dir().join(format!("{rid}.jsonl"));
-                if !hist.is_file() {
+                let Ok(meta) = fs::metadata(&hist) else {
+                    continue;
+                };
+                if !meta.is_file() {
                     continue;
                 }
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let sig = (meta.len(), mtime_ns);
+                if last_file_sig.get(rid) == Some(&sig) {
+                    continue;
+                }
+                last_file_sig.insert(rid.clone(), sig);
                 let evs = read_jsonl_file(&hist, None);
                 if evs.is_empty() {
                     continue;
@@ -704,36 +868,69 @@ fn get_snapshot(app: AppHandle) -> Value {
     let history: Vec<Value> = history_all.into_iter().take(30).collect();
     let compact_path = dual_ai_home().join("usage_compact.json");
     let usage_compact = read_json_with_retry(&compact_path);
-    let today_tokens = usage_compact
+    let local_today = local_today_ymd();
+    let compact_day = usage_compact
         .as_ref()
-        .and_then(|v| v.get("today_tokens"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let today_input = usage_compact
-        .as_ref()
-        .and_then(|v| v.get("today_input"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let today_output = usage_compact
-        .as_ref()
-        .and_then(|v| v.get("today_output"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let today_reasoning = usage_compact
-        .as_ref()
-        .and_then(|v| v.get("today_reasoning"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let today_cached = usage_compact
-        .as_ref()
-        .and_then(|v| v.get("today_cached"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+        .and_then(|v| v.get("day"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let is_today = !compact_day.is_empty() && !local_today.is_empty() && compact_day == local_today;
+    let today_tokens = if is_today {
+        usage_compact
+            .as_ref()
+            .and_then(|v| v.get("today_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let today_input = if is_today {
+        usage_compact
+            .as_ref()
+            .and_then(|v| v.get("today_input"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let today_output = if is_today {
+        usage_compact
+            .as_ref()
+            .and_then(|v| v.get("today_output"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let today_reasoning = if is_today {
+        usage_compact
+            .as_ref()
+            .and_then(|v| v.get("today_reasoning"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let today_cached = if is_today {
+        usage_compact
+            .as_ref()
+            .and_then(|v| v.get("today_cached"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let all_time_tokens = usage_compact
         .as_ref()
         .and_then(|v| v.get("all_time_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let usage_day = if !local_today.is_empty() {
+        local_today
+    } else {
+        compact_day
+    };
     let state = app.state::<Arc<AppState>>();
     json!({
         "active_run": { "generation": gen, "run_id": run_id },
@@ -747,6 +944,7 @@ fn get_snapshot(app: AppHandle) -> Value {
             "reroutes": reroutes,
             "errors": errors,
             "last_error_run_id": last_error_run_id,
+            "usage_day": usage_day,
             "today_tokens": today_tokens,
             "today_input": today_input,
             "today_output": today_output,
@@ -755,7 +953,7 @@ fn get_snapshot(app: AppHandle) -> Value {
             "all_time_tokens": all_time_tokens,
         },
         "pinned": state.pinned.load(Ordering::SeqCst),
-        "autostart": autostart::is_enabled(),
+        "autostart": state.autostart_enabled.load(Ordering::SeqCst),
     })
 }
 
@@ -1265,14 +1463,18 @@ fn move_to_next_monitor(app: AppHandle) -> Value {
 }
 
 #[tauri::command]
-fn get_autostart() -> Value {
-    json!({ "enabled": autostart::is_enabled() })
+fn get_autostart(app: AppHandle) -> Value {
+    let actual = autostart::is_enabled();
+    let state = app.state::<Arc<AppState>>();
+    state.autostart_enabled.store(actual, Ordering::SeqCst);
+    json!({ "enabled": actual })
 }
 
 #[tauri::command]
 fn set_autostart(app: AppHandle, enabled: bool) -> Result<Value, String> {
     let actual = autostart::set_enabled(enabled)?;
     let state = app.state::<Arc<AppState>>();
+    state.autostart_enabled.store(actual, Ordering::SeqCst);
     if let Ok(guard) = state.autostart_menu.lock() {
         if let Some(ref item) = *guard {
             let _ = item.set_checked(actual);
@@ -1284,9 +1486,11 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<Value, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let initial_autostart = autostart::is_enabled();
     let shared_state = Arc::new(AppState {
         collapsed: AtomicBool::new(false),
         pinned: AtomicBool::new(true),
+        autostart_enabled: AtomicBool::new(initial_autostart),
         autostart_menu: Mutex::new(None),
     });
 
@@ -1342,8 +1546,10 @@ pub fn run() {
                         let _ = move_to_next_monitor(app.clone());
                     }
                     "autostart" => {
-                        let target = !autostart::is_enabled();
+                        let st = app.state::<Arc<AppState>>();
+                        let target = !st.autostart_enabled.load(Ordering::SeqCst);
                         if let Ok(actual) = autostart::set_enabled(target) {
+                            st.autostart_enabled.store(actual, Ordering::SeqCst);
                             let _ = autostart_menu_handle.set_checked(actual);
                             let _ = app.emit("dual-ai-autostart", json!({ "enabled": actual }));
                         }
@@ -1383,9 +1589,14 @@ pub fn run() {
             spawn_live_event_watcher(handle.clone());
             // Auto-bootstrap local tri-protocol proxy gateway in background if enabled in config
             thread::spawn(move || {
-                if let Ok(val) = run_dual_ai_cli_json(&["gateway", "ensure"], None, false) {
-                    if let Some(rt) = val.get("runtime") {
-                        let _ = handle.emit("dual-ai-runtime", rt);
+                match run_dual_ai_cli_json(&["gateway", "ensure"], None, false) {
+                    Ok(val) => {
+                        if let Some(rt) = val.get("runtime") {
+                            let _ = handle.emit("dual-ai-runtime", rt);
+                        }
+                    }
+                    Err(err) => {
+                        let _ = handle.emit("dual-ai-runtime-error", json!({ "error": err }));
                     }
                 }
             });

@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
+const pkgJson = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf-8"));
+const appVersion = String(pkgJson.version || "1.2.1");
 const assetsDir = path.join(repoRoot, "src/dual_ai/assets");
 const cssSource = fs.readFileSync(path.join(__dirname, "src/glass.css"), "utf-8");
 
@@ -51,6 +53,7 @@ for (const target of targets) {
     write: false,
     target: ["es2020"],
     define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
       __APP_ICON_PNG_URI__: JSON.stringify(pngB64 ? `data:image/png;base64,${pngB64}` : ""),
       __APP_ICON_SVG_URI__: JSON.stringify(svgB64 ? `data:image/svg+xml;base64,${svgB64}` : ""),
     },

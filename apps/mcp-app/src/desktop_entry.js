@@ -203,7 +203,40 @@ async function bootDesktop() {
         ui.applyRuntime(rt);
       }
     });
+
+    await evApi.listen("dual-ai-runtime-error", (event) => {
+      const p = event && event.payload;
+      if (p && p.error && typeof ui.notifyRuntimeError === "function") {
+        ui.notifyRuntimeError(String(p.error));
+      }
+    });
   }
+
+  // Low-frequency metadata sync (30s) & tab-wakeup sync so midnight rollover / external CLI updates stay fresh
+  const lightRefresh = () => {
+    invoke("get_snapshot")
+      .then((snap) => {
+        if (snap) {
+          ui.applySnapshot(
+            {
+              history: snap.history,
+              metrics: snap.metrics,
+              active_runs: snap.active_runs,
+              focused_run_id: snap.focused_run_id,
+              active_runs_revision: snap.active_runs_revision,
+            },
+            { metadataOnly: true }
+          );
+        }
+      })
+      .catch(() => {});
+  };
+  setInterval(() => {
+    if (!document.hidden) lightRefresh();
+  }, 30000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) lightRefresh();
+  });
 }
 
 bootDesktop();

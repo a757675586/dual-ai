@@ -28,7 +28,7 @@ from dual_ai.router import (
     select_diverse_debate_panel,
 )
 from dual_ai.security import load_safe_materials, redact_secrets
-from dual_ai.types import InvokeResult, ModelCapabilities, ProviderConfig, ProviderStatus, RouteDecision, WorkerResult
+from dual_ai.types import InvokeResult, ModelCapabilities, ProviderConfig, ProviderStatus, RouteDecision, TokenUsage, WorkerResult
 from dual_ai.usage_store import record_usage
 
 
@@ -443,7 +443,18 @@ class DualAIOrchestrator:
         dur_ms = int((time.monotonic() - t0) * 1000)
         actual_model = inv_res.model
         safe_reply = redact_secrets(inv_res.text)
-        usage_dict = inv_res.usage.to_dict() if inv_res.usage and not inv_res.usage.is_empty() else None
+        effective_usage = inv_res.usage if (inv_res.usage and not inv_res.usage.is_empty()) else None
+        if effective_usage is None and safe_reply:
+            est_in = max(1, (len(prompt) + 3) // 4) if prompt else 1
+            est_out = max(1, (len(inv_res.text) + 3) // 4)
+            effective_usage = TokenUsage(
+                input_tokens=est_in,
+                output_tokens=est_out,
+                total_tokens=est_in + est_out,
+                estimated=True,
+                source=f"{adapter.config.kind}_est",
+            )
+        usage_dict = effective_usage.to_dict() if effective_usage is not None else None
 
         if self._persist_telemetry:
             if inv_res.downgraded_capability:
@@ -453,12 +464,14 @@ class DualAIOrchestrator:
                     inv_res.downgraded_capability,
                     base_url=adapter.config.base_url,
                 )
-            if inv_res.usage and not inv_res.usage.is_empty():
+            if effective_usage is not None:
                 record_usage(
                     provider_id=decision.provider_id,
                     model=actual_model,
-                    usage=inv_res.usage,
+                    usage=effective_usage,
                     source="dual",
+                    effort=str(decision.effort or ""),
+                    tier="fast" if str(decision.effort or "").lower() == "low" else "flagship",
                 )
 
         snippet = safe_reply.splitlines()[0][:140] if safe_reply else ""

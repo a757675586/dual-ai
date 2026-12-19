@@ -36,8 +36,7 @@ const ui = mountDualAIGlassUI({
   platform: "hud",
   hubSubtitle: `${window.location.host || "127.0.0.1:4299"}`,
   iconSvgUri: APP_ICON_SVG,
-  defaultHostTheme:
-    window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
+  defaultHostTheme: null,
 
   async getSnapshot() {
     return apiGet("/api/snapshot");
@@ -153,6 +152,31 @@ async function bootHud() {
       } catch {}
     });
   } catch {}
+
+  const lightRefresh = () => {
+    apiGet("/api/snapshot")
+      .then((snap) => {
+        if (snap) {
+          ui.applySnapshot(
+            {
+              history: snap.history,
+              metrics: snap.metrics,
+              active_runs: snap.active_runs,
+              focused_run_id: snap.focused_run_id,
+              active_runs_revision: snap.active_runs_revision,
+            },
+            { metadataOnly: true }
+          );
+        }
+      })
+      .catch(() => {});
+  };
+  setInterval(() => {
+    if (!document.hidden) lightRefresh();
+  }, 30000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) lightRefresh();
+  });
 }
 
 bootHud();

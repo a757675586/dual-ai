@@ -151,7 +151,7 @@ const I18N = {
     replaySub: "replay · click to return live",
     backToLive: "Back to Live",
     settings: "Settings",
-    backToRoute: "Back to Routing",
+    backToRoute: "Back",
     expand: "Expand",
     collapse: "Collapse",
     clearToIdle: "Idle View",
@@ -231,7 +231,7 @@ const I18N = {
     connReconnecting: "Reconnecting…",
     statRequests: "requests",
     statReroutes: "reroutes",
-    statErrors: "errors your agent saw",
+    statErrors: "agent errors",
     tabRoster: "Providers & Quotas",
     tabHistory: "History",
     themeAuto: "Auto",
@@ -507,6 +507,7 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.2.1";
   if (isDesktop) document.body.classList.add("is-desktop");
 
   const storedTheme = (() => {
@@ -549,6 +550,8 @@ export function mountDualAIGlassUI(bridge) {
     focusedRunId: "",
     pinnedRunId: "",
     autoFollow: true,
+    hoveringSessions: false,
+    selectionEpoch: 0,
     lastFocusSwitchMs: 0,
     connectionOk: true,
     running: false,
@@ -557,6 +560,8 @@ export function mountDualAIGlassUI(bridge) {
     source: "dual", // "chat" | "gateway" | "dual"
     protocol: "", // "" | "openai" | "gemini" | "anthropic"
     leader: "",
+    workspace: "",
+    dialogTitle: "",
     brief: "",
     elapsedSec: 0,
     startedLocalMs: 0,
@@ -602,13 +607,15 @@ export function mountDualAIGlassUI(bridge) {
     },
     runtimeBanner: null,
     routingBanner: null,
+    usageBanner: null,
     usageStats: null,
-    usagePeriod: "today", // "today" | "week" | "all_time"
+    usagePeriod: "daily", // "daily" | "weekly" | "cumulative"
     usageGroup: "model", // "model" | "provider"
     confirmResetUsage: false,
     runtimePortDraft: "17420",
     runtimePortDirty: false,
     pendingSettingsRender: false,
+    pendingScrollTarget: "",
     downloadedInstaller: null,
     copiedKey: "",
     updateInfo: null,
@@ -619,6 +626,7 @@ export function mountDualAIGlassUI(bridge) {
       reroutes: 0,
       errors: 0,
       last_error_run_id: "",
+      usage_day: "",
       today_tokens: 0,
       today_input: 0,
       today_output: 0,
@@ -652,16 +660,92 @@ export function mountDualAIGlassUI(bridge) {
   const t = (key) => (I18N[state.lang] || I18N["zh-CN"])[key] || key;
   const L = (zh, en) => (state.lang === "en-US" ? en : zh);
 
+  function localTodayStr() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function safeNum(n) {
+    const v = Number(n);
+    return Number.isFinite(v) ? Math.max(0, v) : 0;
+  }
+
   function fmtTokens(n) {
-    const num = Math.max(0, Number(n || 0));
-    if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(num >= 10_000_000 ? 1 : 2)}M`;
+    const num = safeNum(n);
+    if (num >= 999_950_000) return `${(num / 1_000_000_000).toFixed(num >= 10_000_000_000 ? 1 : 2)}B`;
+    if (num >= 999_950) return `${(num / 1_000_000).toFixed(num >= 10_000_000 ? 1 : 2)}M`;
     if (num >= 10_000) return `${(num / 1_000).toFixed(1)}K`;
     if (num >= 1_000) return `${(num / 1_000).toFixed(2).replace(/\.00$/, "")}K`;
     return String(Math.round(num));
   }
 
   function fmtExactTokens(n) {
-    return Math.max(0, Math.round(Number(n || 0))).toLocaleString("en-US");
+    return Math.round(safeNum(n)).toLocaleString("en-US");
+  }
+
+  function fmtTokensCodex(n) {
+    const num = safeNum(n);
+    if (state.lang !== "en-US") {
+      if (num >= 100_000_000) {
+        const v = num / 100_000_000;
+        return `${v >= 10 ? v.toFixed(1) : v.toFixed(2).replace(/\.00$/, "")}亿`;
+      }
+      if (num >= 10_000) {
+        const v = num / 10_000;
+        return `${v >= 100 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}万`;
+      }
+      return fmtExactTokens(num);
+    }
+    return fmtTokens(num);
+  }
+
+  function formatEffortLabel(eff) {
+    const k = String(eff || "").toLowerCase();
+    const map = {
+      low: ["低", "Low"],
+      medium: ["中", "Medium"],
+      high: ["高", "High"],
+      xhigh: ["极高", "Extra High"],
+      max: ["最高", "Max"],
+      ultra: ["极致", "Ultra"],
+    };
+    const pair = map[k];
+    return pair ? L(pair[0], pair[1]) : k ? k.toUpperCase() : "—";
+  }
+
+  function buildFallbackHeatmapDays(weeks = 26) {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const dow = (today.getDay() + 6) % 7; // Mon=0 .. Sun=6
+    const endSun = new Date(today);
+    endSun.setDate(today.getDate() + (6 - dow));
+    const startMon = new Date(endSun);
+    startMon.setDate(endSun.getDate() - (weeks * 7 - 1));
+    const out = [];
+    for (let i = 0; i < weeks * 7; i++) {
+      const cur = new Date(startMon);
+      cur.setDate(startMon.getDate() + i);
+      const ds = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
+      out.push({ day: ds, total_tokens: 0, requests: 0, level: 0, future: cur > today });
+    }
+    return out;
+  }
+
+  function getEffectiveTodayMetrics() {
+    const m = state.metrics || {};
+    const today = localTodayStr();
+    const staleDay = Boolean(m.usage_day && String(m.usage_day) !== today);
+    return {
+      todayTokens: staleDay ? 0 : safeNum(m.today_tokens),
+      todayInput: staleDay ? 0 : safeNum(m.today_input),
+      todayOutput: staleDay ? 0 : safeNum(m.today_output),
+      todayReasoning: staleDay ? 0 : safeNum(m.today_reasoning),
+      todayCached: staleDay ? 0 : safeNum(m.today_cached),
+      allTimeTokens: safeNum(m.all_time_tokens),
+    };
   }
 
   function fmtSyncAgo(tsSec) {
@@ -830,6 +914,7 @@ export function mountDualAIGlassUI(bridge) {
           if (c === "agy_exclusive") return L("Antigravity 专属模型", "Antigravity exclusive");
           if (c === "family_match") return L(`匹配 ${i18nObj.family || ""} 家族`, `Matches ${i18nObj.family || ""} family`);
           if (c === "relay_compat") return L("多模型中转/兼容渠道", "Multi-model relay");
+          if (c === "auto_smart") return L("智能复杂度路由", "Smart complexity routing");
           return String(c);
         });
         return parts.join(" · ") || L("优先级排序", "Priority order");
@@ -900,10 +985,16 @@ export function mountDualAIGlassUI(bridge) {
   function setLang(lang) {
     state.lang = lang;
     try {
+      document.documentElement.lang = lang;
+    } catch {}
+    try {
       localStorage.setItem("dual_ai_lang", lang);
     } catch {}
     renderAll();
   }
+  try {
+    document.documentElement.lang = state.lang;
+  } catch {}
 
   // ---- Build Static Shell Once ----
   const root = document.getElementById("app");
@@ -965,9 +1056,15 @@ export function mountDualAIGlassUI(bridge) {
       type: "button",
       onClick: async () => {
         if (!bridge.setPinned) return;
-        state.pinned = !state.pinned;
-        await bridge.setPinned(state.pinned);
+        const prev = state.pinned;
+        state.pinned = !prev;
         pinBtn.classList.toggle("active", state.pinned);
+        try {
+          await bridge.setPinned(state.pinned);
+        } catch {
+          state.pinned = prev;
+          pinBtn.classList.toggle("active", state.pinned);
+        }
       },
     },
     [createIconSvg("pin")]
@@ -1237,6 +1334,12 @@ export function mountDualAIGlassUI(bridge) {
     class: "session-auto-btn on",
     type: "button",
     onClick: () => {
+      if (state.autoFollow && state.runId) {
+        state.autoFollow = false;
+        state.pinnedRunId = state.runId;
+        renderRouteCard();
+        return;
+      }
       state.autoFollow = true;
       state.pinnedRunId = "";
       const running = getRunningSessions();
@@ -1313,7 +1416,7 @@ export function mountDualAIGlassUI(bridge) {
         state.pendingSettingsRender = false;
         renderSettings();
       }
-    }, 80);
+    }, 180);
   });
   refs.settingsView = settingsView;
   root.appendChild(settingsView);
@@ -1508,13 +1611,58 @@ export function mountDualAIGlassUI(bridge) {
     nodeEl.addEventListener("animationend", () => nodeEl.classList.remove("tick"), { once: true });
   }
 
-  const stageRo = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => redrawWires()) : null;
+  let wireRafPending = false;
+  function scheduleRedrawWires() {
+    if (wireRafPending) return;
+    wireRafPending = true;
+    requestAnimationFrame(() => {
+      wireRafPending = false;
+      redrawWires();
+    });
+  }
+  const stageRo = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => scheduleRedrawWires()) : null;
   if (stageRo) {
     stageRo.observe(stageEl);
     stageRo.observe(acctsList);
   }
 
+  // Pause auto-follow while user hovers the concurrent session strip so tabs never jump under cursor
+  sessionsBar.addEventListener("mouseenter", () => {
+    state.hoveringSessions = true;
+  });
+  sessionsBar.addEventListener("mouseleave", () => {
+    state.hoveringSessions = false;
+  });
+
   // ---- Multi-Session Concurrent Helpers ----
+  const _sessionOrdinalMap = new Map();
+  let _nextOrdinalCounter = 1;
+
+  function getStableSessionOrdinal(r) {
+    const key = String(r.conversation_id || r.run_id || "");
+    if (!key) return 1;
+    if (!_sessionOrdinalMap.has(key)) {
+      _sessionOrdinalMap.set(key, _nextOrdinalCounter++);
+      if (_sessionOrdinalMap.size > 128) {
+        const firstKey = _sessionOrdinalMap.keys().next().value;
+        if (firstKey) _sessionOrdinalMap.delete(firstKey);
+      }
+    }
+    return _sessionOrdinalMap.get(key);
+  }
+
+  function cleanBriefToTitle(rawBrief, ws) {
+    let s = String(rawBrief || "").replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    s = s.replace(/^(?:\s*\/[a-zA-Z0-9_-]+)+(?:\s+|$)/, "").trim();
+    if (!s) return "";
+    if (ws && (s === `Antigravity · ${ws}` || s === `Gemini CLI · ${ws}` || s.toLowerCase() === ws.toLowerCase())) {
+      return "";
+    }
+    if (/^(?:Antigravity|Gemini CLI)\s*(?:日常对话|对话|Live chat)$/i.test(s)) return "";
+    return s.length > 18 ? s.slice(0, 18) + "…" : s;
+  }
+
   function getRunningSessions() {
     const nowSec = Date.now() / 1000;
     return (state.activeRuns || [])
@@ -1524,16 +1672,67 @@ export function mountDualAIGlassUI(bridge) {
         const lastTs = Number(r.last_event_at || r.started_at || 0);
         return !lastTs || nowSec - lastTs <= staleLimit;
       })
-      .sort((a, b) => Number(b.last_event_at || b.started_at || 0) - Number(a.last_event_at || a.started_at || 0));
+      .sort((a, b) => {
+        const aSub = a.is_subagent ? 1 : 0;
+        const bSub = b.is_subagent ? 1 : 0;
+        if (aSub !== bSub) return aSub - bSub;
+        return Number(b.last_event_at || b.started_at || 0) - Number(a.last_event_at || a.started_at || 0);
+      });
+  }
+
+  // Strictly builds a dialog label ("Workspace · Dialog Title") — NEVER falls back to model name!
+  function sessionDisplayParts(r, allSessions = []) {
+    if (!r) return { ws: "", title: L("对话", "Session"), isSub: false, full: L("对话", "Session") };
+    const ws = String(r.workspace || "").trim();
+    const isSub = Boolean(r.is_subagent);
+    const subRole = String(r.subagent_role || "").trim();
+    let title = String(r.dialog_title || "").trim();
+    if (!title && subRole) title = L(`子代理 · ${subRole}`, `Sub · ${subRole}`);
+    if (!title) title = cleanBriefToTitle(r.brief, ws);
+
+    const sameWsCount = ws
+      ? allSessions.filter((x) => String((x && x.workspace) || "").trim() === ws).length
+      : 0;
+    const sameLabelCount =
+      ws && title
+        ? allSessions.filter(
+            (x) =>
+              String((x && x.workspace) || "").trim() === ws &&
+              (String((x && x.dialog_title) || "").trim() || cleanBriefToTitle(x && x.brief, ws)) === title
+          ).length
+        : 0;
+
+    if (ws) {
+      if (!title) {
+        if (isSub) {
+          title = L(`子代理 #${getStableSessionOrdinal(r)}`, `Sub #${getStableSessionOrdinal(r)}`);
+        } else if (sameWsCount > 1) {
+          title = L(`对话 #${getStableSessionOrdinal(r)}`, `Chat #${getStableSessionOrdinal(r)}`);
+        }
+      } else if (sameLabelCount > 1) {
+        title = `${title} #${getStableSessionOrdinal(r)}`;
+      }
+      const full = title ? `${ws} · ${title}` : ws;
+      return { ws, title, isSub, full };
+    }
+
+    // No workspace provided (e.g. local proxy gateway or standalone MCP collaboration)
+    const fallbackWs =
+      r.source === "gateway"
+        ? L("本地网关", "Gateway")
+        : r.source === "dual"
+          ? L("多模型协作", "Swarm")
+          : L("工作对话", "Session");
+    if (!title) {
+      title = r.protocol
+        ? String(r.protocol).toUpperCase()
+        : L(`对话 #${getStableSessionOrdinal(r)}`, `Chat #${getStableSessionOrdinal(r)}`);
+    }
+    return { ws: fallbackWs, title, isSub, full: `${fallbackWs} · ${title}` };
   }
 
   function sessionShortLabel(r) {
-    if (!r) return "";
-    const ws = String(r.workspace || "").trim();
-    const brief = String(r.brief || "").replace(/\s+/g, " ").trim();
-    if (ws) return ws;
-    if (brief) return brief.length > 18 ? brief.slice(0, 18) + "…" : brief;
-    return r.model || r.leader || r.run_id.slice(0, 12);
+    return sessionDisplayParts(r, state.activeRuns || []).full;
   }
 
   function cacheRunEvent(ev) {
@@ -1572,6 +1771,11 @@ export function mountDualAIGlassUI(bridge) {
         protocol: String(p.protocol || ""),
         leader: String(p.leader || "Agent"),
         workspace: String(p.workspace || ""),
+        workspace_path: String(p.workspace_path || ""),
+        dialog_title: String(p.dialog_title || ""),
+        is_subagent: Boolean(p.is_subagent),
+        subagent_role: String(p.subagent_role || ""),
+        conversation_id: String(p.conversation_id || ""),
         node: String(ev.node || "hub"),
         model: String(ev.model || p.requested_model || ""),
         effort: String(ev.effort || ""),
@@ -1598,11 +1802,17 @@ export function mountDualAIGlassUI(bridge) {
       if (p.reason) entry.reason = String(p.reason);
       if (p.reason_i18n) entry.reason_i18n = p.reason_i18n;
       if (p.workspace && !entry.workspace) entry.workspace = String(p.workspace);
+      if (p.workspace_path && !entry.workspace_path) entry.workspace_path = String(p.workspace_path);
+      if (p.dialog_title && !entry.dialog_title) entry.dialog_title = String(p.dialog_title);
+      if (p.subagent_role && !entry.subagent_role) entry.subagent_role = String(p.subagent_role);
+      if (p.is_subagent) entry.is_subagent = true;
+      if (p.conversation_id && !entry.conversation_id) entry.conversation_id = String(p.conversation_id);
       if (p.brief && !entry.brief) entry.brief = String(p.brief).slice(0, 160);
       if (p.upgrade_source) entry.source = String(p.upgrade_source);
       if (p.upgrade_mode) entry.mode = String(p.upgrade_mode);
     }
-    if (ev.type === "run.started") {
+    const alreadyDone = entry.status === "completed" || entry.status === "error";
+    if (ev.type === "run.started" && !alreadyDone) {
       entry.status = "running";
       entry.started_at = now;
     } else if (ev.type === "run.completed" || ev.type === "run.error") {
@@ -1634,6 +1844,7 @@ export function mountDualAIGlassUI(bridge) {
   async function selectSession(runId, { pin = true } = {}) {
     const rid = String(runId || "").trim();
     if (!rid) return;
+    const epoch = ++state.selectionEpoch;
     state.viewMode = "live";
     state.idleForced = false;
     if (pin) {
@@ -1647,7 +1858,7 @@ export function mountDualAIGlassUI(bridge) {
       renderTopbar();
       renderRouteCard();
     } else {
-      // Show summary immediately while fetching full history asynchronously
+      // Show summary & active model immediately while fetching full history asynchronously
       const ar = state.activeRuns.find((r) => r.run_id === rid);
       if (ar) {
         state.runId = rid;
@@ -1656,10 +1867,27 @@ export function mountDualAIGlassUI(bridge) {
         state.mode = ar.mode || "chat";
         state.protocol = ar.protocol || "";
         state.leader = ar.leader || "Antigravity";
+        state.workspace = ar.workspace || "";
+        state.dialogTitle = ar.dialog_title || "";
         state.brief = ar.brief || "";
         state.phase = ar.phase || "plan";
         state.startedLocalMs = ar.started_at ? Number(ar.started_at) * 1000 : Date.now();
         state.elapsedSec = Math.max(0, (Date.now() - state.startedLocalMs) / 1000);
+        state.accts = [];
+        state.steps = [];
+        if (ar.model || (ar.node && ar.node !== "hub")) {
+          upsertAcct(ar.node && ar.node !== "hub" ? ar.node : ar.model, {
+            alias: ar.node || ar.model,
+            model: ar.model || "",
+            providerLabel: ar.provider_label || "",
+            effort: ar.effort || "",
+            state: ar.status === "running" ? "active" : ar.status === "error" ? "error" : "done",
+            reason: ar.reason || ar.last_summary || "",
+            reasonI18n: ar.reason_i18n || ar.last_i18n || null,
+            summary: ar.last_summary || "",
+            summaryI18n: ar.last_i18n || null,
+          });
+        }
         renderTopbar();
         renderRouteCard();
       }
@@ -1672,7 +1900,7 @@ export function mountDualAIGlassUI(bridge) {
           state.runEventsCache.set(rid, evs.slice(-500));
           const maxSeq = evs.reduce((m, e) => Math.max(m, Number(e.seq || 0)), 0);
           state.liveSeqByRun.set(rid, Math.max(state.liveSeqByRun.get(rid) || 0, maxSeq));
-          if (state.viewMode === "live" && state.runId === rid) {
+          if (state.selectionEpoch === epoch && state.viewMode === "live" && state.runId === rid) {
             hydrateDisplayedRunFromEvents(rid, evs, { allowLiveEffects: false });
             renderTopbar();
             renderRouteCard();
@@ -1773,6 +2001,8 @@ export function mountDualAIGlassUI(bridge) {
       );
       state.protocol = String(p.protocol || "");
       state.leader = String(p.leader || "Agent");
+      state.workspace = String(p.workspace || "");
+      state.dialogTitle = String(p.dialog_title || "");
       state.brief = String(p.brief || ev.summary || "");
       state.briefExpanded = false;
       state.elapsedSec = Number(ev.elapsed_sec || 0);
@@ -1812,6 +2042,8 @@ export function mountDualAIGlassUI(bridge) {
     if (ev.type === "phase.route") {
       if (p.upgrade_source) state.source = String(p.upgrade_source);
       if (p.upgrade_mode) state.mode = String(p.upgrade_mode);
+      if (p.workspace && !state.workspace) state.workspace = String(p.workspace);
+      if (p.dialog_title && !state.dialogTitle) state.dialogTitle = String(p.dialog_title);
       const cands = Array.isArray(p.candidates) ? p.candidates : [];
       if (cands.length) {
         state.candidates = cands;
@@ -1821,18 +2053,20 @@ export function mountDualAIGlassUI(bridge) {
             model: c.model || "",
             providerLabel: c.provider_label || c.provider_id || "",
             effort: c.effort || "",
-            reason: c.reason || (idx === 0 ? "#1 首选" : `候补 #${idx + 1}`),
+            reason: c.reason || (idx === 0 ? L("#1 首选", "#1 Primary") : L(`候补 #${idx + 1}`, `Fallback #${idx + 1}`)),
             reasonI18n: c.reason_i18n || null,
             state: "standby",
           });
         });
         const top = cands[0];
+        const topReason = localizeI18nObj(top.reason_i18n, top.reason || ev.summary || "");
+        const topHead = `${top.provider_label || top.alias || top.provider_id}${top.model ? ` (${top.model}${top.effort ? ` · ${top.effort}` : ""})` : ""}`;
         state.steps.push({
           id: `s-${seq}`,
           kind: "route",
           whoKey: "rankReason",
           who: t("rankReason"),
-          text: `${top.provider_label || top.alias || top.provider_id} (${top.model || ""}${top.effort ? ` · ${top.effort}` : ""}) — ${top.reason || ev.summary || ""}`,
+          text: [topHead, topReason].filter(Boolean).join(" — "),
           i18n: p.i18n || null,
           meta: fmtDuration(ev.elapsed_sec || 0),
           files: ev.files || [],
@@ -2090,38 +2324,57 @@ export function mountDualAIGlassUI(bridge) {
     const isErr = !anyRunning && state.events.some((e) => e.type === "run.error");
     const isDone = !anyRunning && !idle && !isErr;
 
-    // Multi-Session Concurrent Strip (appears automatically when >= 2 sessions run simultaneously)
+    // Multi-Session Concurrent Dialog Strip (Workspace · Dialog Title pills — NEVER shows model names!)
     sessionsBar.classList.toggle("show", multiLive);
     rtCard.classList.toggle("has-multi", multiLive);
-    acctsList.classList.toggle("is-multi", multiLive);
+    acctsList.classList.remove("is-multi");
     if (multiLive) {
       sessionsBadge.textContent = `${runningSessions.length} ${t("multiLive")}`;
       sessionsList.textContent = "";
       const nowSec = Date.now() / 1000;
-      runningSessions.slice(0, 6).forEach((r) => {
+      const visibleSessions = runningSessions.slice(0, 8);
+      visibleSessions.forEach((r) => {
         const isCurrent = r.run_id === state.runId;
         const secElapsed = r.started_at ? Math.max(0, nowSec - Number(r.started_at)) : 0;
+        const parts = sessionDisplayParts(r, visibleSessions);
+        const tooltipLines = [
+          parts.full,
+          r.workspace_path ? r.workspace_path : "",
+          r.model ? `${L("模型", "Model")}: ${r.model}${r.effort ? ` (${r.effort})` : ""}` : "",
+          r.brief ? r.brief.slice(0, 120) : "",
+          r.conversation_id ? `#${String(r.conversation_id).slice(0, 8)}` : r.run_id,
+        ].filter(Boolean);
         const pill = el(
           "button",
           {
-            class: "session-pill" + (isCurrent ? " active" : ""),
+            class: "session-pill" + (isCurrent ? " active" : "") + (parts.isSub ? " is-sub" : ""),
             type: "button",
-            title: `${r.model || r.leader || ""} · ${r.brief || r.run_id}`,
+            title: tooltipLines.join("\n"),
             onClick: () => selectSession(r.run_id, { pin: true }),
           },
           [
             el("span", { class: "session-pill-dot" }),
-            el("span", { class: "session-pill-label", text: sessionShortLabel(r) }),
+            parts.ws ? el("span", { class: "session-pill-ws", text: parts.ws }) : null,
+            parts.ws && parts.title ? el("span", { class: "session-pill-sep", text: "·" }) : null,
+            parts.title ? el("span", { class: "session-pill-label", text: parts.title }) : null,
             el("span", { class: "session-pill-time tabular", text: fmtDuration(secElapsed) }),
           ]
         );
         sessionsList.appendChild(pill);
       });
+      requestAnimationFrame(() => {
+        const activePill = sessionsList.querySelector(".session-pill.active");
+        if (activePill && typeof activePill.scrollIntoView === "function") {
+          activePill.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+      });
       sessionsAutoBtn.className = "session-auto-btn" + (state.autoFollow ? " on" : "");
-      sessionsAutoBtn.textContent = state.autoFollow ? `⚡ ${t("autoFollow")}` : `⚡ ${t("autoFollow")}`;
+      sessionsAutoBtn.textContent = state.autoFollow
+        ? `⚡ ${t("autoFollow")}`
+        : `📌 ${L("已锁定", "Locked")}`;
       sessionsAutoBtn.title = state.autoFollow
-        ? L("实时自动切换最新活跃对话", "Auto-following active sessions")
-        : L("当前已锁定单对话视角，点击恢复自动跟随", "Session locked — click to resume auto-follow");
+        ? L("实时自动切换最新活跃对话（悬停时暂停切换）", "Auto-following active dialogs (pauses on hover)")
+        : L("当前已锁定该工程对话框，点击恢复自动跟随", "Dialog locked — click to resume auto-follow");
     }
 
     // Card Heading
@@ -2189,16 +2442,20 @@ export function mountDualAIGlassUI(bridge) {
 
     // Stage Topology
     stageEl.className = "rt-stage " + (idle ? "is-idle" : "is-active");
+    const activeRunMeta = state.activeRuns.find((r) => r.run_id === state.runId) || null;
+    const curWs = state.workspace || (activeRunMeta && activeRunMeta.workspace) || "";
+    const curDialogTitle =
+      state.dialogTitle ||
+      (activeRunMeta && activeRunMeta.dialog_title) ||
+      cleanBriefToTitle(state.brief, curWs);
     agentNameEl.textContent = idle ? t("yourAgent") : state.leader || t("yourAgent");
     agentMetaEl.textContent = idle
       ? ""
-      : multiLive
-        ? `${runningSessions.length} ${t("activeSessionsSuffix")}`
+      : curWs
+        ? [curWs, curDialogTitle].filter(Boolean).join(" · ")
         : state.source === "gateway" && state.protocol
           ? `/${state.protocol}`
-          : state.mode
-            ? `/${state.mode}`
-            : "";
+          : curDialogTitle || (state.mode ? `/${state.mode}` : "");
     hubNameEl.textContent = t("hubName");
     const pCnt = state.status.provider_count || (state.status.providers || []).filter((p) => p.available).length || 0;
     const mCnt = state.status.model_count || 0;
@@ -2228,78 +2485,62 @@ export function mountDualAIGlassUI(bridge) {
       hubPillEl.className = "rt-hub-pill";
     } else {
       hubPillEl.className = "rt-hub-pill show";
-      hubPillEl.textContent = multiLive
-        ? `${runningSessions.length} ${t("parallelHub")}`
-        : anyRunning
-          ? state.source === "chat"
-            ? L("对话同步中", "Syncing")
-            : state.source === "gateway"
-              ? L("网关代理中", "Proxying")
-              : state.phase === "route"
-                ? t("hubRouting")
-                : t("hubWorking")
-          : isErr
-            ? t("hubError")
-            : t("hubDone");
+      hubPillEl.textContent = anyRunning
+        ? state.source === "chat"
+          ? L("对话同步中", "Syncing")
+          : state.source === "gateway"
+            ? L("网关代理中", "Proxying")
+            : state.phase === "route"
+              ? t("hubRouting")
+              : t("hubWorking")
+        : isErr
+          ? t("hubError")
+          : t("hubDone");
     }
 
-    // Right Column: Parallel Concurrent Session Cards (when >=2 live) OR Single-Run Target Model Cards
+    // Right Column: ALWAYS focuses on the models invoked by the currently selected dialog!
     acctsList.textContent = "";
-    if (!idle && multiLive) {
-      const nowSec = Date.now() / 1000;
-      runningSessions.slice(0, 5).forEach((r) => {
-        const isCurrent = r.run_id === state.runId;
-        const secElapsed = r.started_at ? Math.max(0, nowSec - Number(r.started_at)) : 0;
-        const dispModel = r.model || lookupRosterDisplay(r.node || "", "").displayName || r.leader || "Agent";
-        const subText = localizeI18nObj(r.last_i18n || r.reason_i18n, r.last_summary || r.reason || r.brief || "", {
-          stripModel: dispModel,
-        });
-        const wsLabel = sessionShortLabel(r);
-        const li = el(
-          "li",
-          {
-            class: "rt-acct now" + (isCurrent ? " is-focused" : ""),
-            dataset: { key: `session:${r.run_id}`, state: "active" },
-            onClick: () => selectSession(r.run_id, { pin: true }),
-          },
-          [
-            el("div", { class: "rt-acct-top" }, [
-              el("span", { class: "acct-dot" }),
-              el("span", { class: "acct-name", text: dispModel }),
-              r.effort ? el("span", { class: "acct-mdl", text: String(r.effort).toUpperCase() }) : null,
-              wsLabel && wsLabel !== dispModel ? el("span", { class: "acct-ws-tag", text: wsLabel }) : null,
-              el("span", {
-                class: "acct-status tabular",
-                text: `${isCurrent ? "● " : ""}${fmtDuration(secElapsed)}`,
-              }),
-            ]),
-            subText
-              ? el("div", {
-                  class: "acct-why",
-                  text: [isCurrent ? t("focusedTag") : "", subText].filter(Boolean).join(" · "),
-                })
-              : null,
-          ]
-        );
-        acctsList.appendChild(li);
-      });
-    } else if (!idle) {
+    if (!idle) {
+      const arFallback = activeRunMeta;
       const list = state.accts.length
         ? state.accts
-        : [
-            {
-              key: "hub-plan",
-              displayName: state.leader || "Antigravity",
-              model: state.phase,
-              effort: "",
-              state: state.running ? "active" : isErr ? "error" : "done",
-              reason: state.steps[state.steps.length - 1]?.text || "",
-              durationMs: 0,
-              errorTag: "",
-              hit: false,
-            },
-          ];
-      list.forEach((a) => {
+        : arFallback && (arFallback.model || (arFallback.node && arFallback.node !== "hub"))
+          ? [
+              {
+                key: arFallback.node && arFallback.node !== "hub" ? arFallback.node : arFallback.model,
+                displayName:
+                  arFallback.model ||
+                  lookupRosterDisplay(arFallback.node || "", "").displayName ||
+                  arFallback.leader ||
+                  "Model",
+                model: arFallback.model || "",
+                effort: arFallback.effort || "",
+                state: arFallback.status === "running" ? "active" : arFallback.status === "error" ? "error" : "done",
+                reason: arFallback.reason || arFallback.last_summary || "",
+                reasonI18n: arFallback.reason_i18n || arFallback.last_i18n || null,
+                summary: arFallback.last_summary || "",
+                summaryI18n: arFallback.last_i18n || null,
+                durationMs: 0,
+                errorTag: "",
+                hit: false,
+              },
+            ]
+          : [
+              {
+                key: "hub-plan",
+                displayName: state.leader || "Antigravity",
+                model: state.phase,
+                effort: "",
+                state: state.running ? "active" : isErr ? "error" : "done",
+                reason: state.steps[state.steps.length - 1]?.text || "",
+                durationMs: 0,
+                errorTag: "",
+                hit: false,
+              },
+            ];
+      const stateOrder = { active: 0, error: 1, done: 2, standby: 3 };
+      const sortedList = [...list].sort((a, b) => (stateOrder[a.state] ?? 9) - (stateOrder[b.state] ?? 9));
+      sortedList.forEach((a) => {
         const cls =
           "rt-acct " +
           (a.state === "active" ? "now" : a.state === "done" ? "done" : a.state === "error" ? "err" : "standby") +
@@ -2332,11 +2573,11 @@ export function mountDualAIGlassUI(bridge) {
             },
           },
           [
-            errBadge && a.state === "error" ? el("span", { class: "acct-tag", text: errBadge }) : null,
             el("div", { class: "rt-acct-top" }, [
               el("span", { class: "acct-dot" }),
               el("span", { class: "acct-name", text: a.displayName }),
               a.effort ? el("span", { class: "acct-mdl", text: String(a.effort).toUpperCase() }) : null,
+              errBadge && a.state === "error" ? el("span", { class: "acct-tag", text: errBadge }) : null,
               el("span", { class: "acct-status tabular", text: statusText }),
             ]),
             acctSubText || (a.model && a.model !== a.displayName)
@@ -2381,8 +2622,9 @@ export function mountDualAIGlassUI(bridge) {
     const reqCount = Math.max(state.metrics.requests || 0, state.events.length ? 1 : 0);
     const rerouteCount = state.metrics.reroutes || 0;
     const errCount = state.metrics.errors || 0;
-    const todayTok = Number(state.metrics.today_tokens || 0);
-    const allTok = Number(state.metrics.all_time_tokens || 0);
+    const effTok = getEffectiveTodayMetrics();
+    const todayTok = effTok.todayTokens;
+    const allTok = effTok.allTimeTokens;
     const displayTok = todayTok > 0 ? todayTok : allTok;
     statReqVal.textContent = String(reqCount);
     statReqLbl.textContent = t("statRequests");
@@ -2395,8 +2637,8 @@ export function mountDualAIGlassUI(bridge) {
     statTokVal.textContent = fmtTokens(displayTok);
     statTokLbl.textContent = todayTok > 0 ? L("今日 Token", "Today Tok") : t("statTokens");
     statTokBtn.title = L(
-      `今日 ${fmtExactTokens(todayTok)}（输入 ${fmtExactTokens(state.metrics.today_input)} · 输出 ${fmtExactTokens(state.metrics.today_output)} · 思考 ${fmtExactTokens(state.metrics.today_reasoning)} · 缓存 ${fmtExactTokens(state.metrics.today_cached)}）\n累计 ${fmtExactTokens(allTok)} · 点击查看详细用量`,
-      `Today ${fmtExactTokens(todayTok)} (In ${fmtExactTokens(state.metrics.today_input)} · Out ${fmtExactTokens(state.metrics.today_output)} · Reason ${fmtExactTokens(state.metrics.today_reasoning)} · Cache ${fmtExactTokens(state.metrics.today_cached)})\nAll-time ${fmtExactTokens(allTok)} · Click for breakdown`
+      `今日 ${fmtExactTokens(todayTok)}（输入 ${fmtExactTokens(effTok.todayInput)} · 输出 ${fmtExactTokens(effTok.todayOutput)} · 思考 ${fmtExactTokens(effTok.todayReasoning)} · 缓存 ${fmtExactTokens(effTok.todayCached)}）\n累计 ${fmtExactTokens(allTok)} · 点击查看详细用量`,
+      `Today ${fmtExactTokens(todayTok)} (In ${fmtExactTokens(effTok.todayInput)} · Out ${fmtExactTokens(effTok.todayOutput)} · Reason ${fmtExactTokens(effTok.todayReasoning)} · Cache ${fmtExactTokens(effTok.todayCached)})\nAll-time ${fmtExactTokens(allTok)} · Click for breakdown`
     );
 
     renderCapsule();
@@ -2452,7 +2694,7 @@ export function mountDualAIGlassUI(bridge) {
                   )
                 : null,
               step.response || longStepText
-                ? el("div", { class: "step-resp", text: step.response || String(step.text || "") })
+                ? el("div", { class: "step-resp", text: step.response || String(localized || step.text || "") })
                 : null,
             ])
           : null,
@@ -2615,10 +2857,25 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   // ---- Settings View (Magpie Provider & Auth UX + Apple Liquid Glass) ----
-  async function toggleSettings(open, { scrollToGateway = false, scrollToUsage = false } = {}) {
+  function scrollToSettingsTarget(selector) {
+    if (!selector || state.view !== "settings" || state.providerForm) return;
+    requestAnimationFrame(() => {
+      const target = settingsView.querySelector(selector);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+
+  async function toggleSettings(open, { scrollToGateway = false, scrollToUsage = false, scrollToUpdate = false } = {}) {
     state.view = open ? "settings" : "route";
     state.confirmDeleteId = "";
     state.confirmResetUsage = false;
+    state.pendingScrollTarget = scrollToUsage
+      ? ".js-usage-card"
+      : scrollToGateway
+        ? ".js-runtime-card"
+        : scrollToUpdate
+          ? ".js-update-card"
+          : "";
     rtCard.classList.toggle("is-hidden", state.view === "settings");
     settingsView.classList.toggle("open", state.view === "settings");
     root.scrollTop = 0;
@@ -2627,18 +2884,13 @@ export function mountDualAIGlassUI(bridge) {
       state.providerForm = null;
       state.probeResult = null;
       renderSettings();
-      if (scrollToUsage) {
-        requestAnimationFrame(() => {
-          const usageCard = settingsView.querySelector(".js-usage-card");
-          if (usageCard) usageCard.scrollIntoView({ behavior: "smooth", block: "start" });
-        });
-      } else if (scrollToGateway) {
-        requestAnimationFrame(() => {
-          const gwCard = settingsView.querySelector(".js-runtime-card");
-          if (gwCard) gwCard.scrollIntoView({ behavior: "smooth", block: "start" });
-        });
-      }
+      if (state.pendingScrollTarget) scrollToSettingsTarget(state.pendingScrollTarget);
       await ensureSettingsLoaded();
+      if (state.pendingScrollTarget && !state.providerForm && !isSettingsInputFocused()) {
+        const sel = state.pendingScrollTarget;
+        state.pendingScrollTarget = "";
+        scrollToSettingsTarget(sel);
+      }
     } else {
       renderRouteCard();
       requestAnimationFrame(() => redrawWires());
@@ -2670,8 +2922,19 @@ export function mountDualAIGlassUI(bridge) {
       if (bridge.getUsageStats) {
         try {
           const us = await bridge.getUsageStats();
-          if (us && us.usage) state.usageStats = us.usage;
-        } catch {}
+          if (us && us.usage) {
+            state.usageStats = us.usage;
+            state.usageBanner = null;
+          }
+        } catch (uErr) {
+          state.usageBanner = {
+            ok: false,
+            text: L(
+              `读取 Token 统计失败：${String(uErr && uErr.message ? uErr.message : uErr)}`,
+              `Failed to load token usage: ${String(uErr && uErr.message ? uErr.message : uErr)}`
+            ),
+          };
+        }
       }
       if (forceRefresh) {
         state.providerBanner = { ok: true, text: L("已刷新所有渠道状态、余量与模型目录。", "Refreshed all provider statuses, quotas, and model catalogs.") };
@@ -2681,7 +2944,7 @@ export function mountDualAIGlassUI(bridge) {
     } finally {
       if (state.busyAction === "refresh") state.busyAction = "";
     }
-    if (state.view === "settings") renderSettings();
+    if (state.view === "settings") safeRenderSettings();
   }
 
   function startProviderForm(existing = null, preset = null) {
@@ -2720,6 +2983,7 @@ export function mountDualAIGlassUI(bridge) {
         has_key: Boolean(existing.has_key),
         key_hint: existing.key_hint || "",
         confirm_endpoint_change: false,
+        advOpen: false,
       };
     } else {
       const p = preset || state.presets[0] || {};
@@ -2746,6 +3010,7 @@ export function mountDualAIGlassUI(bridge) {
         has_key: false,
         key_hint: "",
         confirm_endpoint_change: false,
+        advOpen: false,
       };
     }
     renderSettings();
@@ -2780,107 +3045,120 @@ export function mountDualAIGlassUI(bridge) {
       settingsView.appendChild(rtSettingsCard);
     }
 
-    // Card 3: Appearance & Desktop Window Preferences
-    const prefCard = el("div", { class: "settings-card" }, [
-      el("div", { class: "settings-head" }, [el("span", { class: "settings-title", text: t("appearanceTitle") })]),
-      el("div", { class: "pref-grid" }, [
-        el("div", { class: "pref-row" }, [
-          el("div", { class: "pref-text" }, [
-            el("div", { class: "pref-label", text: t("prefTheme") }),
-            el("div", { class: "pref-sub", text: t("prefThemeSub") }),
-          ]),
-          el("div", { class: "seg-bar" }, [
-            ...[
-              ["auto", t("themeAuto")],
-              ["light", t("themeLight")],
-              ["dark", t("themeDark")],
-            ].map(([k, lbl]) =>
-              el("button", {
-                class: "seg-btn" + (state.themePref === k ? " active" : ""),
-                type: "button",
-                text: lbl,
-                onClick: () => setThemePref(k),
-              })
-            ),
-          ]),
-        ]),
-        el("div", { class: "pref-row" }, [
-          el("div", { class: "pref-text" }, [
-            el("div", { class: "pref-label", text: t("prefLang") }),
-            el("div", { class: "pref-sub", text: t("prefLangSub") }),
-          ]),
-          el("div", { class: "seg-bar" }, [
-            el("button", {
-              class: "seg-btn" + (state.lang === "zh-CN" ? " active" : ""),
-              type: "button",
-              text: "中文",
-              onClick: () => setLang("zh-CN"),
-            }),
-            el("button", {
-              class: "seg-btn" + (state.lang === "en-US" ? " active" : ""),
-              type: "button",
-              text: "EN",
-              onClick: () => setLang("en-US"),
-            }),
-          ]),
-        ]),
-        ...(isDesktop
-          ? [
-              el("div", { class: "pref-row" }, [
-                el("div", { class: "pref-label", text: t("prefPin") }),
-                el("button", {
-                  class: "glass-btn" + (state.pinned ? " active" : ""),
-                  type: "button",
-                  text: state.pinned ? L("已置顶", "Pinned") : L("未置顶", "Unpinned"),
-                  onClick: async () => {
-                    state.pinned = !state.pinned;
-                    if (bridge.setPinned) await bridge.setPinned(state.pinned);
-                    pinBtn.classList.toggle("active", state.pinned);
-                    renderSettings();
-                  },
-                }),
-              ]),
-              el("div", { class: "pref-row" }, [
-                el("div", { class: "pref-label", text: t("prefAutostart") }),
-                el("button", {
-                  class: "glass-btn" + (state.autostart ? " active" : ""),
-                  type: "button",
-                  text: state.autostart ? L("已开启", "On") : L("已关闭", "Off"),
-                  onClick: async () => {
-                    if (!bridge.setAutostart) return;
-                    const res = await bridge.setAutostart(!state.autostart);
-                    if (res && typeof res.enabled === "boolean") state.autostart = res.enabled;
-                    renderSettings();
-                  },
-                }),
-              ]),
-              el("div", { class: "pref-row" }, [
-                el("div", { class: "pref-label", text: t("prefScreen") }),
-                el("button", {
-                  class: "glass-btn",
-                  type: "button",
-                  text: L("⇄ 切换", "⇄ Switch"),
-                  onClick: () => bridge.moveToNextMonitor && bridge.moveToNextMonitor(),
-                }),
-              ]),
-              el("div", { class: "pref-row" }, [
-                el("div", { class: "pref-label", text: t("prefCapsule") }),
-                el("button", {
-                  class: "glass-btn",
-                  type: "button",
-                  text: L("▾ 折叠", "▾ Collapse"),
-                  onClick: () => bridge.collapseToPill && bridge.collapseToPill(),
-                }),
-              ]),
-            ]
-          : []),
-      ]),
-    ]);
-    settingsView.appendChild(prefCard);
-
-    // Card 4: Version & Online Upgrade (GitHub Releases + SHA-256 Verified)
+    // Card 5: Appearance & Desktop Window Preferences (hidden while editing a provider)
     if (!state.providerForm) {
-      const updCard = el("div", { class: "settings-card" });
+      const prefCard = el("div", { class: "settings-card" }, [
+        el("div", { class: "settings-head" }, [el("span", { class: "settings-title", text: t("appearanceTitle") })]),
+        el("div", { class: "pref-grid" }, [
+          el("div", { class: "pref-row" }, [
+            el("div", { class: "pref-text" }, [
+              el("div", { class: "pref-label", text: t("prefTheme") }),
+              el("div", { class: "pref-sub", text: t("prefThemeSub") }),
+            ]),
+            el("div", { class: "seg-bar" }, [
+              ...[
+                ["auto", t("themeAuto")],
+                ["light", t("themeLight")],
+                ["dark", t("themeDark")],
+              ].map(([k, lbl]) =>
+                el("button", {
+                  class: "seg-btn" + (state.themePref === k ? " active" : ""),
+                  type: "button",
+                  text: lbl,
+                  onClick: () => setThemePref(k),
+                })
+              ),
+            ]),
+          ]),
+          el("div", { class: "pref-row" }, [
+            el("div", { class: "pref-text" }, [
+              el("div", { class: "pref-label", text: t("prefLang") }),
+              el("div", { class: "pref-sub", text: t("prefLangSub") }),
+            ]),
+            el("div", { class: "seg-bar" }, [
+              el("button", {
+                class: "seg-btn" + (state.lang === "zh-CN" ? " active" : ""),
+                type: "button",
+                text: "中文",
+                onClick: () => setLang("zh-CN"),
+              }),
+              el("button", {
+                class: "seg-btn" + (state.lang === "en-US" ? " active" : ""),
+                type: "button",
+                text: "EN",
+                onClick: () => setLang("en-US"),
+              }),
+            ]),
+          ]),
+          ...(isDesktop
+            ? [
+                el("div", { class: "pref-row" }, [
+                  el("div", { class: "pref-label", text: t("prefPin") }),
+                  el("button", {
+                    class: "glass-btn" + (state.pinned ? " active" : ""),
+                    type: "button",
+                    text: state.pinned ? L("已置顶", "Pinned") : L("未置顶", "Unpinned"),
+                    onClick: async () => {
+                      const prev = state.pinned;
+                      state.pinned = !prev;
+                      pinBtn.classList.toggle("active", state.pinned);
+                      renderSettings();
+                      try {
+                        if (bridge.setPinned) await bridge.setPinned(state.pinned);
+                      } catch {
+                        state.pinned = prev;
+                        pinBtn.classList.toggle("active", state.pinned);
+                        renderSettings();
+                      }
+                    },
+                  }),
+                ]),
+                el("div", { class: "pref-row" }, [
+                  el("div", { class: "pref-label", text: t("prefAutostart") }),
+                  el("button", {
+                    class: "glass-btn" + (state.autostart ? " active" : ""),
+                    type: "button",
+                    text: state.autostart ? L("已开启", "On") : L("已关闭", "Off"),
+                    onClick: async () => {
+                      if (!bridge.setAutostart) return;
+                      try {
+                        const res = await bridge.setAutostart(!state.autostart);
+                        if (res && typeof res.enabled === "boolean") state.autostart = res.enabled;
+                      } catch (err) {
+                        state.runtimeBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+                      }
+                      renderSettings();
+                    },
+                  }),
+                ]),
+                el("div", { class: "pref-row" }, [
+                  el("div", { class: "pref-label", text: t("prefScreen") }),
+                  el("button", {
+                    class: "glass-btn",
+                    type: "button",
+                    text: L("⇄ 切换", "⇄ Switch"),
+                    onClick: () => bridge.moveToNextMonitor && bridge.moveToNextMonitor(),
+                  }),
+                ]),
+                el("div", { class: "pref-row" }, [
+                  el("div", { class: "pref-label", text: t("prefCapsule") }),
+                  el("button", {
+                    class: "glass-btn",
+                    type: "button",
+                    text: L("▾ 折叠", "▾ Collapse"),
+                    onClick: () => bridge.collapseToPill && bridge.collapseToPill(),
+                  }),
+                ]),
+              ]
+            : []),
+        ]),
+      ]);
+      settingsView.appendChild(prefCard);
+    }
+
+    // Card 6: Version & Online Upgrade (GitHub Releases + SHA-256 Verified)
+    if (!state.providerForm) {
+      const updCard = el("div", { class: "settings-card js-update-card" });
       renderUpdateCard(updCard);
       settingsView.appendChild(updCard);
     }
@@ -3417,37 +3695,40 @@ export function mountDualAIGlassUI(bridge) {
       container.appendChild(chips);
     }
 
-    container.appendChild(
-      el("details", { class: "adv-details" }, [
-        el("summary", { text: L("高级设置（余额查询路径 / 路由优先级）", "Advanced (Balance Path / Priority)") }),
-        el("div", { class: "form-grid-2" }, [
-          el("div", { class: "field" }, [
-            el("label", { text: L("余额查询路径（可选）", "Balance Endpoint Path (optional)") }),
-            el("input", {
-              class: "glass-input mono",
-              value: f.usage_path,
-              placeholder: "/dashboard/billing/credit_grants",
-              onInput: (e) => {
-                f.usage_path = e.target.value.trim();
-              },
-            }),
-          ]),
-          el("div", { class: "field" }, [
-            el("label", { text: L("路由优先级（越小越优先）", "Routing Priority (lower = higher)") }),
-            el("input", {
-              class: "glass-input mono",
-              type: "number",
-              min: "1",
-              max: "999",
-              value: String(f.priority || 50),
-              onInput: (e) => {
-                f.priority = Math.max(1, Math.min(999, Number(e.target.value) || 50));
-              },
-            }),
-          ]),
+    const advDet = el("details", { class: "adv-details" }, [
+      el("summary", { text: L("高级设置（余额查询路径 / 路由优先级）", "Advanced (Balance Path / Priority)") }),
+      el("div", { class: "form-grid-2" }, [
+        el("div", { class: "field" }, [
+          el("label", { text: L("余额查询路径（可选）", "Balance Endpoint Path (optional)") }),
+          el("input", {
+            class: "glass-input mono",
+            value: f.usage_path,
+            placeholder: "/dashboard/billing/credit_grants",
+            onInput: (e) => {
+              f.usage_path = e.target.value.trim();
+            },
+          }),
         ]),
-      ])
-    );
+        el("div", { class: "field" }, [
+          el("label", { text: L("路由优先级（越小越优先）", "Routing Priority (lower = higher)") }),
+          el("input", {
+            class: "glass-input mono",
+            type: "number",
+            min: "1",
+            max: "999",
+            value: String(f.priority || 50),
+            onInput: (e) => {
+              f.priority = Math.max(1, Math.min(999, Number(e.target.value) || 50));
+            },
+          }),
+        ]),
+      ]),
+    ]);
+    if (f.advOpen) advDet.open = true;
+    advDet.addEventListener("toggle", () => {
+      f.advOpen = Boolean(advDet.open);
+    });
+    container.appendChild(advDet);
 
     container.appendChild(
       el("div", { class: "action-row", style: "margin-top:4px;" }, [
@@ -3560,42 +3841,52 @@ export function mountDualAIGlassUI(bridge) {
     );
   }
 
-  function copyTextFeedback(key, text) {
-    if (!text) return;
-    const finish = (ok) => {
-      if (!ok) {
-        state.runtimeBanner = { ok: false, text: L("自动复制受限，请手动选中上方文本复制。", "Clipboard access blocked; please copy manually.") };
-        if (state.view === "settings") renderSettings();
-        return;
-      }
-      state.copiedKey = key;
-      if (state.view === "settings") renderSettings();
-      setTimeout(() => {
-        if (state.copiedKey === key) {
-          state.copiedKey = "";
+  function copyTextFeedback(key, text, { bannerKey = "runtimeBanner", okText = "" } = {}) {
+    if (!text) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const finish = (ok) => {
+        if (!ok) {
+          state[bannerKey] = {
+            ok: false,
+            text: L("自动复制受限，请手动选中上方文本复制。", "Clipboard access blocked; please copy manually."),
+          };
           if (state.view === "settings") safeRenderSettings();
+          resolve(false);
+          return;
         }
-      }, 1600);
-    };
-    const fallbackCopy = () => {
-      let ok = false;
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        ok = document.execCommand("copy");
-        document.body.removeChild(ta);
-      } catch {}
-      finish(ok);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(() => finish(true)).catch(fallbackCopy);
-    } else {
-      fallbackCopy();
-    }
+        state.copiedKey = key;
+        if (okText) {
+          state[bannerKey] = { ok: true, text: okText };
+        }
+        if (state.view === "settings") safeRenderSettings();
+        setTimeout(() => {
+          if (state.copiedKey === key) {
+            state.copiedKey = "";
+            if (state.view === "settings") safeRenderSettings();
+          }
+        }, 1600);
+        resolve(true);
+      };
+      const fallbackCopy = () => {
+        let ok = false;
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          ok = document.execCommand("copy");
+          document.body.removeChild(ta);
+        } catch {}
+        finish(ok);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => finish(true)).catch(fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
+    });
   }
 
   async function triggerSyncModels() {
@@ -3607,41 +3898,77 @@ export function mountDualAIGlassUI(bridge) {
       const res = await bridge.syncModels(true);
       if (res && res.runtime) applyRuntime(res.runtime);
       else if (res && res.registry) state.runtime.registry = res.registry;
+      if (bridge.refreshStatus) {
+        bridge.refreshStatus().then((st) => st && applyStatusReport(st)).catch(() => {});
+      }
+      const uniqueCnt = (res && res.registry && res.registry.unique_models) || 0;
       const count = (res && res.registry && res.registry.total_models) || 0;
       state.routingBanner = {
         ok: true,
-        text: L(`已同步所有渠道最新模型目录（共 ${count} 个模型）。`, `Synced latest model catalogs (${count} models).`),
+        text: uniqueCnt > 0 && uniqueCnt !== count
+          ? L(
+              `已同步所有渠道最新模型目录（共 ${uniqueCnt} 个唯一模型 · ${count} 渠道槽位）。`,
+              `Synced latest model catalogs (${uniqueCnt} unique models · ${count} provider slots).`
+            )
+          : L(`已同步所有渠道最新模型目录（共 ${count} 个模型）。`, `Synced latest model catalogs (${count} models).`),
       };
     } catch (err) {
       state.routingBanner = { ok: false, text: String(err && err.message ? err.message : err) };
     } finally {
       state.busyAction = "";
-      if (state.view === "settings") renderSettings();
+      if (state.view === "settings") safeRenderSettings();
     }
   }
 
   async function triggerResetUsage() {
     if (!bridge.resetUsageStats) return;
     state.busyAction = "reset-usage";
+    state.usageBanner = null;
     renderSettings();
     try {
       const res = await bridge.resetUsageStats();
-      if (res && res.usage) state.usageStats = res.usage;
-      state.metrics = {
-        ...state.metrics,
-        today_tokens: 0,
-        today_input: 0,
-        today_output: 0,
-        today_reasoning: 0,
-        today_cached: 0,
-        all_time_tokens: 0,
-      };
-      state.confirmResetUsage = false;
-      renderRouteCard();
-    } catch {}
-    finally {
+      if (res && res.ok === false) {
+        state.usageBanner = { ok: false, text: res.error || L("清空统计失败", "Failed to clear usage stats") };
+      } else {
+        const emptyBucket = {
+          requests: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          reasoning_tokens: 0,
+          cached_tokens: 0,
+          total_tokens: 0,
+          cache_hit_pct: 0,
+          estimated_requests: 0,
+          by_model: [],
+          by_provider: [],
+        };
+        state.usageStats = (res && res.usage) || {
+          day: localTodayStr(),
+          today: { ...emptyBucket },
+          week: { ...emptyBucket },
+          all_time: { ...emptyBucket },
+          daily_trend: [],
+        };
+        state.metrics = {
+          ...state.metrics,
+          usage_day: localTodayStr(),
+          today_tokens: 0,
+          today_input: 0,
+          today_output: 0,
+          today_reasoning: 0,
+          today_cached: 0,
+          all_time_tokens: 0,
+        };
+        state._sigMetrics = `${state.metrics.requests}:${state.metrics.reroutes}:${state.metrics.errors}:${state.metrics.last_error_run_id || ""}:${state.metrics.usage_day}:0:0`;
+        state.confirmResetUsage = false;
+        state.usageBanner = { ok: true, text: L("已清空全部 Token 用量记录。", "Cleared all token usage statistics.") };
+        renderRouteCard();
+      }
+    } catch (err) {
+      state.usageBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+    } finally {
       state.busyAction = "";
-      if (state.view === "settings") renderSettings();
+      if (state.view === "settings") safeRenderSettings();
     }
   }
 
@@ -3660,9 +3987,9 @@ export function mountDualAIGlassUI(bridge) {
           el("span", { class: "settings-title", text: t("routingTitle") }),
           el("span", { class: "usage-pill", text: fmtSyncAgo(reg.updated_ts) }),
         ]),
-        el("div", { class: "settings-actions" }, [
+        el("div", { class: "action-row" }, [
           el("button", {
-            class: "btn primary",
+            class: "glass-btn primary",
             type: "button",
             disabled: busy,
             text: state.busyAction === "sync-models" ? L("同步中…", "Syncing…") : L("↻ 同步最新模型", "↻ Sync Latest Models"),
@@ -3674,7 +4001,11 @@ export function mountDualAIGlassUI(bridge) {
 
     if (state.routingBanner) {
       container.appendChild(
-        el("div", { class: `banner ${state.routingBanner.ok ? "ok" : "err"}`, text: state.routingBanner.text })
+        el("div", {
+          class: `notice-banner ${state.routingBanner.ok ? "ok" : "err"}`,
+          "aria-live": "polite",
+          text: state.routingBanner.text,
+        })
       );
     }
 
@@ -3699,7 +4030,7 @@ export function mountDualAIGlassUI(bridge) {
                 type: "button",
                 disabled: busy,
                 text: lbl,
-                onClick: () => saveRuntimePatch({ routing: { policy: k } }),
+                onClick: () => saveRuntimePatch({ routing: { policy: k } }, { bannerKey: "routingBanner" }),
               })
             ),
           ]),
@@ -3723,7 +4054,7 @@ export function mountDualAIGlassUI(bridge) {
                 type: "button",
                 disabled: busy,
                 text: lbl,
-                onClick: () => saveRuntimePatch({ routing: { pool_mode: k } }),
+                onClick: () => saveRuntimePatch({ routing: { pool_mode: k } }, { bannerKey: "routingBanner" }),
               })
             ),
           ]),
@@ -3737,48 +4068,60 @@ export function mountDualAIGlassUI(bridge) {
             }),
           ]),
           el("button", {
-            class: "btn" + (rt.gateway_auto_effort !== false ? " primary" : ""),
+            class: "glass-btn" + (rt.gateway_auto_effort !== false ? " active" : ""),
             type: "button",
             disabled: busy,
             text: rt.gateway_auto_effort !== false ? L("已开启", "Enabled") : L("仅虚拟模型", "Auto Only"),
-            onClick: () => saveRuntimePatch({ routing: { gateway_auto_effort: rt.gateway_auto_effort === false } }),
+            onClick: () =>
+              saveRuntimePatch(
+                { routing: { gateway_auto_effort: rt.gateway_auto_effort === false } },
+                { bannerKey: "routingBanner" }
+              ),
           }),
         ]),
         el("div", { class: "pref-row" }, [
           el("div", { class: "pref-text" }, [
-            el("div", { class: "pref-label", text: L("低余量降档阈值 & 后台刷新周期", "Low-Quota Downgrade & Auto Sync") }),
+            el("div", { class: "pref-label", text: L("余量降档与目录刷新", "Quota Downgrade & Sync") }),
             el("div", {
               class: "pref-sub",
-              text: L(`余量低于 ${lowPct}% 自动降档或切健康通道 · 定时拉取最新模型目录`, `Downgrades below ${lowPct}% remaining · Periodic live catalog sync`),
+              text: L(`余量低于 ${lowPct}% 自动降档或切健康通道 · 定时拉取最新模型`, `Downgrades below ${lowPct}% remaining · Periodic live catalog sync`),
             }),
           ]),
-          el("div", { class: "gw-token-row" }, [
-            el("div", { class: "seg-bar" }, [
-              ...[10, 15, 20, 30].map((pct) =>
-                el("button", {
-                  class: "seg-btn" + (lowPct === pct ? " active" : ""),
-                  type: "button",
-                  disabled: busy,
-                  text: `${pct}%`,
-                  onClick: () => saveRuntimePatch({ routing: { low_quota_threshold_pct: pct } }),
-                })
-              ),
+          el("div", { class: "pref-stack" }, [
+            el("div", { class: "pref-mini-group" }, [
+              el("span", { class: "pref-mini-lbl", text: L("低余量降档阈值（剩余 %）", "Low-quota threshold (% left)") }),
+              el("div", { class: "seg-bar" }, [
+                ...[10, 15, 20, 30].map((pct) =>
+                  el("button", {
+                    class: "seg-btn" + (lowPct === pct ? " active" : ""),
+                    type: "button",
+                    disabled: busy,
+                    text: `${pct}%`,
+                    onClick: () =>
+                      saveRuntimePatch({ routing: { low_quota_threshold_pct: pct } }, { bannerKey: "routingBanner" }),
+                  })
+                ),
+              ]),
             ]),
-            el("div", { class: "seg-bar" }, [
-              ...[
-                [0, L("手动", "Off")],
-                [1, "1h"],
-                [6, "6h"],
-                [24, "24h"],
-              ].map(([hrs, lbl]) =>
-                el("button", {
-                  class: "seg-btn" + (refreshHrs === hrs ? " active" : ""),
-                  type: "button",
-                  disabled: busy,
-                  text: lbl,
-                  onClick: () => saveRuntimePatch({ routing: { auto_refresh_hours: hrs } }),
-                })
-              ),
+            el("div", { class: "pref-mini-group" }, [
+              el("span", { class: "pref-mini-lbl", text: L("后台自动刷新周期", "Background sync interval") }),
+              el("div", { class: "seg-bar" }, [
+                ...[
+                  [0, L("手动", "Off")],
+                  [1, "1h"],
+                  [6, "6h"],
+                  [24, "24h"],
+                ].map(([hrs, lbl]) =>
+                  el("button", {
+                    class: "seg-btn" + (refreshHrs === hrs ? " active" : ""),
+                    type: "button",
+                    disabled: busy,
+                    text: lbl,
+                    onClick: () =>
+                      saveRuntimePatch({ routing: { auto_refresh_hours: hrs } }, { bannerKey: "routingBanner" }),
+                  })
+                ),
+              ]),
             ]),
           ]),
         ]),
@@ -3799,227 +4142,53 @@ export function mountDualAIGlassUI(bridge) {
     );
 
     if (regProvs.length) {
-      container.appendChild(
-        el("div", { class: "gw-sub-head", text: L(`已发现最新模型目录（共 ${reg.total_models || 0} 个）`, `Discovered Latest Models (${reg.total_models || 0} total)`) })
-      );
+      const uniqModels = safeNum(reg.unique_models);
+      const totalSlots = safeNum(reg.total_models);
+      const catHead =
+        uniqModels > 0 && uniqModels !== totalSlots
+          ? L(
+              `已发现最新模型目录（共 ${uniqModels} 个唯一模型 · ${totalSlots} 渠道槽位）`,
+              `Discovered Latest Models (${uniqModels} unique · ${totalSlots} provider slots)`
+            )
+          : L(
+              `已发现最新模型目录（共 ${totalSlots} 个模型）`,
+              `Discovered Latest Models (${totalSlots} models)`
+            );
+      container.appendChild(el("div", { class: "gw-sub-head", text: catHead }));
       container.appendChild(
         el(
           "div",
           { class: "reg-list" },
-          regProvs.map((rp) =>
-            el("div", { class: "reg-row" }, [
-              el("span", { class: "reg-name", text: `${rp.display_name || rp.provider_id} (${rp.model_count || 0})` }),
-              el("div", { class: "reg-tiers" }, [
-                rp.flagship ? el("span", { class: "reg-chip flagship", text: `★ ${rp.flagship}` }) : null,
-                rp.fast && rp.fast !== rp.flagship ? el("span", { class: "reg-chip fast", text: `⚡ ${rp.fast}` }) : null,
-                !rp.flagship ? el("span", { class: "reg-chip", text: L("待同步", "Pending sync") }) : null,
-              ]),
-            ])
-          )
-        )
-      );
-    }
-  }
-
-  function renderUsageStatsCard(container) {
-    const us = state.usageStats || {
-      today: { requests: 0, input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, cached_tokens: 0, total_tokens: 0, cache_hit_pct: 0, estimated_requests: 0, by_model: [], by_provider: [] },
-      week: { requests: 0, input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, cached_tokens: 0, total_tokens: 0, cache_hit_pct: 0, estimated_requests: 0, by_model: [], by_provider: [] },
-      all_time: { requests: 0, input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, cached_tokens: 0, total_tokens: 0, cache_hit_pct: 0, estimated_requests: 0, by_model: [], by_provider: [] },
-      daily_trend: [],
-    };
-    const period = state.usagePeriod || "today";
-    const bucket = us[period] || us.today || {};
-    const totalTok = Number(bucket.total_tokens || 0);
-    const inTok = Number(bucket.input_tokens || 0);
-    const outTok = Number(bucket.output_tokens || 0);
-    const reaTok = Number(bucket.reasoning_tokens || 0);
-    const cacTok = Number(bucket.cached_tokens || 0);
-    const uncachedIn = Math.max(0, inTok - cacTok);
-    const directOut = Math.max(0, outTok - reaTok);
-    const barTotal = Math.max(1, uncachedIn + cacTok + reaTok + directOut);
-
-    container.appendChild(
-      el("div", { class: "settings-head" }, [
-        el("div", { class: "settings-head-left" }, [
-          el("span", { class: "settings-title", text: t("usageTitle") }),
-        ]),
-        el("div", { class: "settings-actions" }, [
-          el("div", { class: "seg-bar" }, [
-            ...[
-              ["today", L("今日", "Today")],
-              ["week", L("近 7 天", "7D")],
-              ["all_time", L("累计", "All")],
-            ].map(([k, lbl]) =>
-              el("button", {
-                class: "seg-btn" + (period === k ? " active" : ""),
-                type: "button",
-                text: lbl,
-                onClick: () => {
-                  state.usagePeriod = k;
-                  renderSettings();
-                },
-              })
-            ),
-          ]),
-          state.confirmResetUsage
-            ? el("button", {
-                class: "btn danger",
-                type: "button",
-                disabled: state.busyAction === "reset-usage",
-                text: L("确认清空", "Confirm Clear"),
-                onClick: triggerResetUsage,
-              })
-            : el("button", {
-                class: "btn",
-                type: "button",
-                disabled: totalTok <= 0 && Number((us.all_time || {}).total_tokens || 0) <= 0,
-                text: L("清空", "Clear"),
-                onClick: () => {
-                  state.confirmResetUsage = true;
-                  renderSettings();
-                },
-              }),
-        ]),
-      ])
-    );
-
-    // Codex Desktop-style Hero Readout
-    container.appendChild(
-      el("div", { class: "usage-hero" }, [
-        el("div", { class: "usage-total-wrap" }, [
-          el("span", { class: "usage-total-val tabular", text: fmtTokens(totalTok), title: `${fmtExactTokens(totalTok)} tokens` }),
-          el("span", { class: "usage-total-unit", text: "tokens" }),
-        ]),
-        el("div", { class: "usage-meta-pills" }, [
-          el("span", { class: "usage-pill tabular", text: L(`${bucket.requests || 0} 次请求`, `${bucket.requests || 0} calls`) }),
-          inTok > 0
-            ? el("span", {
-                class: "usage-pill" + (Number(bucket.cache_hit_pct || 0) >= 20 ? " good" : ""),
-                text: L(`缓存命中 ${bucket.cache_hit_pct || 0}%`, `Cache ${bucket.cache_hit_pct || 0}%`),
-              })
-            : null,
-          Number(bucket.estimated_requests || 0) > 0
-            ? el("span", { class: "usage-pill", text: L("含估算", "Incl. est.") })
-            : null,
-        ]),
-      ])
-    );
-
-    // 4-segment glass distribution bar
-    container.appendChild(
-      el("div", { class: "usage-bar" }, [
-        el("div", { class: "usage-seg in", style: `width:${totalTok ? (uncachedIn / barTotal) * 100 : 0}%`, title: L(`新增输入 ${fmtExactTokens(uncachedIn)}`, `Fresh Input ${fmtExactTokens(uncachedIn)}`) }),
-        el("div", { class: "usage-seg cache", style: `width:${totalTok ? (cacTok / barTotal) * 100 : 0}%`, title: L(`缓存命中 ${fmtExactTokens(cacTok)}`, `Cached ${fmtExactTokens(cacTok)}`) }),
-        el("div", { class: "usage-seg reason", style: `width:${totalTok ? (reaTok / barTotal) * 100 : 0}%`, title: L(`推理思考 ${fmtExactTokens(reaTok)}`, `Reasoning ${fmtExactTokens(reaTok)}`) }),
-        el("div", { class: "usage-seg out", style: `width:${totalTok ? (directOut / barTotal) * 100 : 0}%`, title: L(`正文输出 ${fmtExactTokens(directOut)}`, `Output ${fmtExactTokens(directOut)}`) }),
-      ])
-    );
-
-    // 4-column metric legend grid
-    container.appendChild(
-      el("div", { class: "usage-grid" }, [
-        el("div", { class: "usage-cell", title: `${fmtExactTokens(inTok)} tokens` }, [
-          el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot in" }), el("span", { text: L("输入 Input", "Input") })]),
-          el("div", { class: "usage-cell-val tabular", text: fmtTokens(inTok) }),
-        ]),
-        el("div", { class: "usage-cell", title: `${fmtExactTokens(outTok)} tokens` }, [
-          el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot out" }), el("span", { text: L("输出 Output", "Output") })]),
-          el("div", { class: "usage-cell-val tabular", text: fmtTokens(outTok) }),
-        ]),
-        el("div", { class: "usage-cell", title: `${fmtExactTokens(reaTok)} tokens` }, [
-          el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot reason" }), el("span", { text: L("思考 Reasoning", "Reasoning") })]),
-          el("div", { class: "usage-cell-val tabular", text: fmtTokens(reaTok) }),
-        ]),
-        el("div", { class: "usage-cell", title: `${fmtExactTokens(cacTok)} tokens` }, [
-          el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot cache" }), el("span", { text: L("缓存 Cached", "Cached") })]),
-          el("div", { class: "usage-cell-val tabular", text: fmtTokens(cacTok) }),
-        ]),
-      ])
-    );
-
-    // 7-day trend mini sparkline on 7D tab
-    if (period === "week" && Array.isArray(us.daily_trend) && us.daily_trend.length) {
-      const maxDayTok = Math.max(1, ...us.daily_trend.map((d) => Number(d.total_tokens || 0)));
-      container.appendChild(
-        el(
-          "div",
-          { class: "usage-spark" },
-          us.daily_trend.map((d) => {
-            const hPct = d.total_tokens > 0 ? Math.max(8, Math.round((d.total_tokens / maxDayTok) * 100)) : 4;
-            return el(
-              "div",
-              { class: "usage-spark-col", title: `${d.day}: ${fmtExactTokens(d.total_tokens)} tokens (${d.requests} calls)` },
-              [
-                el("div", { class: "usage-spark-bar", style: `height:${hPct}%` }),
-                el("span", { class: "usage-spark-day tabular", text: String(d.day || "").slice(5) }),
-              ]
-            );
-          })
-        )
-      );
-    }
-
-    // Group toggle (By Model / By Provider) + ranked list
-    const rows = state.usageGroup === "provider" ? bucket.by_provider || [] : bucket.by_model || [];
-    container.appendChild(
-      el("div", { class: "rt-head", style: "margin:4px 0 8px;" }, [
-        el("span", { class: "gw-sub-head", style: "margin:0;", text: L("消费明细排行（覆盖 /dual-ai 协作与本地代理网关）", "Breakdown (/dual-ai + Local Proxy Gateway)") }),
-        el("div", { class: "seg-bar" }, [
-          el("button", {
-            class: "seg-btn" + (state.usageGroup === "model" ? " active" : ""),
-            type: "button",
-            text: L("按模型", "By Model"),
-            onClick: () => {
-              state.usageGroup = "model";
-              renderSettings();
-            },
-          }),
-          el("button", {
-            class: "seg-btn" + (state.usageGroup === "provider" ? " active" : ""),
-            type: "button",
-            text: L("按渠道", "By Provider"),
-            onClick: () => {
-              state.usageGroup = "provider";
-              renderSettings();
-            },
-          }),
-        ]),
-      ])
-    );
-
-    if (!rows.length) {
-      container.appendChild(
-        el("div", {
-          class: "pref-sub",
-          style: "padding:10px 2px;",
-          text: L("当前时间段暂无 Token 消耗记录。调用 /dual-ai 或经由 127.0.0.1:17420 本地网关后会自动统计。", "No token usage recorded in this window yet. Calls via /dual-ai or local gateway appear here automatically."),
-        })
-      );
-    } else {
-      const topVal = Math.max(1, Number(rows[0].total_tokens || 1));
-      container.appendChild(
-        el(
-          "div",
-          { class: "usage-list" },
-          rows.slice(0, 10).map((r) => {
-            const label = state.usageGroup === "provider" ? r.provider_id : `${r.model} · ${r.provider_id}`;
-            const pct = Math.max(3, Math.round((Number(r.total_tokens || 0) / topVal) * 100));
-            return el("div", { class: "usage-row" }, [
-              el("div", { class: "usage-row-top" }, [
-                el("span", { class: "usage-row-name", text: label }),
-                el("span", { class: "usage-row-total tabular", text: `${fmtTokens(r.total_tokens)} tok` }),
-              ]),
-              el("div", { class: "usage-row-sub tabular" }, [
+          regProvs.map((rp) => {
+            const isCliSub =
+              rp.billing_type === "subscription" ||
+              ["antigravity_cli", "codex_cli", "claude_cli", "gemini_cli"].includes(String(rp.kind || ""));
+            const isLocal = rp.billing_type === "local" || String(rp.kind || "").includes("ollama");
+            const kindBadge = isCliSub
+              ? L("CLI · 订阅", "CLI · Sub")
+              : isLocal
+                ? L("本地", "Local")
+                : L("API · 中转", "API · Relay");
+            return el("div", { class: "reg-row" }, [
+              el("div", { class: "reg-name-wrap" }, [
                 el("span", {
+                  class: "reg-name",
                   text: L(
-                    `入 ${fmtTokens(r.input_tokens)} · 出 ${fmtTokens(r.output_tokens)}${r.reasoning_tokens ? ` · 思 ${fmtTokens(r.reasoning_tokens)}` : ""}${r.cached_tokens ? ` · 缓 ${fmtTokens(r.cached_tokens)}` : ""}`,
-                    `In ${fmtTokens(r.input_tokens)} · Out ${fmtTokens(r.output_tokens)}${r.reasoning_tokens ? ` · Reason ${fmtTokens(r.reasoning_tokens)}` : ""}${r.cached_tokens ? ` · Cache ${fmtTokens(r.cached_tokens)}` : ""}`
+                    `${rp.display_name || rp.provider_id} · ${rp.model_count || 0} 个模型`,
+                    `${rp.display_name || rp.provider_id} · ${rp.model_count || 0} models`
                   ),
                 }),
-                el("span", { text: L(`${r.requests} 次`, `${r.requests} calls`) }),
+                el("span", {
+                  class: "reg-kind-pill " + (isCliSub ? "sub" : isLocal ? "" : "api"),
+                  text: kindBadge,
+                  title: `provider_id: ${rp.provider_id || ""} · kind: ${rp.kind || ""}`,
+                }),
               ]),
-              el("div", { class: "usage-row-track" }, [el("div", { class: "usage-row-fill", style: `width:${pct}%` })]),
+              el("div", { class: "reg-tiers" }, [
+                rp.flagship ? el("span", { class: "reg-chip flagship", text: `★ ${rp.flagship}`, title: rp.flagship }) : null,
+                rp.fast && rp.fast !== rp.flagship ? el("span", { class: "reg-chip fast", text: `⚡ ${rp.fast}`, title: rp.fast }) : null,
+                !rp.flagship ? el("span", { class: "reg-chip", text: L("待同步", "Pending sync") }) : null,
+              ]),
             ]);
           })
         )
@@ -4027,23 +4196,434 @@ export function mountDualAIGlassUI(bridge) {
     }
   }
 
-  async function saveRuntimePatch(patch) {
+  function renderUsageStatsCard(container) {
+    const emptyBucket = {
+      requests: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      reasoning_tokens: 0,
+      cached_tokens: 0,
+      total_tokens: 0,
+      cache_hit_pct: 0,
+      estimated_requests: 0,
+      by_model: [],
+      by_provider: [],
+    };
+    const us = state.usageStats || {
+      day: localTodayStr(),
+      today: { ...emptyBucket },
+      week: { ...emptyBucket },
+      all_time: { ...emptyBucket },
+      daily_trend: [],
+      activity: null,
+    };
+    const allBucket = us.all_time || emptyBucket;
+    const act = us.activity || {};
+    const ins = act.insights || {};
+    const rawPeriod = state.usagePeriod || "daily";
+    const viewTab =
+      rawPeriod === "weekly" || rawPeriod === "week"
+        ? "weekly"
+        : rawPeriod === "cumulative" || rawPeriod === "all_time"
+          ? "cumulative"
+          : "daily";
+
+    const allTotalTok = safeNum(allBucket.total_tokens);
+    const allReqs = safeNum(allBucket.requests);
+    const peakObj = act.peak_day || { day: "", tokens: 0, requests: 0 };
+    const peakTok = safeNum(peakObj.tokens);
+    const curStreak = safeNum(act.current_streak_days);
+    const maxStreak = safeNum(act.longest_streak_days);
+    const cachePct = safeNum(ins.cache_hit_pct ?? allBucket.cache_hit_pct);
+    const hasAnyAllTime = allTotalTok > 0 || allReqs > 0;
+    const gwAddr = (state.runtime && state.runtime.gateway && state.runtime.gateway.addr) || "127.0.0.1:17420";
+
+    // Card header + subtle clear controls
+    container.appendChild(
+      el("div", { class: "settings-head" }, [
+        el("div", { class: "settings-head-left" }, [
+          el("span", { class: "settings-title", text: t("usageTitle") }),
+        ]),
+        el("div", { class: "action-row" }, [
+          ...(state.confirmResetUsage
+            ? [
+                el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: state.busyAction === "reset-usage",
+                  text: L("取消", "Cancel"),
+                  onClick: () => {
+                    state.confirmResetUsage = false;
+                    renderSettings();
+                  },
+                }),
+                el("button", {
+                  class: "glass-btn danger",
+                  type: "button",
+                  disabled: state.busyAction === "reset-usage",
+                  text: state.busyAction === "reset-usage" ? L("清空中…", "Clearing…") : L("确认清空全部", "Confirm Clear All"),
+                  onClick: triggerResetUsage,
+                }),
+              ]
+            : [
+                el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: !hasAnyAllTime,
+                  text: L("清空", "Clear"),
+                  onClick: () => {
+                    state.confirmResetUsage = true;
+                    renderSettings();
+                  },
+                }),
+              ]),
+        ]),
+      ])
+    );
+
+    if (state.usageBanner) {
+      container.appendChild(
+        el("div", {
+          class: `notice-banner ${state.usageBanner.ok ? "ok" : "err"}`,
+          "aria-live": "polite",
+          text: state.usageBanner.text,
+        })
+      );
+    }
+
+    // 1. Codex Desktop-style 5-Column Minimal KPI Summary Strip
+    const estPct = safeNum(ins.estimated_pct);
+    const kpiItems = [
+      {
+        val: hasAnyAllTime ? fmtTokensCodex(allTotalTok) : "—",
+        lbl: L("累计 Token", "Total tokens"),
+        title: hasAnyAllTime
+          ? L(
+              `累计 ${fmtExactTokens(allTotalTok)} tokens（输入 ${fmtExactTokens(allBucket.input_tokens)} · 输出 ${fmtExactTokens(allBucket.output_tokens)}）`,
+              `Total ${fmtExactTokens(allTotalTok)} tokens (In ${fmtExactTokens(allBucket.input_tokens)} · Out ${fmtExactTokens(allBucket.output_tokens)})`
+            )
+          : L("暂无记录", "No data yet"),
+      },
+      {
+        val: peakTok > 0 ? fmtTokensCodex(peakTok) : "—",
+        lbl: L("峰值 Token", "Peak day"),
+        title: peakTok > 0 ? `${peakObj.day || ""}: ${fmtExactTokens(peakTok)} tokens` : L("暂无记录", "No data yet"),
+      },
+      {
+        val: safeNum(allBucket.input_tokens) > 0 ? `${cachePct}%` : "—",
+        lbl: L("缓存命中", "Cache hit"),
+        title: L(`累计缓存命中 ${fmtExactTokens(allBucket.cached_tokens)} tokens`, `Cached ${fmtExactTokens(allBucket.cached_tokens)} tokens`),
+      },
+      {
+        val: curStreak > 0 ? L(`${curStreak} 天`, `${curStreak}d`) : L("0 天", "0d"),
+        lbl: L("当前连续", "Current streak"),
+        title: L(`最近连续活跃 ${curStreak} 天`, `Active ${curStreak} consecutive days`),
+      },
+      {
+        val: maxStreak > 0 ? L(`${maxStreak} 天`, `${maxStreak}d`) : L("0 天", "0d"),
+        lbl: L("最长连续", "Longest streak"),
+        title: L(`历史最长连续活跃 ${maxStreak} 天`, `Longest active streak: ${maxStreak} days`),
+      },
+    ];
+    container.appendChild(
+      el(
+        "div",
+        { class: "cdx-kpi-strip" },
+        kpiItems.map((k) =>
+          el("div", { class: "cdx-kpi", title: k.title }, [
+            el("div", { class: "cdx-kpi-val tabular", text: k.val }),
+            el("div", { class: "cdx-kpi-lbl", text: k.lbl }),
+          ])
+        )
+      )
+    );
+
+    // 2. Codex Desktop-style "Token 活动" Header + Minimal Text Tabs (每日 / 每周 / 累计)
+    container.appendChild(
+      el("div", { class: "cdx-act-head" }, [
+        el("span", { class: "cdx-act-title", text: L("Token 活动", "Token activity") }),
+        el("div", { class: "cdx-act-right" }, [
+          el("div", { class: "cdx-text-tabs" }, [
+            ...[
+              ["daily", L("每日", "Daily")],
+              ["weekly", L("每周", "Weekly")],
+              ["cumulative", L("累计", "Total")],
+            ].map(([k, lbl]) =>
+              el("button", {
+                class: "cdx-text-tab" + (viewTab === k ? " active" : ""),
+                type: "button",
+                text: lbl,
+                onClick: () => {
+                  state.usagePeriod = k;
+                  state.confirmResetUsage = false;
+                  renderSettings();
+                },
+              })
+            ),
+          ]),
+        ]),
+      ])
+    );
+
+    // 3. Activity Body: Daily 26-Week Dot Heatmap | Weekly 12-Week Bar Trend | Cumulative Breakdown
+    if (viewTab === "daily") {
+      const hmDays =
+        Array.isArray(act.heatmap_days) && act.heatmap_days.length >= 28
+          ? act.heatmap_days
+          : buildFallbackHeatmapDays(26);
+      const weeksCount = Math.max(1, Math.ceil(hmDays.length / 7));
+      const monthNamesEn = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      const monthCells = [];
+      let prevMonth = -1;
+      for (let w = 0; w < weeksCount; w++) {
+        const firstDay = hmDays[w * 7];
+        const parts = String((firstDay && firstDay.day) || "").split("-");
+        const monNum = parts.length >= 2 ? Number(parts[1]) : 0;
+        let lbl = "";
+        if (monNum >= 1 && monNum <= 12 && monNum !== prevMonth) {
+          // Avoid overlapping two labels on adjacent first columns
+          if (w === 0 || w > 1 || prevMonth === -1) {
+            lbl = state.lang === "en-US" ? monthNamesEn[monNum - 1] : `${monNum}月`;
+          }
+          prevMonth = monNum;
+        }
+        monthCells.push(el("span", { class: "cdx-hm-month", text: lbl }));
+      }
+      container.appendChild(
+        el("div", { class: "cdx-hm-wrap" }, [
+          el(
+            "div",
+            { class: "cdx-hm-grid" },
+            hmDays.map((d) => {
+              const lvl = Math.max(0, Math.min(4, Math.round(safeNum(d.level))));
+              const dTok = safeNum(d.total_tokens);
+              const dReq = safeNum(d.requests);
+              const dotCls =
+                "cdx-hm-dot" +
+                (lvl > 0 ? ` l${lvl}` : "") +
+                (d.future ? " future" : "");
+              return el("div", {
+                class: dotCls,
+                title: d.future
+                  ? String(d.day || "")
+                  : L(
+                      `${d.day} · ${fmtExactTokens(dTok)} tokens（${dReq} 次调用）`,
+                      `${d.day} · ${fmtExactTokens(dTok)} tokens (${dReq} calls)`
+                    ),
+              });
+            })
+          ),
+          el("div", { class: "cdx-hm-months", style: `grid-template-columns:repeat(${weeksCount}, minmax(9px, 1fr))` }, monthCells),
+        ])
+      );
+    } else if (viewTab === "weekly") {
+      const weeks = Array.isArray(act.weekly_trend) && act.weekly_trend.length ? act.weekly_trend.slice(-12) : [];
+      const maxWk = Math.max(1, ...weeks.map((w) => safeNum(w.total_tokens)));
+      container.appendChild(
+        el(
+          "div",
+          { class: "cdx-week-spark" },
+          (weeks.length ? weeks : Array.from({ length: 12 }, (_, i) => ({ week_start: "", label: `W${i + 1}`, total_tokens: 0, requests: 0 }))).map((w) => {
+            const wTok = safeNum(w.total_tokens);
+            const wReq = safeNum(w.requests);
+            const hPct = wTok > 0 ? Math.min(100, Math.max(12, Math.round((wTok / maxWk) * 100))) : 6;
+            return el(
+              "div",
+              {
+                class: "usage-spark-col",
+                title: L(
+                  `${w.week_start || w.label} 周：${fmtExactTokens(wTok)} tokens（${wReq} 次调用）`,
+                  `Week of ${w.week_start || w.label}: ${fmtExactTokens(wTok)} tokens (${wReq} calls)`
+                ),
+              },
+              [
+                el("div", { class: "usage-spark-track" }, [
+                  el("div", { class: "cdx-week-bar" + (wTok <= 0 ? " zero" : ""), style: `height:${hPct}%` }),
+                ]),
+                el("span", { class: "usage-spark-day tabular", text: String(w.label || "") }),
+              ]
+            );
+          })
+        )
+      );
+    } else {
+      // Cumulative view: 4-segment glass distribution bar + 4-cell breakdown
+      const inTok = safeNum(allBucket.input_tokens);
+      const outTok = safeNum(allBucket.output_tokens);
+      const reaTok = safeNum(allBucket.reasoning_tokens);
+      const cacTok = safeNum(allBucket.cached_tokens);
+      const uncachedIn = Math.max(0, inTok - cacTok);
+      const directOut = Math.max(0, outTok - reaTok);
+      const barTotal = Math.max(1, uncachedIn + cacTok + reaTok + directOut);
+      container.appendChild(
+        el("div", { class: "usage-bar" }, [
+          el("div", { class: "usage-seg in", style: `width:${allTotalTok ? (uncachedIn / barTotal) * 100 : 0}%`, title: L(`新增输入 ${fmtExactTokens(uncachedIn)}`, `Fresh Input ${fmtExactTokens(uncachedIn)}`) }),
+          el("div", { class: "usage-seg cache", style: `width:${allTotalTok ? (cacTok / barTotal) * 100 : 0}%`, title: L(`缓存命中 ${fmtExactTokens(cacTok)}`, `Cached ${fmtExactTokens(cacTok)}`) }),
+          el("div", { class: "usage-seg reason", style: `width:${allTotalTok ? (reaTok / barTotal) * 100 : 0}%`, title: L(`推理思考 ${fmtExactTokens(reaTok)}`, `Reasoning ${fmtExactTokens(reaTok)}`) }),
+          el("div", { class: "usage-seg out", style: `width:${allTotalTok ? (directOut / barTotal) * 100 : 0}%`, title: L(`正文输出 ${fmtExactTokens(directOut)}`, `Output ${fmtExactTokens(directOut)}`) }),
+        ])
+      );
+      container.appendChild(
+        el("div", { class: "usage-grid" }, [
+          el("div", { class: "usage-cell", title: `${fmtExactTokens(inTok)} tokens` }, [
+            el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot in" }), el("span", { text: L("输入", "Input") })]),
+            el("div", { class: "usage-cell-val tabular", text: fmtTokensCodex(inTok) }),
+          ]),
+          el("div", { class: "usage-cell", title: `${fmtExactTokens(outTok)} tokens` }, [
+            el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot out" }), el("span", { text: L("输出", "Output") })]),
+            el("div", { class: "usage-cell-val tabular", text: fmtTokensCodex(outTok) }),
+          ]),
+          el("div", { class: "usage-cell", title: `${fmtExactTokens(reaTok)} tokens` }, [
+            el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot reason" }), el("span", { text: L("思考", "Reasoning") })]),
+            el("div", { class: "usage-cell-val tabular", text: fmtTokensCodex(reaTok) }),
+          ]),
+          el("div", { class: "usage-cell", title: `${fmtExactTokens(cacTok)} tokens` }, [
+            el("div", { class: "usage-cell-lbl" }, [el("span", { class: "usage-dot cache" }), el("span", { text: L("缓存", "Cached") })]),
+            el("div", { class: "usage-cell-val tabular", text: fmtTokensCodex(cacTok) }),
+          ]),
+        ])
+      );
+    }
+
+    // 4. Codex Desktop-style Two-Column Bottom: Activity insights (Left) + Most used models/providers (Right)
+    const topEffort = ins.most_used_effort;
+    const effortDisplay =
+      topEffort && topEffort.effort
+        ? `${formatEffortLabel(topEffort.effort)} · ${safeNum(topEffort.pct)}%`
+        : "—";
+    const fastDisplay =
+      ins.fast_mode_pct !== null && ins.fast_mode_pct !== undefined
+        ? `${safeNum(ins.fast_mode_pct)}%`
+        : "—";
+    const insightRows = [
+      [L("高速模式占比", "Fast Mode"), fastDisplay],
+      [L("最常用推理等级", "Most used reasoning"), effortDisplay],
+      [L("已用模型数", "Models explored"), String(safeNum(ins.models_explored ?? (allBucket.by_model || []).length))],
+      [L("已用渠道数", "Providers used"), String(safeNum(ins.providers_explored ?? (allBucket.by_provider || []).length))],
+      [
+        L("计费 / 协作调用", "Tracked calls"),
+        estPct > 0
+          ? L(`${fmtExactTokens(allReqs)}（含估算 ${estPct}%）`, `${fmtExactTokens(allReqs)} (${estPct}% est.)`)
+          : fmtExactTokens(allReqs),
+      ],
+    ];
+
+    const topItems = (state.usageGroup === "provider" ? allBucket.by_provider : allBucket.by_model) || [];
+    const dotClasses = ["", " c1", " c2", " c3", " c4"];
+
+    container.appendChild(
+      el("div", { class: "cdx-bottom-grid" }, [
+        el("div", { class: "cdx-panel" }, [
+          el("div", { class: "cdx-panel-head" }, [
+            el("span", { class: "cdx-panel-title", text: L("活动洞察", "Activity insights") }),
+          ]),
+          el(
+            "div",
+            { class: "cdx-kv-list" },
+            insightRows.map(([k, v]) =>
+              el("div", { class: "cdx-kv-row" }, [
+                el("span", { class: "cdx-kv-key", text: k }),
+                el("span", { class: "cdx-kv-val tabular", text: v }),
+              ])
+            )
+          ),
+        ]),
+        el("div", { class: "cdx-panel" }, [
+          el("div", { class: "cdx-panel-head" }, [
+            el("span", {
+              class: "cdx-panel-title",
+              text:
+                state.usageGroup === "provider"
+                  ? L("最常用渠道", "Most used providers")
+                  : L("最常用模型", "Most used models"),
+            }),
+            el("div", { class: "cdx-text-tabs" }, [
+              el("button", {
+                class: "cdx-text-tab" + (state.usageGroup === "model" ? " active" : ""),
+                type: "button",
+                text: L("模型", "Models"),
+                onClick: () => {
+                  state.usageGroup = "model";
+                  renderSettings();
+                },
+              }),
+              el("button", {
+                class: "cdx-text-tab" + (state.usageGroup === "provider" ? " active" : ""),
+                type: "button",
+                text: L("渠道", "Providers"),
+                onClick: () => {
+                  state.usageGroup = "provider";
+                  renderSettings();
+                },
+              }),
+            ]),
+          ]),
+          topItems.length
+            ? el(
+                "div",
+                { class: "cdx-kv-list" },
+                topItems.slice(0, 5).map((r, idx) => {
+                  const name = state.usageGroup === "provider" ? r.provider_id : r.model;
+                  const rowTok = safeNum(r.total_tokens);
+                  const rowReq = safeNum(r.requests);
+                  return el(
+                    "div",
+                    {
+                      class: "cdx-kv-row",
+                      title: L(
+                        `${r.model || r.provider_id} (${r.provider_id})：总 ${fmtExactTokens(rowTok)}（入 ${fmtExactTokens(r.input_tokens)} · 出 ${fmtExactTokens(r.output_tokens)}）`,
+                        `${r.model || r.provider_id} (${r.provider_id}): ${fmtExactTokens(rowTok)} total (In ${fmtExactTokens(r.input_tokens)} · Out ${fmtExactTokens(r.output_tokens)})`
+                      ),
+                    },
+                    [
+                      el("span", { class: "cdx-kv-key" }, [
+                        el("span", { class: "cdx-model-dot" + dotClasses[idx % dotClasses.length] }),
+                        el("span", { class: "cdx-model-name", text: name }),
+                      ]),
+                      el("span", {
+                        class: "cdx-model-meta tabular",
+                        text: L(`${fmtTokensCodex(rowTok)} · ${rowReq} 次`, `${fmtTokensCodex(rowTok)} · ${rowReq} runs`),
+                      }),
+                    ]
+                  );
+                })
+              )
+            : el("div", {
+                class: "usage-scope-note",
+                text: L("发起 /dual-ai 协作或接入本地网关后将自动记录。", "Calls via /dual-ai or local gateway appear here."),
+              }),
+        ]),
+      ])
+    );
+
+    container.appendChild(
+      el("div", {
+        class: "usage-scope-note",
+        text: L(
+          `统计范围：/dual-ai 协作与本地代理网关（${gwAddr}），按本地时区自然日统计；日常 IDE 直连未提供 Token 接口不计入。`,
+          `Scope: /dual-ai & local gateway (${gwAddr}) in local timezone; native IDE chats without host token APIs are excluded.`
+        ),
+      })
+    );
+  }
+
+  async function saveRuntimePatch(patch, { bannerKey = "runtimeBanner" } = {}) {
     if (!bridge.saveRuntimeSettings) return;
     state.busyAction = "runtime";
-    state.runtimeBanner = null;
+    state[bannerKey] = null;
     renderSettings();
     try {
       const res = await bridge.saveRuntimeSettings(patch);
       if (res && res.runtime) applyRuntime(res.runtime);
-      state.runtimeBanner =
+      state[bannerKey] =
         res && res.ok === false
           ? { ok: false, text: res.error || L("保存失败", "Failed to save settings") }
           : { ok: true, text: L("已保存并实时应用设置。", "Settings saved and applied.") };
     } catch (err) {
-      state.runtimeBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+      state[bannerKey] = { ok: false, text: String(err && err.message ? err.message : err) };
     } finally {
       state.busyAction = "";
-      if (state.view === "settings") renderSettings();
+      if (state.view === "settings") safeRenderSettings();
     }
   }
 
@@ -4078,7 +4658,7 @@ export function mountDualAIGlassUI(bridge) {
       state.runtimeBanner = { ok: false, text: String(err && err.message ? err.message : err) };
     } finally {
       state.busyAction = "";
-      if (state.view === "settings") renderSettings();
+      if (state.view === "settings") safeRenderSettings();
     }
   }
 
@@ -4343,14 +4923,14 @@ export function mountDualAIGlassUI(bridge) {
       } else if (res) {
         state.updateBanner = {
           ok: true,
-          text: L(`${t("updateUpToDate")}（v${res.current_version || "1.1.0"}）。`, `${t("updateUpToDate")} (v${res.current_version || "1.1.0"}).`),
+          text: L(`${t("updateUpToDate")}（v${res.current_version || APP_VERSION}）。`, `${t("updateUpToDate")} (v${res.current_version || APP_VERSION}).`),
         };
       }
     } catch (err) {
       state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
     } finally {
       state.busyAction = "";
-      if (state.view === "settings") renderSettings();
+      if (state.view === "settings") safeRenderSettings();
     }
   }
 
@@ -4391,13 +4971,13 @@ export function mountDualAIGlassUI(bridge) {
       state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
     } finally {
       state.busyAction = "";
-      if (state.view === "settings") renderSettings();
+      if (state.view === "settings") safeRenderSettings();
     }
   }
 
   function renderUpdateCard(container) {
     const info = state.updateInfo || {};
-    const curVer = info.current_version || "1.1.0";
+    const curVer = info.current_version || APP_VERSION;
     const latestVer = info.latest_version || "";
     const hasUpdate = Boolean(info.update_available);
     const busy = Boolean(state.busyAction && state.busyAction.startsWith("update-"));
@@ -4481,9 +5061,10 @@ export function mountDualAIGlassUI(bridge) {
                 } else if (bridge.platform === "hud") {
                   window.open(url, "_blank", "noopener,noreferrer");
                 } else {
-                  copyTextFeedback("release-url", url);
-                  state.updateBanner = { ok: true, text: L(`已复制发布页链接：${url}`, `Copied release URL: ${url}`) };
-                  renderSettings();
+                  await copyTextFeedback("release-url", url, {
+                    bannerKey: "updateBanner",
+                    okText: L(`已复制发布页链接：${url}`, `Copied release URL: ${url}`),
+                  });
                 }
               },
             }),
@@ -4533,8 +5114,8 @@ export function mountDualAIGlassUI(bridge) {
     if (info.release_notes) {
       container.appendChild(
         el("div", {
-          class: "notice-banner",
-          style: "margin-top:8px;white-space:pre-line;font-size:11.5px;line-height:1.5;",
+          class: "notice-banner release-notes-box",
+          style: "margin-top:8px;font-size:11.5px;line-height:1.5;",
           text: info.release_notes,
         })
       );
@@ -4586,6 +5167,7 @@ export function mountDualAIGlassUI(bridge) {
     if (
       state.viewMode === "live" &&
       state.autoFollow &&
+      !state.hoveringSessions &&
       !state.pinnedRunId &&
       nextFocused &&
       nextFocused !== state.runId &&
@@ -4593,7 +5175,7 @@ export function mountDualAIGlassUI(bridge) {
     ) {
       const nowMs = Date.now();
       const currentStillRunning = running.some((r) => r.run_id === state.runId);
-      if (!currentStillRunning || nowMs - state.lastFocusSwitchMs >= 1600) {
+      if (!currentStillRunning || nowMs - state.lastFocusSwitchMs >= 2400) {
         selectSession(nextFocused, { pin: false });
         return;
       }
@@ -4635,16 +5217,26 @@ export function mountDualAIGlassUI(bridge) {
       }
     }
     if (snap.metrics && typeof snap.metrics === "object") {
-      const mSig = `${snap.metrics.requests}:${snap.metrics.reroutes}:${snap.metrics.errors}:${snap.metrics.last_error_run_id || ""}:${snap.metrics.today_tokens || 0}:${snap.metrics.all_time_tokens || 0}`;
+      const mSig = `${snap.metrics.requests}:${snap.metrics.reroutes}:${snap.metrics.errors}:${snap.metrics.last_error_run_id || ""}:${snap.metrics.usage_day || ""}:${snap.metrics.today_tokens || 0}:${snap.metrics.all_time_tokens || 0}`;
       if (mSig !== state._sigMetrics) {
         state._sigMetrics = mSig;
         state.metrics = snap.metrics;
         routeDirty = true;
+        if (state.view === "settings" && bridge.getUsageStats && !state.providerForm) {
+          bridge.getUsageStats()
+            .then((us) => {
+              if (us && us.usage) {
+                state.usageStats = us.usage;
+                safeRenderSettings();
+              }
+            })
+            .catch(() => {});
+        }
       }
     }
     if (Array.isArray(snap.active_runs)) {
       const arSig = `${snap.active_runs_revision || 0}|${snap.focused_run_id || ""}|${snap.active_runs
-        .map((r) => `${r.run_id}:${r.status}:${r.last_seq}:${r.phase}:${r.model}`)
+        .map((r) => `${r.run_id}:${r.status}:${r.last_seq}:${r.phase}:${r.model}:${r.workspace || ""}:${r.dialog_title || ""}`)
         .join(",")}`;
       if (arSig !== state._sigActiveRuns) {
         state._sigActiveRuns = arSig;
@@ -4662,10 +5254,12 @@ export function mountDualAIGlassUI(bridge) {
       });
       if (sSig !== state._sigStatus) {
         state._sigStatus = sSig;
-        if (Array.isArray(snap.status.providers) && snap.status.providers.length) state.status.providers = snap.status.providers;
-        if (Array.isArray(snap.status.roster) && snap.status.roster.length) state.status.roster = snap.status.roster;
-        if (typeof snap.status.provider_count === "number" && snap.status.provider_count > 0) state.status.provider_count = snap.status.provider_count;
-        if (typeof snap.status.model_count === "number" && snap.status.model_count > 0) state.status.model_count = snap.status.model_count;
+        if (!snap.status.loading) {
+          if (Array.isArray(snap.status.providers)) state.status.providers = snap.status.providers;
+          if (Array.isArray(snap.status.roster)) state.status.roster = snap.status.roster;
+          if (typeof snap.status.provider_count === "number") state.status.provider_count = snap.status.provider_count;
+          if (typeof snap.status.model_count === "number") state.status.model_count = snap.status.model_count;
+        }
         routeDirty = true;
         expandDirty = true;
         settingsDirty = true;
@@ -4734,11 +5328,12 @@ export function mountDualAIGlassUI(bridge) {
       const running = getRunningSessions();
       const shouldSwitchToFocused =
         state.autoFollow &&
+        !state.hoveringSessions &&
         !state.pinnedRunId &&
         state.focusedRunId &&
         state.focusedRunId !== state.runId &&
         running.some((r) => r.run_id === state.focusedRunId) &&
-        (!running.some((r) => r.run_id === state.runId) || Date.now() - state.lastFocusSwitchMs >= 1600);
+        (!running.some((r) => r.run_id === state.runId) || Date.now() - state.lastFocusSwitchMs >= 2400);
 
       if (shouldSwitchToFocused) {
         selectSession(state.focusedRunId, { pin: false });
@@ -4823,9 +5418,28 @@ export function mountDualAIGlassUI(bridge) {
     safeRenderSettings();
   }
 
-  // Live 500ms elapsed ticker while any session is running (paused when hidden)
+  // Live 500ms elapsed ticker + midnight date rollover guard (paused when hidden)
+  let _lastSeenDay = localTodayStr();
   setInterval(() => {
-    if (document.hidden || state.viewMode !== "live") return;
+    if (document.hidden) return;
+    const curDay = localTodayStr();
+    if (curDay !== _lastSeenDay) {
+      _lastSeenDay = curDay;
+      renderRouteCard();
+      if (state.view === "settings" && !state.providerForm) {
+        if (bridge.getUsageStats) {
+          bridge.getUsageStats()
+            .then((us) => {
+              if (us && us.usage) state.usageStats = us.usage;
+              safeRenderSettings();
+            })
+            .catch(() => safeRenderSettings());
+        } else {
+          safeRenderSettings();
+        }
+      }
+    }
+    if (state.viewMode !== "live") return;
     const runningSessions = getRunningSessions();
     if (!state.running && runningSessions.length === 0) return;
     if (state.startedLocalMs > 0 && state.running) {
@@ -4836,17 +5450,9 @@ export function mountDualAIGlassUI(bridge) {
     if (runningSessions.length >= 2) {
       const nowSec = Date.now() / 1000;
       const pills = sessionsList.querySelectorAll(".session-pill-time");
-      runningSessions.slice(0, 6).forEach((r, idx) => {
+      runningSessions.slice(0, 8).forEach((r, idx) => {
         if (pills[idx] && r.started_at) {
           pills[idx].textContent = fmtDuration(Math.max(0, nowSec - Number(r.started_at)));
-        }
-      });
-      const cards = acctsList.querySelectorAll(".rt-acct");
-      runningSessions.slice(0, 5).forEach((r, idx) => {
-        const stEl = cards[idx] && cards[idx].querySelector(".acct-status");
-        if (stEl && r.started_at) {
-          const isCur = r.run_id === state.runId;
-          stEl.textContent = `${isCur ? "● " : ""}${fmtDuration(Math.max(0, nowSec - Number(r.started_at)))}`;
         }
       });
     }
@@ -4864,7 +5470,12 @@ export function mountDualAIGlassUI(bridge) {
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (state.confirmDeleteId) {
+    if (state.confirmResetUsage) {
+      e.stopPropagation();
+      state.confirmResetUsage = false;
+      renderSettings();
+    } else if (state.confirmDeleteId) {
+      e.stopPropagation();
       state.confirmDeleteId = "";
       renderSettings();
     } else if (state.view === "settings") {
@@ -4927,12 +5538,14 @@ export function mountDualAIGlassUI(bridge) {
       } else {
         // Another concurrent session emitted an event!
         const nowMs = Date.now();
+        const evPayload = ev.payload || {};
         const shouldAutoSwitch =
           state.autoFollow &&
+          !state.hoveringSessions &&
           !state.pinnedRunId &&
-          (ev.type === "run.started" ||
-            !state.running ||
-            (["worker.started", "phase.changed", "phase.route"].includes(ev.type) && nowMs - state.lastFocusSwitchMs >= 1600));
+          !Boolean(evPayload.is_subagent) &&
+          ((ev.type === "run.started" && nowMs - state.lastFocusSwitchMs >= 2000) ||
+            !state.running);
         if (shouldAutoSwitch) {
           state.lastFocusSwitchMs = nowMs;
           const cached = state.runEventsCache.get(evRunId) || [ev];
@@ -4945,22 +5558,6 @@ export function mountDualAIGlassUI(bridge) {
 
       renderTopbar();
       renderRouteCard();
-      if (multiLive && evRunId) {
-        requestAnimationFrame(() => {
-          redrawWires();
-          const pts = wireGeometry.hubToAccts.get(`session:${evRunId}`);
-          if (pts) {
-            pulseNode(hubNode);
-            if (ev.type === "run.completed" || ev.type === "worker.completed") {
-              spawnOrb(pts, { durationMs: 760, variant: "back", reverse: true });
-            } else if (ev.type === "run.error" || ev.type === "worker.failed") {
-              spawnOrb(pts, { durationMs: 680, variant: "error", reverse: true });
-            } else {
-              spawnOrb(pts, { durationMs: 820, variant: "forward" });
-            }
-          }
-        });
-      }
       if (state.expanded) renderExpandPane();
     },
     setHostTheme(theme) {
@@ -4992,9 +5589,12 @@ export function mountDualAIGlassUI(bridge) {
       }
     },
     openSettingsView({ checkUpdate = false } = {}) {
-      toggleSettings(true).then(() => {
-        if (checkUpdate) handleCheckUpdate();
-      });
+      if (checkUpdate) handleCheckUpdate();
+      toggleSettings(true, { scrollToUpdate: checkUpdate });
+    },
+    notifyRuntimeError(errText) {
+      state.runtimeBanner = { ok: false, text: String(errText || "") };
+      if (state.view === "settings") safeRenderSettings();
     },
     setCliMissing(missing) {
       state.cliMissing = Boolean(missing);

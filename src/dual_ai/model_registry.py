@@ -421,12 +421,17 @@ def build_registry_summary(
     reg_providers = reg.get("providers") or {}
     items: list[dict[str, Any]] = []
     total_models = 0
+    unique_slugs: set[str] = set()
 
     for p in cfg.get("providers") or ():
         pc = p if isinstance(p, ProviderConfig) else ProviderConfig.from_dict(p)
         entry = reg_providers.get(pc.id) if isinstance(reg_providers.get(pc.id), dict) else {}
         models_raw = entry.get("models") if isinstance(entry.get("models"), list) else []
-        total_models += len(models_raw)
+        if pc.enabled:
+            total_models += len(models_raw)
+            for m in models_raw:
+                if isinstance(m, dict) and m.get("slug"):
+                    unique_slugs.add(str(m["slug"]).strip().lower())
         top_models = []
         for m in models_raw[:12]:
             if not isinstance(m, dict):
@@ -440,10 +445,12 @@ def build_registry_summary(
                 "supported_efforts": list(m.get("supported_efforts") or []),
                 "supports_thinking": bool(m.get("supports_thinking", True)),
             })
+        is_cli_sub = pc.kind in ("antigravity_cli", "codex_cli", "claude_cli", "gemini_cli")
         items.append({
             "provider_id": pc.id,
             "display_name": pc.display_name or pc.id,
             "kind": pc.kind,
+            "billing_type": "subscription" if is_cli_sub else ("local" if "ollama" in pc.kind else "api"),
             "enabled": pc.enabled,
             "available": bool(entry.get("available", False)),
             "synced_ts": float(entry.get("synced_ts") or 0.0),
@@ -461,6 +468,7 @@ def build_registry_summary(
         "updated_ts": float(reg.get("updated_ts") or 0.0),
         "auto_refresh_hours": int(routing.get("auto_refresh_hours", 6)),
         "total_models": total_models,
+        "unique_models": len(unique_slugs),
         "providers": items,
     }
 

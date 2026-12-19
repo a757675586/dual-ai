@@ -352,7 +352,7 @@ def test_sse_tap_byte_by_byte_splits_all_protocols_and_oversized_recovery():
 def test_usage_store_concurrent_wal_pruning_and_reset(tmp_path: Path):
     db = tmp_path / "usage_stats.sqlite3"
     now = time.time()
-    old_ts = now - 100 * 86400  # >90 days ago -> must archive cleanly into meta!
+    old_ts = now - 400 * 86400  # >365 days ago -> must archive cleanly into meta!
 
     assert record_usage(
         provider_id="codex",
@@ -399,6 +399,13 @@ def test_usage_store_concurrent_wal_pruning_and_reset(tmp_path: Path):
     # All-time includes pruned 100-day-old archived record (1500 tokens + 1 request)
     assert summary["all_time"]["requests"] == 201
     assert summary["all_time"]["total_tokens"] == 31_500
+    # Codex-style activity heatmap, peak day, streak, and insights verification
+    act = summary["activity"]
+    assert len(act["heatmap_days"]) == 26 * 7
+    assert len(act["weekly_trend"]) == 12
+    assert act["peak_day"]["tokens"] == 30_000
+    assert act["current_streak_days"] >= 1
+    assert act["longest_streak_days"] >= 1
 
     compact = get_compact_usage_counters(db_path=db, now_ts=now)
     assert compact["today_tokens"] == 30_000
@@ -660,3 +667,302 @@ def test_gateway_auto_models_400_strip_retry_anthropic_conflict_and_usage_ledger
         gw.stop()
         up_srv.shutdown()
         up_srv.server_close()
+
+
+def test_frontend_css_contract_var_parity_and_manifest_version_sync():
+    """Guardrail: every static CSS class in ui_core.js MUST exist in glass.css, every CSS var(--*) MUST be defined, and all 6 version manifests MUST match."""
+    import re
+    from dual_ai import __version__
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ui_js = (repo_root / "apps/mcp-app/src/ui_core.js").read_text(encoding="utf-8")
+    glass_css = (repo_root / "apps/mcp-app/src/glass.css").read_text(encoding="utf-8")
+
+    # 1. All CSS classes referenced via `class: "..."` in ui_core.js must be defined in glass.css (except js-* DOM hooks)
+    defined_classes = set(re.findall(r"\.([a-zA-Z_-][a-zA-Z0-9_-]*)", glass_css))
+    missing_classes: set[str] = set()
+    for match in re.finditer(r'class:\s*"([^"]+)"', ui_js):
+        for tok in match.group(1).split():
+            if not tok or tok.startswith("js-"):
+                continue
+            if tok not in defined_classes:
+                missing_classes.add(tok)
+    assert not missing_classes, f"Undefined CSS classes referenced in ui_core.js: {sorted(missing_classes)}"
+
+    # 2. Every var(--name) used in glass.css must be declared as --name: in glass.css
+    declared_vars = set(re.findall(r"(--[a-zA-Z0-9_-]+)\s*:", glass_css))
+    used_vars = set(re.findall(r"var\(\s*(--[a-zA-Z0-9_-]+)", glass_css))
+    undefined_vars = sorted(used_vars - declared_vars)
+    assert not undefined_vars, f"Undefined CSS custom properties in glass.css: {undefined_vars}"
+
+    # 3. All 6 manifests + built HTML bundles must agree on __version__ with zero unreplaced __APP_VERSION__
+    pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    cargo_txt = (repo_root / "desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8")
+    tauri_ver = json.loads((repo_root / "desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+    pkg_ver = json.loads((repo_root / "apps/mcp-app/package.json").read_text(encoding="utf-8"))["version"]
+    plugin_ver = json.loads((repo_root / "plugins/antigravity/plugin.json").read_text(encoding="utf-8"))["version"]
+
+    assert f'version = "{__version__}"' in pyproject_txt
+    assert f'version = "{__version__}"' in cargo_txt
+    assert tauri_ver == __version__
+    assert pkg_ver == __version__
+    assert plugin_ver == __version__
+
+    for built_rel in (
+        "desktop/dist/index.html",
+        "src/dual_ai/hud/static/mcp_app.html",
+        "src/dual_ai/hud/static/index.html",
+    ):
+        html_txt = (repo_root / built_rel).read_text(encoding="utf-8")
+        assert "__APP_VERSION__" not in html_txt, f"Unreplaced __APP_VERSION__ in {built_rel}"
+        assert __version__ in html_txt, f"Version {__version__} missing in built {built_rel}"
+
+
+def test_codex_reasoning_output_tokens_null_guard_and_reset_resurrection_guard(tmp_path: Path):
+    from dual_ai.sse_tap import normalize_openai_usage
+
+    # Codex CLI turn.completed reports reasoning_output_tokens + cached_input_tokens
+    u = normalize_openai_usage(
+        {
+            "prompt_tokens": None,
+            "input_tokens": 1200,
+            "cached_input_tokens": 400,
+            "completion_tokens": None,
+            "output_tokens": 350,
+            "reasoning_output_tokens": 210,
+        },
+        source="codex_cli",
+    )
+    assert u is not None
+    assert u.input_tokens == 1200
+    assert u.output_tokens == 350
+    assert u.cached_tokens == 400
+    assert u.reasoning_tokens == 210
+
+    # Total-only usage must not vanish to 0 on disk, effort insights must be tracked, and stale writes before reset_epoch_ts must be ignored
+    db = tmp_path / "usage.sqlite3"
+    t0 = time.time()
+    assert record_usage(
+        provider_id="relay",
+        model="m-total",
+        usage=TokenUsage(input_tokens=0, output_tokens=0, total_tokens=512),
+        effort="high",
+        tier="flagship",
+        db_path=db,
+        now_ts=t0,
+    ) is True
+    assert record_usage(
+        provider_id="relay",
+        model="m-fast",
+        usage=TokenUsage(input_tokens=100, output_tokens=50),
+        effort="low",
+        tier="fast",
+        db_path=db,
+        now_ts=t0 - 86400,
+    ) is True
+    snap = get_usage_summary(db_path=db, now_ts=t0)
+    assert snap["today"]["total_tokens"] == 512
+    assert snap["day"]  # local YYYY-MM-DD present
+    assert snap["activity"]["current_streak_days"] == 2
+    assert snap["activity"]["longest_streak_days"] == 2
+    assert snap["activity"]["insights"]["fast_mode_pct"] == 50
+    assert snap["activity"]["insights"]["models_explored"] == 2
+
+    reset_usage(db_path=db)
+    # Late write whose event started before reset_epoch_ts must NOT resurrect data
+    assert record_usage(
+        provider_id="relay",
+        model="m-total",
+        usage=TokenUsage(input_tokens=100, output_tokens=50),
+        db_path=db,
+        event_ts=t0 - 5.0,
+    ) is False
+    snap_after = get_usage_summary(db_path=db, now_ts=time.time())
+    assert snap_after["all_time"]["total_tokens"] == 0
+
+
+def test_hooks_same_workspace_isolation_dialog_title_and_terminal_guard(monkeypatch, tmp_path: Path):
+    from dual_ai.events import RunEventBus, compute_run_metrics, read_active_runs
+    from dual_ai.hooks import process_hook_payload
+
+    monkeypatch.setenv("DUAL_AI_HOME", str(tmp_path))
+    ws_dir = str(tmp_path / "Sub2api")
+
+    # Window A starts in Sub2api
+    process_hook_payload(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-win-a",
+            "workspacePaths": [ws_dir],
+            "modelName": "Gemini 4 Neon (Extra High)",
+            "lastUserInput": "/dual-ai /goal 优化界面样式问题",
+            "invocationNum": 0,
+        },
+        host="antigravity",
+    )
+    # Window B starts concurrently in the SAME workspace Sub2api
+    process_hook_payload(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-win-b",
+            "workspacePaths": [ws_dir],
+            "modelName": "Gemini 4 Carbon (High)",
+            "lastUserInput": "重构后端路由逻辑",
+            "invocationNum": 0,
+        },
+        host="antigravity",
+    )
+    # Window A invokes a subagent, then subagent starts with empty lastUserInput
+    process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-win-a",
+            "workspacePaths": [ws_dir],
+            "toolCall": {"name": "invoke_subagent", "args": {"Role": "CSS Auditor"}},
+        },
+        host="antigravity",
+    )
+    process_hook_payload(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-sub-1",
+            "workspacePaths": [ws_dir],
+            "modelName": "Gemini 4 Neon (High)",
+            "lastUserInput": "",
+            "invocationNum": 0,
+        },
+        host="antigravity",
+    )
+
+    runs = read_active_runs(running_only=True)
+    by_conv = {r["conversation_id"]: r for r in runs}
+    assert set(by_conv.keys()) == {"conv-win-a", "conv-win-b", "conv-sub-1"}
+    assert by_conv["conv-win-a"]["run_id"] != by_conv["conv-win-b"]["run_id"]
+    assert by_conv["conv-win-a"]["dialog_title"] == "优化界面样式问题"
+    assert by_conv["conv-win-b"]["dialog_title"] == "重构后端路由逻辑"
+    assert by_conv["conv-sub-1"]["is_subagent"] is True
+    assert "CSS Auditor" in by_conv["conv-sub-1"]["dialog_title"]
+
+    # Terminal state immutability: once completed, late worker.started MUST NOT resurrect status="running"
+    bus = RunEventBus("run_term_check", emit_hud=False, wake_hud=False)
+    bus.emit("run.started", phase="plan", node="hub", summary="start", payload={"source": "dual"})
+    bus.emit("run.completed", phase="verify", node="hub", summary="done")
+    bus.emit("worker.started", phase="route", node="codex", model="gpt-6.3-astra", summary="late event")
+    all_runs = {r["run_id"]: r for r in read_active_runs(running_only=False)}
+    assert all_runs["run_term_check"]["status"] == "completed"
+
+    metrics = compute_run_metrics()
+    assert "usage_day" in metrics
+
+
+def test_gateway_preserves_non_param_400_body_and_rejects_chunked(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("DUAL_AI_HOME", str(tmp_path))
+
+    class _Err400Upstream(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            _ = self.rfile.read(length)
+            body = json.dumps({"error": {"type": "invalid_request_error", "code": "context_length_exceeded", "message": "Prompt exceeds 128k context limit"}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    up_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Err400Upstream)
+    up_port = up_srv.server_address[1]
+    threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+
+    prov = ProviderConfig(
+        id="err-oai",
+        kind="openai_compat",
+        display_name="Err OAI",
+        family="codex",
+        auth_mode="local_gateway",
+        base_url=f"http://127.0.0.1:{up_port}/v1",
+        wire_api="chat_completions",
+        default_model="gpt-6.3-astra",
+        priority=10,
+    )
+    bind_http_provider(prov)
+    save_config({"providers": [prov], "hud": {"enabled": False}, "gateway": {"allow_cli_bridge": False}})
+    gw = DualAIGatewayServer(port=0)
+    gw.start(background=True)
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+        # Non-param 400 body must be preserved (never eaten by double up_resp.read!)
+        req = json.dumps({"model": "gpt-6.3-astra", "stream": True, "messages": [{"role": "user", "content": "深度架构剖析"}]})
+        conn.request("POST", "/v1/chat/completions", body=req, headers={"Host": f"127.0.0.1:{gw.port}", "Content-Type": "application/json"})
+        r1 = conn.getresponse()
+        body1 = r1.read().decode("utf-8")
+        assert r1.status == 400
+        assert "context_length_exceeded" in body1 or "128k context limit" in body1
+
+        # Transfer-Encoding: chunked must be rejected cleanly with 400 (never silently parsed as {})
+        conn2 = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+        conn2.request(
+            "POST",
+            "/v1/chat/completions",
+            body=b"2\r\n{}\r\n0\r\n\r\n",
+            headers={"Host": f"127.0.0.1:{gw.port}", "Transfer-Encoding": "chunked", "Content-Type": "application/json"},
+        )
+        r2 = conn2.getresponse()
+        r2.read()
+        assert r2.status == 400
+    finally:
+        gw.stop()
+        up_srv.shutdown()
+        up_srv.server_close()
+
+
+def test_model_registry_excludes_disabled_and_counts_unique_models(tmp_path: Path):
+    from dual_ai.model_registry import build_registry_summary
+
+    reg_path = tmp_path / "reg.json"
+    st_codex = ProviderStatus(
+        provider_id="codex",
+        kind="codex_cli",
+        available=True,
+        flagship="gpt-6.3-astra",
+        models=[
+            ModelCapabilities(slug="gpt-6.3-astra", provider_id="codex", family="codex", alias="codex", tier="flagship"),
+            ModelCapabilities(slug="gpt-6.2-sol", provider_id="codex", family="codex", alias="codex", tier="fast"),
+        ],
+    )
+    st_oai = ProviderStatus(
+        provider_id="openai",
+        kind="openai_compat",
+        available=True,
+        flagship="gpt-6.3-astra",
+        models=[
+            ModelCapabilities(slug="gpt-6.3-astra", provider_id="openai", family="codex", alias="openai", tier="flagship"),
+            ModelCapabilities(slug="o4-mini", provider_id="openai", family="codex", alias="openai", tier="fast"),
+        ],
+    )
+    st_off = ProviderStatus(
+        provider_id="disabled_p",
+        kind="openai_compat",
+        available=False,
+        models=[ModelCapabilities(slug="secret-disabled-model", provider_id="disabled_p", family="custom", alias="disabled_p")],
+    )
+    merge_provider_snapshot(st_codex, path=reg_path)
+    merge_provider_snapshot(st_oai, path=reg_path)
+    merge_provider_snapshot(st_off, path=reg_path)
+
+    cfg = {
+        "providers": [
+            ProviderConfig(id="codex", kind="codex_cli", display_name="Codex CLI", enabled=True),
+            ProviderConfig(id="openai", kind="openai_compat", display_name="OpenAI", enabled=True),
+            ProviderConfig(id="disabled_p", kind="openai_compat", display_name="Disabled", enabled=False),
+        ],
+        "routing": {"auto_refresh_hours": 6},
+    }
+    summary = build_registry_summary(cfg, path=reg_path)
+    assert summary["total_models"] == 4  # excludes disabled_p
+    assert summary["unique_models"] == 3  # gpt-6.3-astra deduplicated across codex & openai
+    by_id = {p["provider_id"]: p for p in summary["providers"]}
+    assert by_id["codex"]["billing_type"] == "subscription"
+    assert by_id["openai"]["billing_type"] == "api"

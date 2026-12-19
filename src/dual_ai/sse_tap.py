@@ -84,25 +84,38 @@ def _safe_int(val: Any) -> int:
         return 0
 
 
+def _first_present(mapping: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
 def normalize_openai_usage(usage: Any, *, source: str = "openai") -> TokenUsage | None:
-    """Normalize OpenAI Chat Completions or Responses API usage object."""
+    """Normalize OpenAI Chat Completions, Responses API, or Codex CLI usage object."""
     if not isinstance(usage, dict):
         return None
-    inp = _safe_int(usage.get("prompt_tokens") if "prompt_tokens" in usage else usage.get("input_tokens"))
-    out = _safe_int(usage.get("completion_tokens") if "completion_tokens" in usage else usage.get("output_tokens"))
-    total = _safe_int(usage.get("total_tokens"))
+    inp = _safe_int(_first_present(usage, "prompt_tokens", "input_tokens"))
+    out = _safe_int(_first_present(usage, "completion_tokens", "output_tokens"))
+    total = _safe_int(_first_present(usage, "total_tokens"))
 
     prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
     comp_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
-    cached = _safe_int(
-        (prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else 0)
-        or usage.get("cached_input_tokens")
-        or usage.get("cached_tokens")
+    cached_raw = _first_present(
+        prompt_details if isinstance(prompt_details, dict) else {},
+        "cached_tokens",
     )
-    reasoning = _safe_int(
-        (comp_details.get("reasoning_tokens") if isinstance(comp_details, dict) else 0)
-        or usage.get("reasoning_tokens")
+    if cached_raw is None:
+        cached_raw = _first_present(usage, "cached_input_tokens", "cached_tokens")
+    cached = _safe_int(cached_raw)
+
+    reasoning_raw = _first_present(
+        comp_details if isinstance(comp_details, dict) else {},
+        "reasoning_tokens",
     )
+    if reasoning_raw is None:
+        reasoning_raw = _first_present(usage, "reasoning_tokens", "reasoning_output_tokens", "thinking_tokens")
+    reasoning = _safe_int(reasoning_raw)
     if inp == 0 and out == 0 and total == 0:
         return None
     return TokenUsage(
@@ -232,8 +245,16 @@ def extract_usage_from_json(body: Any, protocol: str = "openai") -> TokenUsage |
         return None
 
     if proto == "antigravity_cli":
-        u = body.get("usage") or body.get("token_usage") or body.get("usageMetadata")
+        u = (
+            body.get("usage")
+            or body.get("token_usage")
+            or body.get("usageMetadata")
+            or body.get("usage_metadata")
+            or body.get("stats")
+        )
         if isinstance(u, dict):
+            if "models" in u and isinstance(u.get("models"), dict):
+                return extract_usage_from_json({"stats": u}, "gemini_cli")
             if "promptTokenCount" in u or "candidatesTokenCount" in u:
                 return normalize_gemini_usage(u, source="antigravity_cli")
             if "cache_read_input_tokens" in u:

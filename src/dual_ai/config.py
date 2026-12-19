@@ -535,7 +535,7 @@ def save_config(cfg: dict[str, Any], config_path: Path | None = None, *, force: 
             for p in (cfg.get("providers") or [])
         ],
     }
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp_path.write_text(json.dumps(serialized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     last_exc: OSError | None = None
     for attempt in range(6):

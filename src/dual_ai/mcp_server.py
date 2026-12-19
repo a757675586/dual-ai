@@ -926,6 +926,7 @@ def handle_mcp_request(
                         emit_hud=True,
                         wake_hud=False,
                         run_id=args_copy.get("run_id"),
+                        timeout_cap_sec=140,
                     )
                 )
                 return ok(
@@ -948,6 +949,7 @@ def handle_mcp_request(
                         emit_hud=True,
                         wake_hud=False,
                         run_id=args_copy.get("run_id"),
+                        timeout_cap_sec=140,
                     )
                 )
                 return ok(
@@ -961,6 +963,15 @@ def handle_mcp_request(
             if name == "dual_ai_emit_event":
                 with _STATUS_CACHE_LOCK:
                     cached_st = _STATUS_CACHE.get("data")
+                inferred_ws = str(args_copy.get("workspace") or "").strip()
+                if not inferred_ws:
+                    try:
+                        cwd_p = Path.cwd()
+                        low_parts = {pt.lower() for pt in cwd_p.parts}
+                        if ".gemini" not in low_parts and cwd_p.name.lower() not in ("dual-ai-swarm", "system32", "users"):
+                            inferred_ws = cwd_p.name
+                    except Exception:
+                        inferred_ws = ""
                 res = redact_obj(
                     emit_session_event(
                         str(args_copy.get("action") or ""),
@@ -976,6 +987,7 @@ def handle_mcp_request(
                         duration_ms=int(args_copy.get("duration_ms") or 0),
                         leader=str(args_copy.get("leader") or "antigravity"),
                         mode=str(args_copy.get("mode") or "swarm"),
+                        workspace=inferred_ws,
                         roster=(cached_st.get("roster") if isinstance(cached_st, dict) else None),
                         provider_count=(cached_st.get("provider_count") if isinstance(cached_st, dict) else None),
                         model_count=(cached_st.get("model_count") if isinstance(cached_st, dict) else None),
@@ -1133,6 +1145,7 @@ def handle_mcp_request(
             if name == "dual_ai_app_save_runtime":
                 res = apply_runtime_settings(args_copy)
                 _invalidate_runtime_cache()
+                _invalidate_status_cache()
                 return ok(
                     {
                         "content": [{"type": "text", "text": "runtime settings saved"}],

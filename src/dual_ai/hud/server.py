@@ -458,6 +458,8 @@ def _make_handler(broker: HudBroker, html_template: str):
                     self._send_json(HTTPStatus.OK, redact_obj(res))
                 except (ValueError, SecurityError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/providers/toggle":
@@ -467,6 +469,8 @@ def _make_handler(broker: HudBroker, html_template: str):
                     self._send_json(HTTPStatus.OK, redact_obj(res))
                 except (ValueError, SecurityError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/providers/delete":
@@ -476,6 +480,8 @@ def _make_handler(broker: HudBroker, html_template: str):
                     self._send_json(HTTPStatus.OK, redact_obj(res))
                 except (ValueError, SecurityError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/providers/test":
@@ -484,6 +490,8 @@ def _make_handler(broker: HudBroker, html_template: str):
                     self._send_json(HTTPStatus.OK, redact_obj(res))
                 except (ValueError, SecurityError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/providers/discover":
@@ -493,15 +501,20 @@ def _make_handler(broker: HudBroker, html_template: str):
                     self._send_json(HTTPStatus.OK, redact_obj(res))
                 except (ValueError, SecurityError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/runtime/settings":
                 try:
                     res = apply_runtime_settings(body)
                     broker.invalidate_runtime()
+                    broker.invalidate_status()
                     self._send_json(HTTPStatus.OK, redact_obj(res))
                 except (ValueError, SecurityError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/gateway/action":
@@ -513,6 +526,8 @@ def _make_handler(broker: HudBroker, html_template: str):
                     self._send_json(HTTPStatus.OK, payload)
                 except (ValueError, SecurityError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/update/apply":
@@ -524,6 +539,8 @@ def _make_handler(broker: HudBroker, html_template: str):
                     self._send_json(HTTPStatus.OK, redact_obj(res))
                 except (ValueError, SecurityError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/models/sync":
@@ -538,6 +555,8 @@ def _make_handler(broker: HudBroker, html_template: str):
                     self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "registry": reg, "runtime": get_gateway_runtime_status()}))
                 except (ValueError, SecurityError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/usage/reset":
