@@ -466,11 +466,16 @@ def test_updater_semver_assets_and_security() -> None:
         _validate_github_url("https://evil.example.com/dual.whl")
     assert _validate_github_url("https://api.github.com/repos/a757675586/dual-ai/releases/latest")[0] == "api.github.com"
 
-    # SHA-256 verification catches tampering
+    # SHA-256 verification catches tampering and matches GitHub dot-normalized filenames with spaces
     payload = b"dual-ai-swarm-wheel-bytes"
     digest = hashlib.sha256(payload).hexdigest()
-    sums = parse_sha256sums(f"{digest}  dual_ai_swarm-1.2.0-py3-none-any.whl\n")
+    sums = parse_sha256sums(
+        f"{digest}  dual_ai_swarm-1.2.0-py3-none-any.whl\n"
+        f"{digest}  Dual AI Swarm_1.2.0_x64-setup.exe\n"
+    )
     _verify_file_sha256(payload, sums["dual_ai_swarm-1.2.0-py3-none-any.whl"], "wheel")
+    _verify_file_sha256(payload, sums["Dual.AI.Swarm_1.2.0_x64-setup.exe"], "setup")
+    _verify_file_sha256(payload, sums["Dual AI Swarm_1.2.0_x64-setup.exe"], "setup")
     with pytest.raises(SecurityError):
         _verify_file_sha256(b"tampered", digest, "wheel")
 

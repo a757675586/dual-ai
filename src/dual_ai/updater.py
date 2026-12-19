@@ -191,10 +191,16 @@ def parse_sha256sums(text: str) -> dict[str, str]:
         s = line.strip()
         if not s or s.startswith("#"):
             continue
-        parts = s.split()
-        if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
-            fname = parts[-1].lstrip("*")
-            out[fname] = parts[0].lower()
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", s)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        fname = Path(m.group(2).strip()).name
+        out[fname] = digest
+        # GitHub Releases normalizes spaces in uploaded asset filenames to dots
+        dot_variant = fname.replace(" ", ".")
+        if dot_variant != fname:
+            out[dot_variant] = digest
     return out
 
 
