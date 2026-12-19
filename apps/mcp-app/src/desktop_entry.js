@@ -54,6 +54,22 @@ const ui = mountDualAIGlassUI({
   async testProvider(payload) {
     return invoke("test_provider", { args: payload });
   },
+  async getRuntimeStatus() {
+    const res = await invoke("get_runtime_status");
+    return res && res.runtime ? res.runtime : res;
+  },
+  async saveRuntimeSettings(payload) {
+    return invoke("save_runtime_settings", { args: payload });
+  },
+  async gatewayAction(action) {
+    return invoke("gateway_action", { action });
+  },
+  async checkUpdate() {
+    return invoke("check_for_update");
+  },
+  async runUpgrade(target = "engine") {
+    return invoke("run_upgrade", { target });
+  },
   async setPinned(pinned) {
     return invoke("set_pinned", { pinned: Boolean(pinned) });
   },
@@ -96,6 +112,12 @@ async function bootDesktop() {
             if (st) ui.applyStatusReport(st);
           })
           .catch(() => {});
+        invoke("get_runtime_status")
+          .then((res) => {
+            const rt = res && res.runtime ? res.runtime : res;
+            if (rt && typeof ui.applyRuntime === "function") ui.applyRuntime(rt);
+          })
+          .catch(() => {});
       }
     })
     .catch(() => {});
@@ -121,6 +143,13 @@ async function bootDesktop() {
       const p = event && event.payload;
       if (p && typeof p.collapsed === "boolean") {
         ui.setCollapsed(p.collapsed);
+      }
+    });
+
+    await evApi.listen("dual-ai-runtime", (event) => {
+      const rt = event && event.payload;
+      if (rt && typeof ui.applyRuntime === "function") {
+        ui.applyRuntime(rt);
       }
     });
   }

@@ -169,6 +169,7 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
         let mut count: usize = 0;
         let mut reroutes: usize = 0;
         let mut saw_fail = false;
+        let mut upgraded_dual = false;
         for ln in reader.lines().map_while(Result::ok) {
             let t = ln.trim();
             if t.is_empty() {
@@ -182,6 +183,9 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
             } else if saw_fail && t.contains("\"worker.started\"") {
                 reroutes += 1;
                 saw_fail = false;
+            }
+            if t.contains("\"upgrade_source\":\"dual\"") || t.contains("\"upgrade_source\": \"dual\"") {
+                upgraded_dual = true;
             }
             last_line = t.to_string();
             count += 1;
@@ -212,11 +216,35 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
             "run.completed" => "completed",
             _ => "running",
         };
+        let mode_str = payload.and_then(|p| p.get("mode")).and_then(|v| v.as_str()).unwrap_or("consult");
+        let raw_source = payload
+            .and_then(|p| p.get("source"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(match mode_str {
+                "chat" => "chat",
+                "gateway" => "gateway",
+                _ => "dual",
+            });
+        let source_str = if upgraded_dual && raw_source == "chat" {
+            "dual"
+        } else {
+            raw_source
+        };
+        let protocol_str = payload.and_then(|p| p.get("protocol")).and_then(|v| v.as_str()).unwrap_or("");
+        let model_str = first
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| payload.and_then(|p| p.get("requested_model")).and_then(|v| v.as_str()))
+            .unwrap_or("");
         out.push(json!({
             "run_id": run_id,
             "ts": first.get("ts"),
             "elapsed_sec": last.get("elapsed_sec").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            "mode": payload.and_then(|p| p.get("mode")).and_then(|v| v.as_str()).unwrap_or("consult"),
+            "mode": mode_str,
+            "source": source_str,
+            "protocol": protocol_str,
+            "model": model_str,
             "leader": payload.and_then(|p| p.get("leader")).and_then(|v| v.as_str()).unwrap_or("cli"),
             "brief": payload.and_then(|p| p.get("brief")).and_then(|v| v.as_str()).unwrap_or("").chars().take(120).collect::<String>(),
             "status": status,
@@ -398,7 +426,15 @@ fn spawn_live_event_watcher(app: AppHandle) {
                     continue;
                 }
                 if ev.get("type").and_then(|v| v.as_str()) == Some("run.started") {
-                    apply_expand(&app, false);
+                    let ev_source = ev
+                        .get("payload")
+                        .and_then(|p| p.get("source"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("dual");
+                    // Everyday Antigravity chats silently update a collapsed pill instead of forcibly popping the window open
+                    if ev_source != "chat" {
+                        apply_expand(&app, false);
+                    }
                 }
                 let _ = app.emit("dual-ai-event", ev);
                 if seq > max_seen {
@@ -573,6 +609,64 @@ async fn test_provider(args: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn get_runtime_status() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["gateway", "status"], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_runtime_settings(args: Value) -> Result<Value, String> {
+    let body = serde_json::to_string(&args).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["gateway", "save-settings"], Some(&body), false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn gateway_action(action: String) -> Result<Value, String> {
+    let cli_act = match action.as_str() {
+        "generate_token" => "generate-token",
+        "get_token" => "get-token",
+        "install_hooks" => "install-hooks",
+        other => other,
+    }
+    .to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["gateway", &cli_act], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn check_for_update() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["update", "--check"], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn run_upgrade(target: String) -> Result<Value, String> {
+    let flag = if target == "desktop" {
+        "--download-desktop"
+    } else {
+        "--apply"
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["upgrade", flag], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn collapse_to_pill(app: AppHandle) -> Value {
     apply_collapse(&app);
     json!({ "collapsed": true })
@@ -710,7 +804,15 @@ pub fn run() {
                 });
             }
 
-            spawn_live_event_watcher(handle);
+            spawn_live_event_watcher(handle.clone());
+            // Auto-bootstrap local tri-protocol proxy gateway in background if enabled in config
+            thread::spawn(move || {
+                if let Ok(val) = run_dual_ai_cli_json(&["gateway", "ensure"], None, false) {
+                    if let Some(rt) = val.get("runtime") {
+                        let _ = handle.emit("dual-ai-runtime", rt);
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -725,6 +827,11 @@ pub fn run() {
             toggle_provider,
             delete_provider,
             test_provider,
+            get_runtime_status,
+            save_runtime_settings,
+            gateway_action,
+            check_for_update,
+            run_upgrade,
             collapse_to_pill,
             expand_full,
             hide_to_tray,

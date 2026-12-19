@@ -10,7 +10,7 @@ if (APP_ICON_PNG) mcpIcons.push({ src: APP_ICON_PNG, mimeType: "image/png", size
 
 const app = new App({
   name: "Dual AI Swarm",
-  version: "1.0.0",
+  version: "1.1.0",
   ...(mcpIcons.length ? { icons: mcpIcons } : {}),
 });
 
@@ -69,6 +69,24 @@ const ui = mountDualAIGlassUI({
   },
   async testProvider(payload) {
     return callTool("dual_ai_app_test_provider", payload);
+  },
+  async getRuntimeStatus() {
+    if (!connected) return null;
+    const res = await callTool("dual_ai_app_gateway_action", { action: "status" });
+    return res && res.runtime ? res.runtime : res;
+  },
+  async saveRuntimeSettings(payload) {
+    return callTool("dual_ai_app_save_runtime", payload);
+  },
+  async gatewayAction(action) {
+    return callTool("dual_ai_app_gateway_action", { action });
+  },
+  async checkUpdate() {
+    if (!connected) return null;
+    return callTool("dual_ai_app_check_update", {});
+  },
+  async runUpgrade(target = "engine") {
+    return callTool("dual_ai_app_run_upgrade", { target });
   },
 });
 

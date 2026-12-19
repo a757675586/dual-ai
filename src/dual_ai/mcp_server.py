@@ -28,6 +28,12 @@ from dual_ai.events import (
     read_current_run,
     read_live_events,
 )
+from dual_ai.gateway import (
+    apply_runtime_settings,
+    ensure_gateway_running,
+    get_gateway_runtime_status,
+    run_gateway_action,
+)
 from dual_ai.orchestrator import DualAIOrchestrator
 from dual_ai.provider_store import (
     delete_provider,
@@ -38,6 +44,7 @@ from dual_ai.provider_store import (
     upsert_provider,
 )
 from dual_ai.security import SecurityError, redact_obj, redact_secrets
+from dual_ai.updater import check_for_updates, download_desktop_update, perform_engine_upgrade
 
 SUPPORTED_MCP_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = "2025-11-25"
@@ -376,6 +383,57 @@ TOOLS: list[dict[str, Any]] = [
         },
         "_meta": APP_ONLY_META,
     },
+    {
+        "name": "dual_ai_app_save_runtime",
+        "description": "App-only: save local proxy gateway and everyday chat hook-sync settings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "gateway": {"type": "object"},
+                "sync": {"type": "object"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_gateway_action",
+        "description": "App-only: start/stop/restart/status/generate_token/get_token/install_hooks for the local gateway.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "start", "ensure", "stop", "restart", "generate_token", "get_token", "install_hooks"],
+                },
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_check_update",
+        "description": "App-only: check GitHub Releases for a newer Dual AI Swarm version.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_run_upgrade",
+        "description": "App-only: safely upgrade the Dual AI Swarm engine & plugins or download the verified desktop installer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "enum": ["engine", "desktop"], "default": "engine"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
 ]
 
 _FAST_METHODS = frozenset({"initialize", "ping", "resources/list", "resources/read", "tools/list"})
@@ -388,6 +446,8 @@ _FAST_APP_TOOLS = frozenset(
         "dual_ai_app_history",
         "dual_ai_app_presets",
         "dual_ai_app_dispatch",
+        "dual_ai_app_save_runtime",
+        "dual_ai_app_gateway_action",
     }
 )
 
@@ -395,6 +455,44 @@ _STATUS_CACHE_LOCK = threading.Lock()
 _STATUS_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "revision": -1, "refreshing": False}
 _HISTORY_CACHE_LOCK = threading.Lock()
 _HISTORY_CACHE: dict[str, Any] = {"mtime": -1.0, "runs": []}
+_RUNTIME_CACHE_LOCK = threading.Lock()
+_RUNTIME_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "bootstrapped": False}
+
+
+def _invalidate_runtime_cache() -> None:
+    with _RUNTIME_CACHE_LOCK:
+        _RUNTIME_CACHE["data"] = None
+        _RUNTIME_CACHE["ts"] = 0.0
+
+
+def _get_cached_runtime(*, force: bool = False) -> dict[str, Any]:
+    now = time.monotonic()
+    with _RUNTIME_CACHE_LOCK:
+        if not force and _RUNTIME_CACHE["data"] is not None and (now - _RUNTIME_CACHE["ts"]) < 4.0:
+            return _RUNTIME_CACHE["data"]
+    data = get_gateway_runtime_status()
+    with _RUNTIME_CACHE_LOCK:
+        _RUNTIME_CACHE["data"] = data
+        _RUNTIME_CACHE["ts"] = time.monotonic()
+    return data
+
+
+def _bootstrap_gateway_bg() -> None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    with _RUNTIME_CACHE_LOCK:
+        if _RUNTIME_CACHE["bootstrapped"]:
+            return
+        _RUNTIME_CACHE["bootstrapped"] = True
+
+    def _run() -> None:
+        try:
+            ensure_gateway_running(force=False)
+            _invalidate_runtime_cache()
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="McpGatewayBootstrap", daemon=True).start()
 
 
 def _invalidate_status_cache() -> None:
@@ -537,6 +635,7 @@ def _build_snapshot_payload(
         "history": history[:30],
         "metrics": metrics,
         "status": status,
+        "runtime": _get_cached_runtime(force=refresh_status),
     }
 
 
@@ -666,6 +765,8 @@ def handle_mcp_request(
         orch = orchestrator or DualAIOrchestrator(cfg)
         try:
             if name in ("dual_ai_open_swarm", "dual_ai_hud"):
+                if orchestrator is None:
+                    _bootstrap_gateway_bg()
                 mode = str(args_copy.get("mode") or "live")
                 snap = redact_obj(
                     _build_snapshot_payload(
@@ -939,6 +1040,54 @@ def handle_mcp_request(
                 return ok(
                     {
                         "content": [{"type": "text", "text": "ok" if res.get("ok") else str(res.get("error") or "probe failed")}],
+                        "structuredContent": res,
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_save_runtime":
+                res = apply_runtime_settings(args_copy)
+                _invalidate_runtime_cache()
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": "runtime settings saved"}],
+                        "structuredContent": redact_obj(res),
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_gateway_action":
+                act = str(args_copy.get("action") or "status")
+                res = run_gateway_action(act)
+                _invalidate_runtime_cache()
+                # Preserve freshly generated/retrieved local gateway token on explicit user click
+                safe_res = res if act in ("generate_token", "get_token") else redact_obj(res)
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"gateway {act}: {'ok' if res.get('ok') else 'error'}"}],
+                        "structuredContent": safe_res,
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_check_update":
+                res = redact_obj(check_for_updates())
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"current {res.get('current_version')} / latest {res.get('latest_version')}"}],
+                        "structuredContent": res,
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_run_upgrade":
+                tgt = str(args_copy.get("target") or "engine").strip().lower()
+                res = redact_obj(download_desktop_update() if tgt == "desktop" else perform_engine_upgrade())
+                _invalidate_status_cache()
+                _invalidate_runtime_cache()
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": "upgrade ok" if res.get("ok") else str(res.get("error") or "upgrade failed")}],
                         "structuredContent": res,
                         "isError": False,
                     }

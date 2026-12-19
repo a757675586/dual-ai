@@ -1,0 +1,557 @@
+"""Fast, fail-open lifecycle hook processor for Antigravity & Gemini CLI everyday chats.
+
+Streams zero-token telemetry from normal Antigravity conversations (Gemini 4 Neon /
+Carbon / Hydrogen, Claude, etc.) and Gemini CLI sessions directly into ~/.dual-ai/events/
+so the Dual AI Swarm Liquid Glass observatory lights up live without typing /dual-ai.
+
+Strict Antigravity protojson output contract:
+- PreToolUse -> {"decision": "allow"}
+- Stop -> {"decision": "allow"}
+- PreInvocation / PostInvocation / PostToolUse / SessionStart -> {}
+- Never prints diagnostics or non-JSON text to stdout.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from typing import Any
+import uuid
+
+from dual_ai.config import cross_process_lock, get_hook_sessions_path, load_config
+from dual_ai.events import (
+    RunEventBus,
+    get_events_dir,
+    has_run_history,
+    load_run_events,
+    read_current_run,
+    sanitize_run_id,
+)
+from dual_ai.security import redact_secrets
+
+
+_DUAL_CMD_RE = re.compile(r"^\s*(?:/goal\s+|/grill-me\s+|/plan\s+|/boost\s+)*/dual(?:-ai)?\b", re.IGNORECASE)
+_EFFORT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:\bextra\s*high\b|\bxhigh\b|-xhigh\b)", re.IGNORECASE), "xhigh"),
+    (re.compile(r"(?:\bhigh\b|-high\b)", re.IGNORECASE), "high"),
+    (re.compile(r"(?:\bmedium\b|-medium\b)", re.IGNORECASE), "medium"),
+    (re.compile(r"(?:\blow\b|-low\b)", re.IGNORECASE), "low"),
+)
+
+_TOOL_STAGE_MAP: dict[str, tuple[str, str]] = {
+    "edit_file": ("代码编辑", "verify"),
+    "write_file": ("写入文件", "verify"),
+    "replace_file_content": ("代码编辑", "verify"),
+    "multi_replace_file_content": ("批量编辑", "verify"),
+    "run_command": ("命令验证", "verify"),
+    "search_web": ("联网检索", "route"),
+    "read_url_content": ("网页调研", "route"),
+    "invoke_subagent": ("子代理协同", "route"),
+    "call_mcp_tool": ("MCP 工具调用", "route"),
+    "read_file": ("阅读代码", "plan"),
+    "view_file": ("阅读代码", "plan"),
+    "grep_search": ("代码检索", "plan"),
+    "find_by_name": ("文件定位", "plan"),
+}
+
+
+def resolve_hook_model(raw_model: str, *, host: str = "antigravity") -> dict[str, str]:
+    """Normalize Antigravity / Gemini CLI raw modelName into clean routing node metadata."""
+    raw = str(raw_model or "").strip()
+    low = raw.lower()
+    effort = ""
+    for pat, label in _EFFORT_PATTERNS:
+        if pat.search(raw):
+            effort = label
+            break
+
+    provider_label = "Antigravity" if host == "antigravity" else ("Gemini CLI" if host == "gemini-cli" else host)
+
+    if not low or low == "auto" or low.startswith("model_placeholder"):
+        return {
+            "node": "gemini-neon",
+            "family": "gemini",
+            "display_model": "Antigravity Auto (Gemini)" if host == "antigravity" else "Gemini Auto",
+            "raw_model": raw or "auto",
+            "provider_label": provider_label,
+            "effort": effort,
+            "is_auto": "1",
+        }
+
+    if "neon" in low:
+        return {
+            "node": "gemini-neon",
+            "family": "gemini",
+            "display_model": "Gemini 4 Neon",
+            "raw_model": raw,
+            "provider_label": provider_label,
+            "effort": effort,
+            "is_auto": "",
+        }
+    if "carbon" in low:
+        return {
+            "node": "gemini-carbon",
+            "family": "gemini",
+            "display_model": "Gemini 4 Carbon",
+            "raw_model": raw,
+            "provider_label": provider_label,
+            "effort": effort,
+            "is_auto": "",
+        }
+    if "hydrogen" in low:
+        return {
+            "node": "gemini-hydrogen",
+            "family": "gemini",
+            "display_model": "Gemini 4 Hydrogen",
+            "raw_model": raw,
+            "provider_label": provider_label,
+            "effort": effort,
+            "is_auto": "",
+        }
+    if "gemini" in low:
+        cleaned = re.sub(r"\s*\((?:extra\s*high|xhigh|high|medium|low)\)\s*$", "", raw, flags=re.IGNORECASE).strip()
+        return {
+            "node": "gemini-chat",
+            "family": "gemini",
+            "display_model": cleaned or raw,
+            "raw_model": raw,
+            "provider_label": provider_label,
+            "effort": effort,
+            "is_auto": "",
+        }
+    if "claude" in low or "opus" in low or "sonnet" in low or "haiku" in low:
+        node = "claude-opus" if "opus" in low else "claude-sonnet"
+        cleaned = re.sub(r"\s*\((?:extra\s*high|xhigh|high|medium|low)\)\s*$", "", raw, flags=re.IGNORECASE).strip()
+        return {
+            "node": node,
+            "family": "claude",
+            "display_model": cleaned or raw,
+            "raw_model": raw,
+            "provider_label": provider_label,
+            "effort": effort,
+            "is_auto": "",
+        }
+    if "gpt" in low or "codex" in low or low.startswith("o3") or low.startswith("o4"):
+        return {
+            "node": "codex",
+            "family": "codex",
+            "display_model": raw,
+            "raw_model": raw,
+            "provider_label": "Codex" if host != "antigravity" else provider_label,
+            "effort": effort,
+            "is_auto": "",
+        }
+    return {
+        "node": "gemini-chat",
+        "family": "custom",
+        "display_model": raw[:64],
+        "raw_model": raw,
+        "provider_label": provider_label,
+        "effort": effort,
+        "is_auto": "",
+    }
+
+
+def _hook_noop_response(event_name: str) -> dict[str, Any]:
+    low = str(event_name or "").strip().lower()
+    if low in ("pretooluse", "stop"):
+        return {"decision": "allow"}
+    return {}
+
+
+def _load_sessions_unlocked(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_sessions_unlocked(path: Path, data: dict[str, Any]) -> None:
+    now = time.time()
+    pruned = {
+        k: v
+        for k, v in data.items()
+        if isinstance(v, dict) and (now - float(v.get("updated_ts") or v.get("started_ts") or 0.0)) < 21600.0
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(pruned, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _is_run_closed_on_disk(run_id: str) -> bool:
+    evs = load_run_events(run_id, limit=5)
+    if not evs:
+        return False
+    return str(evs[-1].get("type") or "") in ("run.completed", "run.error")
+
+
+def _sanitize_brief(raw_input: str, *, cwd: str = "", workspace_paths: list[str] | None = None, host: str = "antigravity") -> str:
+    text = " ".join(str(raw_input or "").split()).strip()
+    if text:
+        return redact_secrets(text)[:240]
+    ws = ""
+    if workspace_paths and isinstance(workspace_paths, list) and workspace_paths:
+        ws = Path(str(workspace_paths[0])).name
+    elif cwd:
+        ws = Path(str(cwd)).name
+    if ws:
+        return f"{'Antigravity' if host == 'antigravity' else 'Gemini CLI'} · {ws}"
+    return "Antigravity 日常对话" if host == "antigravity" else "Gemini CLI 对话"
+
+
+def _normalize_gemini_cli_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    """Translate Gemini CLI hook events (BeforeAgent/AfterAgent/BeforeModel/BeforeTool) into canonical shape."""
+    ev_name = str(raw.get("hookEventName") or raw.get("hook_event_name") or raw.get("event") or "").strip()
+    mapped = {
+        "BeforeAgent": "PreInvocation",
+        "BeforeModel": "PreInvocation",
+        "BeforeTool": "PreToolUse",
+        "AfterAgent": "Stop",
+    }.get(ev_name, ev_name)
+    out = dict(raw)
+    out["hookEventName"] = mapped
+    if not out.get("conversationId"):
+        out["conversationId"] = str(raw.get("session_id") or raw.get("sessionId") or "gemini-cli-session")
+    if not out.get("modelName"):
+        out["modelName"] = str(raw.get("model") or raw.get("model_name") or "gemini-2.5-pro")
+    if not out.get("lastUserInput"):
+        out["lastUserInput"] = str(raw.get("prompt") or raw.get("user_prompt") or raw.get("input") or "")
+    if ev_name == "BeforeAgent" and "invocationNum" not in out:
+        out["invocationNum"] = 0
+    elif ev_name == "BeforeModel" and "invocationNum" not in out:
+        out["invocationNum"] = 1
+    if ev_name == "BeforeTool" and not out.get("toolCall"):
+        out["toolCall"] = {
+            "name": str(raw.get("tool_name") or raw.get("toolName") or ""),
+            "args": raw.get("tool_input") or raw.get("args") or {},
+        }
+    return out
+
+
+def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravity") -> dict[str, Any]:
+    """Handle one lifecycle hook event and return the strict protojson response object."""
+    if not isinstance(raw_payload, dict):
+        return {}
+    payload = _normalize_gemini_cli_payload(raw_payload) if host == "gemini-cli" else raw_payload
+    event_name = str(payload.get("hookEventName") or "").strip()
+    response = _hook_noop_response(event_name)
+    if not event_name:
+        return response
+
+    cfg = load_config()
+    sync_cfg = cfg.get("sync") or {}
+    if host == "antigravity" and not bool(sync_cfg.get("antigravity_hooks", True)):
+        return response
+    if host == "gemini-cli" and not bool(sync_cfg.get("gemini_cli_hooks", True)):
+        return response
+
+    conv_id = str(payload.get("conversationId") or "").strip() or f"{host}-default"
+    model_info = resolve_hook_model(str(payload.get("modelName") or ""), host=host)
+    sessions_path = get_hook_sessions_path()
+    lock_path = get_events_dir() / "hooks.lock"
+    hud_cfg = cfg.get("hud") or {}
+
+    if event_name == "PreInvocation":
+        inv_num = int(payload.get("invocationNum") or 0)
+        raw_input = str(payload.get("lastUserInput") or "")
+        is_dual = bool(_DUAL_CMD_RE.match(raw_input))
+        brief = _sanitize_brief(
+            raw_input,
+            cwd=str(payload.get("cwd") or ""),
+            workspace_paths=payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None,
+            host=host,
+        )
+        now = time.time()
+
+        with cross_process_lock(lock_path, timeout_sec=1.5):
+            sessions = _load_sessions_unlocked(sessions_path)
+            existing = sessions.get(conv_id) if isinstance(sessions.get(conv_id), dict) else None
+            is_fresh_open = (
+                existing is not None
+                and not bool(existing.get("closed"))
+                and (now - float(existing.get("updated_ts") or existing.get("started_ts") or 0.0)) < 300.0
+                and has_run_history(str(existing.get("run_id") or ""))
+                and not _is_run_closed_on_disk(str(existing.get("run_id") or ""))
+            )
+
+            # Start a fresh run on invocationNum == 0 (new user turn) or when no open run exists
+            if inv_num == 0 or not is_fresh_open:
+                prefix = "dual" if is_dual else "chat"
+                run_id = sanitize_run_id(f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}")
+                mode_val = "swarm" if is_dual else "chat"
+                source_val = "dual" if is_dual else "chat"
+                bus = RunEventBus(
+                    run_id,
+                    hud_config=hud_cfg,
+                    persist_history=True,
+                    emit_hud=True,
+                    wake_hud=False,
+                    attach_existing=False,
+                )
+                leader_label = "Antigravity" if host == "antigravity" else "Gemini CLI"
+                ws_name = ""
+                ws_list = payload.get("workspacePaths")
+                if isinstance(ws_list, list) and ws_list:
+                    ws_name = Path(str(ws_list[0])).name
+                elif payload.get("cwd"):
+                    ws_name = Path(str(payload["cwd"])).name
+
+                bus.emit(
+                    "run.started",
+                    phase="plan",
+                    node="hub",
+                    model=model_info["display_model"],
+                    effort=model_info["effort"],
+                    summary=(
+                        f"启动多模型协作（主机：{model_info['display_model']}）"
+                        if is_dual
+                        else f"{model_info['display_model']} 正在处理对话"
+                    ),
+                    payload={
+                        "mode": mode_val,
+                        "source": source_val,
+                        "protocol": "",
+                        "leader": leader_label,
+                        "brief": brief,
+                        "requested_model": model_info["raw_model"],
+                        "conversation_id": conv_id[:48],
+                        "workspace": ws_name,
+                        "workflow": "antigravity_hook" if host == "antigravity" else "gemini_cli_hook",
+                    },
+                )
+                bus.emit(
+                    "worker.started",
+                    phase="plan",
+                    node=model_info["node"],
+                    model=model_info["display_model"],
+                    effort=model_info["effort"],
+                    summary=f"{model_info['display_model']} 正在思考并组织回复...",
+                    payload={
+                        "provider_id": host,
+                        "provider_label": model_info["provider_label"],
+                        "reason": (
+                            "Antigravity 主控对话模型"
+                            if is_dual
+                            else ("Antigravity 当前对话模型（零 Token 自动同步）" if host == "antigravity" else "Gemini CLI 对话模型")
+                        ),
+                    },
+                )
+                sessions[conv_id] = {
+                    "run_id": run_id,
+                    "started_ts": now,
+                    "updated_ts": now,
+                    "node": model_info["node"],
+                    "model": model_info["display_model"],
+                    "raw_model": model_info["raw_model"],
+                    "effort": model_info["effort"],
+                    "provider_label": model_info["provider_label"],
+                    "source": source_val,
+                    "is_auto": bool(model_info["is_auto"]),
+                    "tool_count": 0,
+                    "last_stage": "",
+                    "merged_dual": is_dual,
+                    "closed": False,
+                }
+                _save_sessions_unlocked(sessions_path, sessions)
+            else:
+                assert existing is not None
+                existing["updated_ts"] = now
+                # Upgrade placeholder "Auto" display name once concrete modelName is reported
+                if existing.get("is_auto") and not model_info["is_auto"]:
+                    existing["node"] = model_info["node"]
+                    existing["model"] = model_info["display_model"]
+                    existing["raw_model"] = model_info["raw_model"]
+                    existing["effort"] = model_info["effort"]
+                    existing["is_auto"] = False
+                    bus = RunEventBus(
+                        str(existing["run_id"]),
+                        hud_config=hud_cfg,
+                        persist_history=True,
+                        emit_hud=True,
+                        wake_hud=False,
+                        attach_existing=True,
+                    )
+                    bus.emit(
+                        "worker.started",
+                        phase="route",
+                        node=model_info["node"],
+                        model=model_info["display_model"],
+                        effort=model_info["effort"],
+                        summary=f"当前模型已解析为 {model_info['display_model']}",
+                        payload={
+                            "provider_id": host,
+                            "provider_label": model_info["provider_label"],
+                            "reason": "Antigravity 路由解析结果",
+                        },
+                    )
+                sessions[conv_id] = existing
+                _save_sessions_unlocked(sessions_path, sessions)
+        return response
+
+    if event_name == "PreToolUse":
+        if not bool(sync_cfg.get("track_tools", True)):
+            return response
+        tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        tool_name = str(tool_call.get("name") or "").strip().lower()
+        tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+        is_dual_tool = tool_name.startswith("dual_ai_") or (
+            tool_name == "call_mcp_tool" and "dual-ai" in str(tool_args.get("ServerName") or "").lower()
+        )
+        now = time.time()
+
+        with cross_process_lock(lock_path, timeout_sec=1.5):
+            sessions = _load_sessions_unlocked(sessions_path)
+            existing = sessions.get(conv_id) if isinstance(sessions.get(conv_id), dict) else None
+            if not existing or bool(existing.get("closed")):
+                return response
+            run_id = str(existing.get("run_id") or "")
+            if not run_id or _is_run_closed_on_disk(run_id):
+                existing["closed"] = True
+                _save_sessions_unlocked(sessions_path, sessions)
+                return response
+
+            existing["updated_ts"] = now
+            if is_dual_tool:
+                existing["merged_dual"] = True
+                existing["source"] = "dual"
+                sessions[conv_id] = existing
+                _save_sessions_unlocked(sessions_path, sessions)
+                return response
+
+            stage_label, phase_name = _TOOL_STAGE_MAP.get(tool_name, ("工具执行", "route"))
+            tool_count = int(existing.get("tool_count") or 0) + 1
+            existing["tool_count"] = tool_count
+            last_stage = str(existing.get("last_stage") or "")
+            # Emit concise stage updates only on stage change or every 5th tool call (keeps timeline uncluttered)
+            if stage_label != last_stage or tool_count % 5 == 0:
+                existing["last_stage"] = stage_label
+                bus = RunEventBus(
+                    run_id,
+                    hud_config=hud_cfg,
+                    persist_history=True,
+                    emit_hud=True,
+                    wake_hud=False,
+                    attach_existing=True,
+                )
+                bus.emit(
+                    "phase.changed",
+                    phase=phase_name,
+                    node=str(existing.get("node") or model_info["node"]),
+                    model=str(existing.get("model") or model_info["display_model"]),
+                    effort=str(existing.get("effort") or model_info["effort"]),
+                    summary=f"{existing.get('model') or model_info['display_model']} · {stage_label}（第 {tool_count} 步）",
+                )
+            sessions[conv_id] = existing
+            _save_sessions_unlocked(sessions_path, sessions)
+        return response
+
+    if event_name == "Stop":
+        term_reason = str(payload.get("terminationReason") or "NO_TOOL_CALL").strip().upper()
+        err_text = redact_secrets(str(payload.get("error") or "").strip())
+        now = time.time()
+
+        with cross_process_lock(lock_path, timeout_sec=1.5):
+            sessions = _load_sessions_unlocked(sessions_path)
+            existing = sessions.get(conv_id) if isinstance(sessions.get(conv_id), dict) else None
+            if not existing or bool(existing.get("closed")):
+                return response
+            run_id = str(existing.get("run_id") or "")
+            existing["closed"] = True
+            existing["updated_ts"] = now
+            sessions[conv_id] = existing
+            _save_sessions_unlocked(sessions_path, sessions)
+
+            if not run_id or not has_run_history(run_id) or _is_run_closed_on_disk(run_id):
+                return response
+
+            started_ts = float(existing.get("started_ts") or now)
+            duration_ms = max(1, int((now - started_ts) * 1000))
+            disp_model = str(existing.get("model") or model_info["display_model"])
+            node_id = str(existing.get("node") or model_info["node"])
+            effort = str(existing.get("effort") or model_info["effort"])
+            tool_count = int(existing.get("tool_count") or 0)
+
+            bus = RunEventBus(
+                run_id,
+                hud_config=hud_cfg,
+                persist_history=True,
+                emit_hud=True,
+                wake_hud=False,
+                attach_existing=True,
+            )
+            if err_text or term_reason == "ERROR":
+                msg = f"{disp_model} 执行中断：{err_text[:140]}" if err_text else f"{disp_model} 执行异常结束"
+                bus.emit(
+                    "worker.failed",
+                    phase="verify",
+                    node=node_id,
+                    model=disp_model,
+                    effort=effort,
+                    summary=msg,
+                    payload={"duration_ms": duration_ms, "error_tag": term_reason or "ERROR"},
+                )
+                bus.emit(
+                    "run.error",
+                    phase="verify",
+                    node="hub",
+                    model=disp_model,
+                    summary=msg,
+                )
+            else:
+                if term_reason == "USER_CANCELED":
+                    done_msg = f"{disp_model} 对话已取消"
+                elif tool_count > 0:
+                    done_msg = f"{disp_model} 已完成回复（含 {tool_count} 次工具调用）"
+                else:
+                    done_msg = f"{disp_model} 已完成回复"
+                bus.emit(
+                    "worker.completed",
+                    phase="verify",
+                    node=node_id,
+                    model=disp_model,
+                    effort=effort,
+                    summary=done_msg,
+                    payload={"duration_ms": duration_ms, "response": done_msg},
+                )
+                bus.emit(
+                    "run.completed",
+                    phase="verify",
+                    node="hub",
+                    model=disp_model,
+                    summary=done_msg,
+                )
+        return response
+
+    return response
+
+
+def is_antigravity_hooks_installed(*, home: Path | None = None) -> bool:
+    user_home = home or Path.home()
+    hooks_path = user_home / ".gemini" / "config" / "plugins" / "dual-ai-swarm" / "hooks.json"
+    return hooks_path.is_file()
+
+
+def run_hook_cli(*, host: str = "antigravity") -> int:
+    """Entry point invoked by Antigravity / Gemini CLI hooks via stdin/stdout."""
+    event_name = ""
+    try:
+        raw_text = sys.stdin.read()
+        payload = json.loads(raw_text) if raw_text.strip() else {}
+        if isinstance(payload, dict):
+            event_name = str(payload.get("hookEventName") or payload.get("hook_event_name") or "")
+        out = process_hook_payload(payload if isinstance(payload, dict) else {}, host=host)
+    except Exception:
+        out = _hook_noop_response(event_name)
+    try:
+        sys.stdout.write(json.dumps(out, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+    return 0

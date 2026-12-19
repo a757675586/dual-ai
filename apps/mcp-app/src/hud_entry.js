@@ -66,6 +66,21 @@ const ui = mountDualAIGlassUI({
   async testProvider(payload) {
     return apiPost("/api/providers/test", payload);
   },
+  async getRuntimeStatus() {
+    return apiGet("/api/runtime");
+  },
+  async saveRuntimeSettings(payload) {
+    return apiPost("/api/runtime/settings", payload);
+  },
+  async gatewayAction(action) {
+    return apiPost("/api/gateway/action", { action });
+  },
+  async checkUpdate() {
+    return apiGet("/api/update/check");
+  },
+  async runUpgrade(target = "engine") {
+    return apiPost("/api/update/apply", { target });
+  },
 });
 
 window.__DUAL_AI_UI__ = ui;
@@ -79,6 +94,12 @@ async function bootHud() {
   apiGet("/api/status")
     .then((st) => {
       if (st) ui.applyStatusReport(st);
+    })
+    .catch(() => {});
+
+  apiGet("/api/runtime")
+    .then((rt) => {
+      if (rt && typeof ui.applyRuntime === "function") ui.applyRuntime(rt);
     })
     .catch(() => {});
 

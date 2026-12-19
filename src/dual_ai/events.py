@@ -319,12 +319,18 @@ class RunEventBus:
 
                     if event_type == "run.started":
                         gen = int((cur or {}).get("generation") or 0) + 1
+                        mode_str = str(safe_payload.get("mode") or "")
+                        src_str = str(safe_payload.get("source") or (
+                            "chat" if mode_str == "chat" else ("gateway" if mode_str == "gateway" else "dual")
+                        ))
                         pointer = {
                             "generation": gen,
                             "run_id": self.run_id,
                             "started_at": ev.ts,
                             "status": "running",
-                            "mode": str(safe_payload.get("mode") or ""),
+                            "mode": mode_str,
+                            "source": src_str,
+                            "protocol": str(safe_payload.get("protocol") or ""),
                             "leader": str(safe_payload.get("leader") or ""),
                         }
                         _atomic_write_text(cur_path, json.dumps(pointer, ensure_ascii=False) + "\n")
@@ -332,6 +338,11 @@ class RunEventBus:
                     elif cur is None or str(cur.get("run_id") or "") == self.run_id:
                         with live_path.open("a", encoding="utf-8") as lfh:
                             lfh.write(serialized)
+                        if cur is not None and safe_payload.get("upgrade_source"):
+                            cur["source"] = str(safe_payload["upgrade_source"])
+                            if safe_payload.get("upgrade_mode"):
+                                cur["mode"] = str(safe_payload["upgrade_mode"])
+                            _atomic_write_text(cur_path, json.dumps(cur, ensure_ascii=False) + "\n")
                         if event_type in ("run.completed", "run.error") and cur is not None:
                             cur["status"] = "error" if event_type == "run.error" else "completed"
                             cur["ended_at"] = ev.ts
@@ -382,14 +393,30 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
                 if last_type == "run.error"
                 else ("completed" if last_type == "run.completed" else "running")
             )
+            first_payload = first.get("payload") or {}
+            mode_val = str(first_payload.get("mode") or "consult")
+            source_val = str(first_payload.get("source") or (
+                "chat" if mode_val == "chat" else ("gateway" if mode_val == "gateway" else "dual")
+            ))
+            # Check if a chat run later upgraded to dual during the same turn
+            if source_val == "chat" and count > 1:
+                try:
+                    raw_text = path.read_text(encoding="utf-8", errors="replace")
+                    if '"upgrade_source": "dual"' in raw_text or '"upgrade_source":"dual"' in raw_text:
+                        source_val = "dual"
+                except OSError:
+                    pass
             summaries.append(
                 {
                     "run_id": first.get("run_id") or path.stem,
                     "ts": first.get("ts"),
                     "elapsed_sec": last.get("elapsed_sec", 0.0),
-                    "mode": (first.get("payload") or {}).get("mode", "consult"),
-                    "leader": (first.get("payload") or {}).get("leader", "cli"),
-                    "brief": (first.get("payload") or {}).get("brief", "")[:120],
+                    "mode": mode_val,
+                    "source": source_val,
+                    "protocol": str(first_payload.get("protocol") or ""),
+                    "model": str(first.get("model") or first_payload.get("requested_model") or ""),
+                    "leader": first_payload.get("leader", "cli"),
+                    "brief": str(first_payload.get("brief") or "")[:120],
                     "status": status,
                     "event_count": count,
                     "reroutes": reroutes,
@@ -469,40 +496,73 @@ def emit_session_event(
     safe_phase = str(phase or "").strip().lower()
 
     if act == "start":
-        resolved_run_id = sanitize_run_id(run_id) or f"session_{time.strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
+        resolved_run_id = sanitize_run_id(run_id)
+        # Seamlessly merge with an active everyday Antigravity chat run so a single turn never splits into two runs!
+        attach_chat = False
+        if not resolved_run_id:
+            cur = read_current_run()
+            if (
+                cur
+                and str(cur.get("status") or "") == "running"
+                and str(cur.get("source") or "") == "chat"
+                and cur.get("run_id")
+                and (time.time() - float(cur.get("started_at") or 0.0)) < 180.0
+                and has_run_history(str(cur.get("run_id")))
+            ):
+                resolved_run_id = sanitize_run_id(str(cur.get("run_id")))
+                attach_chat = True
+        if not resolved_run_id:
+            resolved_run_id = f"session_{time.strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
         bus = RunEventBus(
             resolved_run_id,
             hud_config=hud_config,
             persist_history=True,
             emit_hud=emit_hud,
             wake_hud=wake_hud,
-            attach_existing=False,
+            attach_existing=attach_chat,
         )
-        start_payload: dict[str, Any] = {
-            "mode": str(mode or "swarm"),
-            "leader": str(leader or "antigravity"),
-            "brief": str(brief or summary or "Dual AI 协作任务"),
-            "workflow": "leader_session",
-        }
-        if roster:
-            start_payload["roster"] = roster
-        if isinstance(provider_count, int):
-            start_payload["provider_count"] = provider_count
-        if isinstance(model_count, int):
-            start_payload["model_count"] = model_count
-        ev = bus.emit(
-            "run.started",
-            phase="plan",
-            node="hub",
-            summary=summary or f"拆解任务：{str(brief or '')[:90]}",
-            files=safe_files,
-            payload=start_payload,
-        )
-        emitted = [ev]
+        emitted: list[dict[str, Any]] = []
+        if attach_chat:
+            ev = bus.emit(
+                "phase.route",
+                phase="route",
+                node="hub",
+                summary=summary or f"已接入 /dual-ai 多模型协作：{str(brief or '')[:80]}",
+                files=safe_files,
+                payload={
+                    "upgrade_source": "dual",
+                    "upgrade_mode": str(mode or "swarm"),
+                    "brief": str(brief or summary or ""),
+                },
+            )
+            emitted.append(ev)
+        else:
+            start_payload: dict[str, Any] = {
+                "mode": str(mode or "swarm"),
+                "source": "dual",
+                "leader": str(leader or "antigravity"),
+                "brief": str(brief or summary or "Dual AI 协作任务"),
+                "workflow": "leader_session",
+            }
+            if roster:
+                start_payload["roster"] = roster
+            if isinstance(provider_count, int):
+                start_payload["provider_count"] = provider_count
+            if isinstance(model_count, int):
+                start_payload["model_count"] = model_count
+            ev = bus.emit(
+                "run.started",
+                phase="plan",
+                node="hub",
+                summary=summary or f"拆解任务：{str(brief or '')[:90]}",
+                files=safe_files,
+                payload=start_payload,
+            )
+            emitted.append(ev)
         if safe_node != "hub":
             ev2 = bus.emit(
                 "worker.started",
-                phase="plan",
+                phase="plan" if not attach_chat else "route",
                 node=safe_node,
                 model=str(model or ""),
                 effort=str(effort or ""),

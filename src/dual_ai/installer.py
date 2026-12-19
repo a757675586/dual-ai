@@ -119,13 +119,13 @@ def _render_antigravity_plugin_json() -> str:
         {
             "name": "dual-ai-swarm",
             "displayName": "Dual AI Swarm",
-            "description": "多模型智能协作编排器与原生星图可视化插件（支持 Codex / Claude / Gemini / 中转站 / Ollama 动态选型、盲评 Debate 与 Swarm 四阶段流水线）。",
-            "version": "1.0.0",
+            "description": "多模型智能协作编排器、Antigravity 日常对话实时上屏与三协议本地代理网关插件（支持 Codex / Claude / Gemini / 中转站 / Ollama 动态选型与液态玻璃观测台）。",
+            "version": "1.1.0",
             "homepage": "https://github.com/a757675586/dual-ai",
             "repository": "https://github.com/a757675586/dual-ai",
             "logo": "assets/logo.png",
             "suggestedPrompts": [
-                "打开 Dual AI Swarm 星图面板查看当前可用模型与额度",
+                "打开 Dual AI Swarm 观测台查看当前可用模型、额度与本地代理网关",
                 "用 Dual AI 对当前架构方案发起跨模型并行盲评 (debate)",
                 "用 Dual AI Swarm 流水线对当前代码做拆解、实现、审查与验证",
             ],
@@ -133,6 +133,89 @@ def _render_antigravity_plugin_json() -> str:
         ensure_ascii=False,
         indent=2,
     ) + "\n"
+
+
+def _safe_hook_python_cmd() -> str:
+    py = sys.executable
+    if os.name == "nt":
+        if " " in py:
+            try:
+                import ctypes
+
+                buf = ctypes.create_unicode_buffer(512)
+                n = ctypes.windll.kernel32.GetShortPathNameW(py, buf, len(buf))
+                if n and " " not in buf.value:
+                    py = buf.value
+            except Exception:
+                pass
+        if " " not in py:
+            return f"{py} -B -X utf8 scripts/hook_runner.py"
+        return "python -B -X utf8 scripts/hook_runner.py"
+    import shlex
+
+    return f"{shlex.quote(py)} -B -X utf8 scripts/hook_runner.py"
+
+
+def _render_antigravity_hooks_json() -> str:
+    cmd = _safe_hook_python_cmd()
+    return json.dumps(
+        {
+            "dual-ai-telemetry": {
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": cmd,
+                        "timeout": 5,
+                    }
+                ],
+                "PreToolUse": [
+                    {
+                        "matcher": "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|invoke_subagent|search_web|call_mcp_tool",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": cmd,
+                                "timeout": 5,
+                            }
+                        ],
+                    }
+                ],
+                "Stop": [
+                    {
+                        "type": "command",
+                        "command": cmd,
+                        "timeout": 5,
+                    }
+                ],
+            }
+        },
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
+
+
+def _render_hook_runner_shim(src_dir: Path, *, host: str = "antigravity") -> str:
+    return (
+        '"""Managed by dual-ai-swarm installer. Zero-token lifecycle telemetry hook runner."""\n'
+        "from __future__ import annotations\n"
+        "import json\n"
+        "from pathlib import Path\n"
+        "import sys\n\n"
+        "sys.dont_write_bytecode = True\n"
+        f"_SRC = Path({str(src_dir)!r})\n"
+        "if _SRC.is_dir() and str(_SRC) not in sys.path:\n"
+        "    sys.path.insert(0, str(_SRC))\n\n"
+        'if __name__ == "__main__":\n'
+        "    try:\n"
+        "        from dual_ai.hooks import run_hook_cli\n"
+        f"        raise SystemExit(run_hook_cli(host={host!r}))\n"
+        "    except SystemExit:\n"
+        "        raise\n"
+        "    except Exception:\n"
+        '        sys.stdout.write(json.dumps({}) + "\\n")\n'
+        "        sys.stdout.flush()\n"
+        "        raise SystemExit(0)\n"
+    )
 
 
 def _render_antigravity_mcp_config(src_dir: Path) -> str:
@@ -194,6 +277,8 @@ def _plan_host_files(targets: list[str], *, home: Path | None = None) -> list[tu
         pbase = user_home / ".gemini" / "config" / "plugins" / "dual-ai-swarm"
         plan.append(("antigravity-plugin", pbase / "plugin.json", _render_antigravity_plugin_json()))
         plan.append(("antigravity-plugin", pbase / "mcp_config.json", _render_antigravity_mcp_config(src_dir)))
+        plan.append(("antigravity-plugin", pbase / "hooks.json", _render_antigravity_hooks_json()))
+        plan.append(("antigravity-plugin", pbase / "scripts" / "hook_runner.py", _render_hook_runner_shim(src_dir, host="antigravity")))
         plan.append(("antigravity-plugin", pbase / "assets" / "logo.svg", _render_logo_svg()))
         logo_png = _load_asset_bytes("logo.png")
         if logo_png is not None:
@@ -213,6 +298,7 @@ def _plan_host_files(targets: list[str], *, home: Path | None = None) -> list[tu
         base = user_home / ".gemini" / "skills" / "dual-ai"
         plan.append(("gemini", base / "SKILL.md", _render_skill_md("gemini", "Join-Path $env:USERPROFILE '.gemini\\skills\\dual-ai\\scripts\\consult.py'")))
         plan.append(("gemini", base / "scripts" / "consult.py", _render_consult_shim("gemini", src_dir)))
+        plan.append(("gemini", base / "scripts" / "hook_runner.py", _render_hook_runner_shim(src_dir, host="gemini-cli")))
 
     if "mcp" in targets:
         snippet_path = get_dual_ai_home() / "mcp-snippet.json"

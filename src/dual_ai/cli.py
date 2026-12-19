@@ -34,7 +34,7 @@ from dual_ai.types import EFFORT_LEVELS
 
 KNOWN_ALIASES = (*sorted(ALIAS_FAMILY.keys()), "codex")
 WORKFLOW_MODES = ("auto", "status", "debate", "swarm", *ROUTES.keys())
-MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "install", "uninstall", "mcp", "models")
+MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models")
 
 
 def _ensure_utf8_stdio() -> None:
@@ -213,6 +213,97 @@ def _handle_hud(argv: list[str]) -> int:
     return 0
 
 
+def _handle_hook(argv: list[str]) -> int:
+    from dual_ai.hooks import run_hook_cli
+
+    parser = argparse.ArgumentParser(prog="dual-ai hook", description="Antigravity / Gemini CLI 零 Token 生命周期 Hook 处理器。")
+    parser.add_argument("--host", default="antigravity", choices=("antigravity", "gemini-cli"))
+    opts = parser.parse_args(argv)
+    return run_hook_cli(host=opts.host)
+
+
+def _handle_gateway(argv: list[str]) -> int:
+    from dual_ai.config import DEFAULT_GATEWAY_PORT
+    from dual_ai.gateway import (
+        DualAIGatewayServer,
+        apply_runtime_settings,
+        run_gateway_action,
+    )
+
+    parser = argparse.ArgumentParser(prog="dual-ai gateway", description="三协议本地代理网关管理 (OpenAI / Gemini / Anthropic)。")
+    parser.add_argument(
+        "action",
+        nargs="?",
+        default="serve",
+        choices=("serve", "status", "start", "ensure", "stop", "restart", "save-settings", "generate-token", "get-token", "install-hooks"),
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--quiet", action="store_true")
+    opts = parser.parse_args(argv)
+
+    try:
+        if opts.action == "serve":
+            cfg = load_config()
+            gw_cfg = cfg.get("gateway") or {}
+            port = opts.port if opts.port > 0 else int(gw_cfg.get("port") or DEFAULT_GATEWAY_PORT)
+            host = opts.host or str(gw_cfg.get("host") or "127.0.0.1")
+            srv = DualAIGatewayServer(host=host, port=port)
+            if not opts.quiet:
+                print(
+                    f"Dual AI Swarm 本地代理网关已启动：http://{srv.host}:{srv.port}\n"
+                    f"  OpenAI   : http://{srv.host}:{srv.port}/v1\n"
+                    f"  Gemini   : http://{srv.host}:{srv.port}/v1beta\n"
+                    f"  Anthropic: http://{srv.host}:{srv.port}",
+                    flush=True,
+                )
+            srv.start(background=False)
+            return 0
+        if opts.action == "save-settings":
+            raw = sys.stdin.read()
+            payload = json.loads(raw) if raw.strip() else {}
+            res = apply_runtime_settings(payload if isinstance(payload, dict) else {})
+            _print_json(res)
+            return 0 if res.get("ok") else 1
+        action_map = {
+            "generate-token": "generate_token",
+            "get-token": "get_token",
+            "install-hooks": "install_hooks",
+        }
+        res = run_gateway_action(action_map.get(opts.action, opts.action))
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+
+
+def _handle_upgrade(argv: list[str], *, default_apply: bool = False) -> int:
+    from dual_ai.updater import check_for_updates, download_desktop_update, perform_engine_upgrade
+
+    parser = argparse.ArgumentParser(prog="dual-ai upgrade", description="检查 GitHub Releases 新版本并安全升级（SHA-256 校验）。")
+    parser.add_argument("--check", action="store_true", help="仅检查最新版本号与更新日志，不执行升级")
+    parser.add_argument("--apply", action="store_true", help="执行引擎与插件一键升级")
+    parser.add_argument("--download-desktop", action="store_true", help="下载并 SHA-256 校验当前系统的新版桌面端安装包到下载目录")
+    opts = parser.parse_args(argv)
+    try:
+        if opts.download_desktop:
+            res = download_desktop_update()
+            _print_json(redact_obj(res))
+            return 0 if res.get("ok") else 1
+        do_apply = opts.apply or (default_apply and not opts.check)
+        if not do_apply:
+            res = check_for_updates()
+            _print_json(redact_obj(res))
+            return 0 if res.get("ok") else 1
+        res = perform_engine_upgrade()
+        _print_json(redact_obj(res))
+        return 0 if res.get("ok") else 1
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+
+
 def _handle_install(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="dual-ai install", description="将 Dual AI 技能与 MCP 配置安全安装到各宿主工具。")
     parser.add_argument(
@@ -274,6 +365,14 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             sys.exit(_handle_emit(rest))
         if sub == "hud":
             sys.exit(_handle_hud(rest))
+        if sub == "gateway":
+            sys.exit(_handle_gateway(rest))
+        if sub == "hook":
+            sys.exit(_handle_hook(rest))
+        if sub == "update":
+            sys.exit(_handle_upgrade(rest, default_apply=False))
+        if sub == "upgrade":
+            sys.exit(_handle_upgrade(rest, default_apply=True))
         if sub == "install":
             sys.exit(_handle_install(rest))
         if sub == "uninstall":
@@ -294,7 +393,7 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
         "mode",
         nargs="?",
         default="auto",
-        help="任务模式 (status|auto|ask|extract|research|architecture|build|debug|review|verify|write|debate|swarm) 或协作者别名，亦支持子命令 init|hud|install|uninstall|mcp|models",
+        help="任务模式 (status|auto|ask|extract|research|architecture|build|debug|review|verify|write|debate|swarm) 或协作者别名，亦支持子命令 init|hud|gateway|hook|install|uninstall|mcp|models",
     )
     parser.add_argument("--model", help="指定协作者别名、家族或自定义渠道 ID（如 codex|gemini|claude|neon|carbon|opus|ollama）")
     parser.add_argument("--exact-model", help="显式指定已发现的具体模型 ID（如 gpt-6.3-astra / gemini-4-neon-xhigh）")

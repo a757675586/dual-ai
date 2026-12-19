@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 from dual_ai.config import load_config
-from dual_ai.events import RunEventBus, has_run_history, sanitize_run_id
+from dual_ai.events import RunEventBus, has_run_history, read_current_run, sanitize_run_id
 from dual_ai.provider_store import describe_provider_credentials
 from dual_ai.providers import ProviderAdapter, ProviderLimitReached, ProviderUnavailable, build_adapters
 from dual_ai.router import (
@@ -21,6 +21,30 @@ from dual_ai.router import (
 )
 from dual_ai.security import load_safe_materials, redact_secrets
 from dual_ai.types import ModelCapabilities, ProviderConfig, ProviderStatus, RouteDecision, WorkerResult
+
+
+def _resolve_orchestrator_run(
+    run_id: str | None,
+    *,
+    prefix: str,
+    dry_run: bool,
+) -> tuple[str, bool, bool]:
+    """Return (run_id, attached_existing, upgraded_from_chat) so /dual-ai merges cleanly into an active chat turn."""
+    explicit = sanitize_run_id(run_id)
+    if explicit:
+        return explicit, (not dry_run and has_run_history(explicit)), False
+    if not dry_run:
+        cur = read_current_run()
+        if (
+            cur
+            and str(cur.get("status") or "") == "running"
+            and str(cur.get("source") or "") == "chat"
+            and cur.get("run_id")
+            and (time.time() - float(cur.get("started_at") or 0.0)) < 180.0
+            and has_run_history(str(cur.get("run_id")))
+        ):
+            return sanitize_run_id(str(cur.get("run_id"))), True, True
+    return f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}", False, False
 
 
 def _build_worker_prompt(
@@ -371,8 +395,7 @@ class DualAIOrchestrator:
 
         files = load_safe_materials(list(file_names), brief)
         resolved_mode = classify_intent(brief, files) if mode == "auto" else mode
-        resolved_run_id = sanitize_run_id(run_id) or f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        attached = bool(run_id) and not dry_run and has_run_history(resolved_run_id)
+        resolved_run_id, attached, upgraded_chat = _resolve_orchestrator_run(run_id, prefix="run", dry_run=dry_run)
         bus = RunEventBus(
             resolved_run_id,
             hud_config=self.config.get("hud"),
@@ -391,15 +414,17 @@ class DualAIOrchestrator:
                 node="hub",
                 summary=f"拆解任务（{resolved_mode}）：{brief[:90]}",
                 files=file_list,
-                payload={"mode": resolved_mode, "leader": leader, "brief": brief, "workflow": "consult"},
+                payload={"mode": resolved_mode, "source": "dual", "leader": leader, "brief": brief, "workflow": "consult"},
             )
         else:
+            route_payload = {"upgrade_source": "dual", "upgrade_mode": resolved_mode} if upgraded_chat else {}
             bus.emit(
                 "phase.route",
                 phase="route",
                 node="hub",
                 summary=f"路由外部协作者（{resolved_mode}）：{brief[:80]}",
                 files=file_list,
+                payload=route_payload,
             )
 
         # Avoid spawning nested Codex when Codex itself is leader unless explicitly overridden
@@ -544,8 +569,7 @@ class DualAIOrchestrator:
             raise ValueError("请提供三方讨论的问题说明。")
         files = load_safe_materials(list(file_names), brief)
         file_list = list(files.keys())
-        resolved_run_id = sanitize_run_id(run_id) or f"debate_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        attached = bool(run_id) and not dry_run and has_run_history(resolved_run_id)
+        resolved_run_id, attached, upgraded_chat = _resolve_orchestrator_run(run_id, prefix="debate", dry_run=dry_run)
         run_id = resolved_run_id
         bus = RunEventBus(
             run_id,
@@ -562,15 +586,17 @@ class DualAIOrchestrator:
                 node="hub",
                 summary=f"发起盲评并行讨论：{brief[:90]}",
                 files=file_list,
-                payload={"mode": "debate", "leader": leader, "brief": brief, "workflow": "debate"},
+                payload={"mode": "debate", "source": "dual", "leader": leader, "brief": brief, "workflow": "debate"},
             )
         else:
+            route_payload = {"upgrade_source": "dual", "upgrade_mode": "debate"} if upgraded_chat else {}
             bus.emit(
                 "phase.route",
                 phase="route",
                 node="hub",
                 summary=f"并行路由多家族盲评：{brief[:80]}",
                 files=file_list,
+                payload=route_payload,
             )
         provider_filter: set[str] | None = None
         if leader == "codex":
@@ -689,8 +715,7 @@ class DualAIOrchestrator:
             raise ValueError("请提供 Swarm 协作任务说明。")
         files = load_safe_materials(list(file_names), brief)
         file_list = list(files.keys())
-        resolved_run_id = sanitize_run_id(run_id) or f"swarm_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        attached = bool(run_id) and not dry_run and has_run_history(resolved_run_id)
+        resolved_run_id, attached, upgraded_chat = _resolve_orchestrator_run(run_id, prefix="swarm", dry_run=dry_run)
         run_id = resolved_run_id
         bus = RunEventBus(
             run_id,
@@ -707,15 +732,17 @@ class DualAIOrchestrator:
                 node="hub",
                 summary=f"启动 Swarm 多节点流水线：{brief[:90]}",
                 files=file_list,
-                payload={"mode": "swarm", "leader": leader, "brief": brief, "workflow": "swarm"},
+                payload={"mode": "swarm", "source": "dual", "leader": leader, "brief": brief, "workflow": "swarm"},
             )
         else:
+            route_payload = {"upgrade_source": "dual", "upgrade_mode": "swarm"} if upgraded_chat else {}
             bus.emit(
                 "phase.route",
                 phase="route",
                 node="hub",
                 summary=f"接入 Swarm 多节点流水线：{brief[:80]}",
                 files=file_list,
+                payload=route_payload,
             )
         provider_filter: set[str] | None = None
         if leader == "codex":

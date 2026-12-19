@@ -42,7 +42,56 @@ const I18N = {
     titleReview: "等待模型回应",
     titleVerify: "核验与收束中",
     titleDone: "已完成协作",
+    titleChatRun: "日常对话进行中",
+    titleChatDone: "已完成对话",
+    titleGwRun: "本地网关转发中",
+    titleGwDone: "网关转发完成",
     titleError: "调度遇到异常",
+    srcChat: "日常对话",
+    srcGateway: "本地网关",
+    srcDual: "多模型协作",
+    filterAll: "全部",
+    filterChat: "日常",
+    filterGateway: "网关",
+    filterDual: "协作",
+    runtimeTitle: "日常对话同步与本地代理网关",
+    syncSection: "Antigravity 日常对话自动上屏（零 Token）",
+    syncAntigravity: "同步日常 Gemini / Claude 对话",
+    syncAntigravitySub: "不敲 /dual-ai 也实时在观测台展示当前模型与进度",
+    syncTools: "记录简洁工具阶段",
+    syncToolsSub: "在时间线聚合展示代码编辑、命令验证与联网检索",
+    hooksReady: "hooks.json 已就绪",
+    hooksMissing: "未检测到插件 Hook",
+    installHooksBtn: "一键安装 Hook",
+    gwSection: "三协议本地代理网关（Magpie 模式 · 127.0.0.1）",
+    gwOnline: "运行中",
+    gwOffline: "已停止",
+    gwStart: "启动网关",
+    gwStop: "停止",
+    gwRestart: "重启",
+    gwAutoStart: "启动时自动开启本地网关",
+    gwAutoStartSub: "供 Cursor / Cherry Studio / Gemini SDK 等工具直连上屏",
+    gwReroute: "429 / 5xx 自动改道重试",
+    gwRerouteSub: "遇到限流或上游报错时自动切换下一匹配渠道",
+    gwCliBridge: "允许桥接本机 CLI（agy / codex）",
+    gwCliBridgeSub: "无 API Key 时也能直接代理本机已登录订阅模型",
+    gwPort: "监听端口（仅回环 127.0.0.1）",
+    gwApplyPort: "应用",
+    gwAuth: "本地访问令牌鉴权",
+    gwAuthSub: "默认关闭（开箱即用）；开启后需在客户端填入下方令牌",
+    gwGenToken: "生成新令牌",
+    gwCopyToken: "复制令牌",
+    copyBtn: "复制",
+    copiedBtn: "已复制 ✓",
+    updateTitle: "版本与在线升级",
+    updateCurrent: "当前版本",
+    updateCheckBtn: "检查更新",
+    updateChecking: "检查中…",
+    updateUpToDate: "当前已是最新版本",
+    updateAvailable: "发现新版本",
+    updateApplyEngine: "一键升级引擎与插件",
+    updateDownloadDesktop: "下载新版桌面端安装包",
+    updateOpenRelease: "查看发布页",
     statRequests: "请求",
     statReroutes: "改道",
     statErrors: "Agent 收到的错误",
@@ -111,7 +160,56 @@ const I18N = {
     titleReview: "Awaiting model reply",
     titleVerify: "Verifying & wrapping up",
     titleDone: "Collaboration complete",
+    titleChatRun: "Chat in progress",
+    titleChatDone: "Chat completed",
+    titleGwRun: "Gateway proxying",
+    titleGwDone: "Gateway response ready",
     titleError: "Routing error",
+    srcChat: "Chat",
+    srcGateway: "Gateway",
+    srcDual: "Swarm",
+    filterAll: "All",
+    filterChat: "Chat",
+    filterGateway: "Gateway",
+    filterDual: "Swarm",
+    runtimeTitle: "Everyday Sync & Local Proxy Gateway",
+    syncSection: "Antigravity Everyday Chat Sync (Zero Token)",
+    syncAntigravity: "Sync normal Gemini / Claude chats",
+    syncAntigravitySub: "Display live models & progress without typing /dual-ai",
+    syncTools: "Track concise tool stages",
+    syncToolsSub: "Summarize edit, command, and search phases on timeline",
+    hooksReady: "hooks.json ready",
+    hooksMissing: "Plugin hooks missing",
+    installHooksBtn: "Install Hooks",
+    gwSection: "Tri-Protocol Local Gateway (127.0.0.1)",
+    gwOnline: "Online",
+    gwOffline: "Stopped",
+    gwStart: "Start",
+    gwStop: "Stop",
+    gwRestart: "Restart",
+    gwAutoStart: "Auto-start local gateway",
+    gwAutoStartSub: "Point Cursor / Cherry Studio / Gemini SDK to 127.0.0.1",
+    gwReroute: "Auto-reroute on 429 / 5xx",
+    gwRerouteSub: "Fail over automatically to the next matching provider",
+    gwCliBridge: "Bridge local CLIs (agy / codex)",
+    gwCliBridgeSub: "Proxy locally signed-in CLI subscriptions without API keys",
+    gwPort: "Loopback port (127.0.0.1)",
+    gwApplyPort: "Apply",
+    gwAuth: "Require local access token",
+    gwAuthSub: "Off by default for zero-config local tools",
+    gwGenToken: "Generate Token",
+    gwCopyToken: "Copy Token",
+    copyBtn: "Copy",
+    copiedBtn: "Copied ✓",
+    updateTitle: "Version & Online Upgrade",
+    updateCurrent: "Current version",
+    updateCheckBtn: "Check for Updates",
+    updateChecking: "Checking…",
+    updateUpToDate: "You are up to date",
+    updateAvailable: "Update available",
+    updateApplyEngine: "Upgrade Engine & Plugins",
+    updateDownloadDesktop: "Download Desktop Installer",
+    updateOpenRelease: "Release Notes",
     statRequests: "requests",
     statReroutes: "reroutes",
     statErrors: "errors your agent saw",
@@ -396,6 +494,7 @@ export function mountDualAIGlassUI(bridge) {
     expanded: false,
     briefExpanded: false,
     expandTab: "roster", // "roster" | "history"
+    historyFilter: "all", // "all" | "chat" | "gateway" | "dual"
     idleForced: false,
     pendingLiveNotice: false,
 
@@ -407,6 +506,8 @@ export function mountDualAIGlassUI(bridge) {
     running: false,
     phase: "plan",
     mode: "consult",
+    source: "dual", // "chat" | "gateway" | "dual"
+    protocol: "", // "" | "openai" | "gemini" | "anthropic"
     leader: "",
     brief: "",
     elapsedSec: 0,
@@ -419,6 +520,33 @@ export function mountDualAIGlassUI(bridge) {
 
     // Global telemetry & provider inventory
     status: { provider_count: 0, model_count: 0, providers: [], roster: [], notices: [] },
+    runtime: {
+      gateway: {
+        enabled: true,
+        running: false,
+        host: "127.0.0.1",
+        port: 17420,
+        configured_port: 17420,
+        addr: "127.0.0.1:17420",
+        require_auth: false,
+        has_auth_token: false,
+        auth_hint: "",
+        allow_cli_bridge: true,
+        auto_reroute: true,
+        endpoints: {
+          openai: "http://127.0.0.1:17420/v1",
+          gemini: "http://127.0.0.1:17420/v1beta",
+          anthropic: "http://127.0.0.1:17420",
+        },
+      },
+      sync: { antigravity_hooks: true, gemini_cli_hooks: true, track_tools: true },
+      hooks_installed: false,
+    },
+    runtimeBanner: null,
+    runtimePortDraft: "17420",
+    copiedKey: "",
+    updateInfo: null,
+    updateBanner: null,
     history: [],
     metrics: { requests: 0, reroutes: 0, errors: 0, last_error_run_id: "" },
 
@@ -668,6 +796,7 @@ export function mountDualAIGlassUI(bridge) {
 
   // Main Routing Hero Glass Card
   const rtTitle = el("h1", { class: "rt-title" });
+  const rtSourceBadge = el("span", { class: "src-badge rt-source-badge" });
   const rtPhaseBadge = el("span", { class: "rt-phase-badge" });
   const rtSub = el("p", { class: "rt-sub" });
   const rtSubToggle = el("button", {
@@ -722,7 +851,14 @@ export function mountDualAIGlassUI(bridge) {
     hubLogoWrap.appendChild(createSwarmSvg());
   }
   const hubNameEl = el("div", { class: "rt-hub-name" });
-  const hubAddrEl = el("div", { class: "rt-hub-addr tabular" });
+  const hubAddrEl = el("div", {
+    class: "rt-hub-addr tabular",
+    onClick: () => {
+      if (state.runtime && state.runtime.gateway && state.runtime.gateway.running) {
+        toggleSettings(true);
+      }
+    },
+  });
   const hubPillEl = el("span", { class: "rt-hub-pill" });
   const hubNode = el("div", { class: "rt-node rt-hub" }, [hubLogoWrap, hubNameEl, hubAddrEl, hubPillEl]);
 
@@ -790,7 +926,7 @@ export function mountDualAIGlassUI(bridge) {
   const rtCard = el("section", { class: "rt-card" }, [
     el("div", { class: "rt-head" }, [
       el("div", { class: "rt-head-left" }, [
-        el("div", { class: "rt-title-row" }, [rtTitle, rtPhaseBadge]),
+        el("div", { class: "rt-title-row" }, [rtTitle, rtSourceBadge, rtPhaseBadge]),
         el("div", { class: "rt-sub-wrap" }, [rtSub, rtSubToggle]),
       ]),
       el("div", { class: "rt-head-right" }, [rtTimer, clearBtn, expandBtn]),
@@ -1103,6 +1239,10 @@ export function mountDualAIGlassUI(bridge) {
       state.running = true;
       state.phase = "plan";
       state.mode = String(p.mode || p.workflow || "consult");
+      state.source = String(
+        p.source || (state.mode === "chat" ? "chat" : state.mode === "gateway" ? "gateway" : "dual")
+      );
+      state.protocol = String(p.protocol || "");
       state.leader = String(p.leader || "Agent");
       state.brief = String(p.brief || ev.summary || "");
       state.briefExpanded = false;
@@ -1140,13 +1280,16 @@ export function mountDualAIGlassUI(bridge) {
     if (typeof p.model_count === "number") state.status.model_count = p.model_count;
 
     if (ev.type === "phase.route") {
+      if (p.upgrade_source) state.source = String(p.upgrade_source);
+      if (p.upgrade_mode) state.mode = String(p.upgrade_mode);
       const cands = Array.isArray(p.candidates) ? p.candidates : [];
       if (cands.length) {
         state.candidates = cands;
         cands.slice(0, 4).forEach((c, idx) => {
-          upsertAcct(c.alias || c.provider_id || c.model, {
-            alias: c.alias || c.provider_id,
+          upsertAcct(c.node || c.alias || c.provider_id || c.model, {
+            alias: c.node || c.alias || c.provider_id,
             model: c.model || "",
+            providerLabel: c.provider_label || c.provider_id || "",
             effort: c.effort || "",
             reason: c.reason || (idx === 0 ? "#1 首选" : `候补 #${idx + 1}`),
             state: idx === 0 ? "standby" : "standby",
@@ -1157,7 +1300,7 @@ export function mountDualAIGlassUI(bridge) {
           id: `s-${seq}`,
           kind: "route",
           who: t("rankReason"),
-          text: `${top.alias || top.provider_id} (${top.model || ""}${top.effort ? ` · ${top.effort}` : ""}) — ${top.reason || ev.summary || ""}`,
+          text: `${top.provider_label || top.alias || top.provider_id} (${top.model || ""}${top.effort ? ` · ${top.effort}` : ""}) — ${top.reason || ev.summary || ""}`,
           meta: fmtDuration(ev.elapsed_sec || 0),
           files: ev.files || [],
           response: "",
@@ -1193,8 +1336,9 @@ export function mountDualAIGlassUI(bridge) {
       const acct = upsertAcct(ev.node, {
         alias: ev.node,
         model: ev.model || dec.model || "",
+        providerLabel: p.provider_label || "",
         effort: ev.effort || dec.effort || "",
-        reason: dec.reason || ev.summary || "",
+        reason: p.reason || dec.reason || ev.summary || "",
         state: "active",
         summary: ev.summary || "",
         errorTag: "",
@@ -1261,7 +1405,7 @@ export function mountDualAIGlassUI(bridge) {
         model: ev.model || "",
         state: "error",
         summary: ev.summary || "调用失败，准备改道",
-        errorTag: "改道",
+        errorTag: String(p.error_tag || "改道"),
         hit: live,
       });
       state.steps.push({
@@ -1364,23 +1508,42 @@ export function mountDualAIGlassUI(bridge) {
       rtSub.className = "rt-sub";
       rtSub.textContent = t("waitingSub");
       rtSubToggle.className = "rt-sub-toggle hidden";
+      rtSourceBadge.className = "src-badge rt-source-badge";
       rtPhaseBadge.className = "rt-phase-badge";
       rtTimer.classList.remove("show");
       clearBtn.style.display = "none";
     } else {
+      const isChat = state.source === "chat";
+      const isGw = state.source === "gateway";
       rtTitle.textContent = state.running
-        ? state.mode === "debate"
-          ? t("titleDebate")
-          : state.phase === "plan"
-            ? t("titlePlan")
-            : state.phase === "route"
-              ? t("titleRoute")
-              : state.phase === "verify"
-                ? t("titleVerify")
-                : t("titleReview")
+        ? isChat
+          ? t("titleChatRun")
+          : isGw
+            ? t("titleGwRun")
+            : state.mode === "debate"
+              ? t("titleDebate")
+              : state.phase === "plan"
+                ? t("titlePlan")
+                : state.phase === "route"
+                  ? t("titleRoute")
+                  : state.phase === "verify"
+                    ? t("titleVerify")
+                    : t("titleReview")
         : isErr
           ? t("titleError")
-          : t("titleDone");
+          : isChat
+            ? t("titleChatDone")
+            : isGw
+              ? t("titleGwDone")
+              : t("titleDone");
+      const srcCls = isChat ? "chat" : isGw ? "gateway" : "dual";
+      const srcText = isChat
+        ? t("srcChat")
+        : isGw
+          ? `${t("srcGateway")}${state.protocol ? ` · ${state.protocol.toUpperCase()}` : ""}`
+          : t("srcDual");
+      rtSourceBadge.className = `src-badge rt-source-badge show ${srcCls}`;
+      rtSourceBadge.textContent = srcText;
       const rawBrief = String(state.brief || "").trim();
       const compactBrief = rawBrief.replace(/\s+/g, " ");
       const isLongBrief = rawBrief.length > 96 || rawBrief.includes("\n");
@@ -1405,23 +1568,46 @@ export function mountDualAIGlassUI(bridge) {
     // Stage Topology
     stageEl.className = "rt-stage " + (idle ? "is-idle" : "is-active");
     agentNameEl.textContent = idle ? t("yourAgent") : state.leader || t("yourAgent");
-    agentMetaEl.textContent = idle ? "" : state.mode ? `/${state.mode}` : "";
+    agentMetaEl.textContent = idle
+      ? ""
+      : state.source === "gateway" && state.protocol
+        ? `/${state.protocol}`
+        : state.mode
+          ? `/${state.mode}`
+          : "";
     hubNameEl.textContent = t("hubName");
     const pCnt = state.status.provider_count || (state.status.providers || []).filter((p) => p.available).length || 0;
     const mCnt = state.status.model_count || 0;
-    hubAddrEl.textContent =
-      pCnt > 0 || mCnt > 0
-        ? `${pCnt} 渠道 · ${mCnt} 模型`
-        : bridge.hubSubtitle || "MCP · 本机调度";
+    const gwInfo = (state.runtime && state.runtime.gateway) || {};
+    if (gwInfo.running && gwInfo.addr) {
+      hubAddrEl.className = "rt-hub-addr tabular gw-live";
+      hubAddrEl.textContent = gwInfo.addr;
+      hubAddrEl.title = `本地三协议网关在线：OpenAI /v1 · Gemini /v1beta · Anthropic /v1/messages（点击配置）`;
+    } else {
+      hubAddrEl.className = "rt-hub-addr tabular";
+      hubAddrEl.title = "";
+      hubAddrEl.textContent =
+        pCnt > 0 || mCnt > 0
+          ? `${pCnt} 渠道 · ${mCnt} 模型`
+          : bridge.hubSubtitle || "MCP · 本机调度";
+    }
     hubNode.classList.toggle("running", state.running);
     if (idle) {
       hubPillEl.className = "rt-hub-pill";
     } else {
       hubPillEl.className = "rt-hub-pill show";
       hubPillEl.textContent = state.running
-        ? state.phase === "route"
-          ? t("hubRouting")
-          : t("hubWorking")
+        ? state.source === "chat"
+          ? state.lang === "en-US"
+            ? "Syncing"
+            : "对话同步中"
+          : state.source === "gateway"
+            ? state.lang === "en-US"
+              ? "Proxying"
+              : "网关代理中"
+            : state.phase === "route"
+              ? t("hubRouting")
+              : t("hubWorking")
         : isErr
           ? t("hubError")
           : t("hubDone");
@@ -1655,9 +1841,46 @@ export function mountDualAIGlassUI(bridge) {
         expandBody.appendChild(el("div", { class: "notice-banner", text: t("emptyHistory") }));
         return;
       }
+      const normSrc = (h) => String(h.source || (h.mode === "chat" ? "chat" : h.mode === "gateway" ? "gateway" : "dual"));
+      const filterBar = el(
+        "div",
+        { class: "history-filter-bar" },
+        [
+          ["all", t("filterAll")],
+          ["chat", t("filterChat")],
+          ["gateway", t("filterGateway")],
+          ["dual", t("filterDual")],
+        ].map(([k, lbl]) =>
+          el("button", {
+            class: "seg-btn" + (state.historyFilter === k ? " active" : ""),
+            type: "button",
+            text: lbl,
+            onClick: () => {
+              state.historyFilter = k;
+              renderExpandPane();
+            },
+          })
+        )
+      );
+      expandBody.appendChild(filterBar);
+      const filtered =
+        state.historyFilter === "all"
+          ? state.history
+          : state.history.filter((h) => normSrc(h) === state.historyFilter);
+      if (!filtered.length) {
+        expandBody.appendChild(el("div", { class: "notice-banner", text: t("emptyHistory") }));
+        return;
+      }
       const list = el("div", { class: "history-list" });
-      state.history.forEach((h) => {
+      filtered.forEach((h) => {
         const dotCls = h.status === "error" ? "err" : h.status === "running" ? "now" : "done";
+        const src = normSrc(h);
+        const badgeText =
+          src === "chat"
+            ? t("filterChat")
+            : src === "gateway"
+              ? `${t("filterGateway")}${h.protocol ? `·${String(h.protocol).toUpperCase()}` : ""}`
+              : t("filterDual");
         const item = el(
           "div",
           {
@@ -1674,10 +1897,11 @@ export function mountDualAIGlassUI(bridge) {
                     ? "background:var(--accent)"
                     : "background:var(--green)",
             }),
+            el("span", { class: `src-badge ${src}`, text: badgeText }),
             el("span", { class: "history-brief", text: h.brief || h.run_id }),
             el("span", {
               class: "history-meta tabular",
-              text: [h.mode, fmtDuration(h.elapsed_sec || 0), h.reroutes ? `${h.reroutes} 改道` : "", fmtRelTime(h.ts)]
+              text: [h.model || h.mode, fmtDuration(h.elapsed_sec || 0), h.reroutes ? `${h.reroutes} 改道` : "", fmtRelTime(h.ts)]
                 .filter(Boolean)
                 .join(" · "),
             }),
@@ -1725,6 +1949,10 @@ export function mountDualAIGlassUI(bridge) {
       if ((forceRefresh || !(state.status.providers || []).length) && bridge.refreshStatus) {
         const st = await bridge.refreshStatus();
         if (st) applyStatusReport(st);
+      }
+      if (bridge.getRuntimeStatus) {
+        const rt = await bridge.getRuntimeStatus();
+        if (rt) applyRuntime(rt);
       }
       if (forceRefresh) {
         state.providerBanner = { ok: true, text: "已刷新所有渠道状态、余量与模型目录。" };
@@ -1808,7 +2036,14 @@ export function mountDualAIGlassUI(bridge) {
     }
     settingsView.appendChild(provCard);
 
-    // Card 2: Appearance & Desktop Window Preferences
+    // Card 2: Everyday Gemini Sync (Hooks) & Tri-Protocol Local Proxy Gateway
+    if (!state.providerForm) {
+      const rtSettingsCard = el("div", { class: "settings-card" });
+      renderRuntimeSettingsCard(rtSettingsCard);
+      settingsView.appendChild(rtSettingsCard);
+    }
+
+    // Card 3: Appearance & Desktop Window Preferences
     const prefCard = el("div", { class: "settings-card" }, [
       el("div", { class: "settings-head" }, [el("span", { class: "settings-title", text: t("appearanceTitle") })]),
       el("div", { class: "pref-grid" }, [
@@ -1905,6 +2140,13 @@ export function mountDualAIGlassUI(bridge) {
       ]),
     ]);
     settingsView.appendChild(prefCard);
+
+    // Card 4: Version & Online Upgrade (GitHub Releases + SHA-256 Verified)
+    if (!state.providerForm) {
+      const updCard = el("div", { class: "settings-card" });
+      renderUpdateCard(updCard);
+      settingsView.appendChild(updCard);
+    }
   }
 
   function renderProviderList(container) {
@@ -2507,6 +2749,486 @@ export function mountDualAIGlassUI(bridge) {
     );
   }
 
+  function copyTextFeedback(key, text) {
+    if (!text) return;
+    const finish = () => {
+      state.copiedKey = key;
+      if (state.view === "settings") renderSettings();
+      setTimeout(() => {
+        if (state.copiedKey === key) {
+          state.copiedKey = "";
+          if (state.view === "settings") renderSettings();
+        }
+      }, 1600);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(finish).catch(() => {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        } catch {}
+        finish();
+      });
+    } else {
+      finish();
+    }
+  }
+
+  async function saveRuntimePatch(patch) {
+    if (!bridge.saveRuntimeSettings) return;
+    state.busyAction = "runtime";
+    state.runtimeBanner = null;
+    renderSettings();
+    try {
+      const res = await bridge.saveRuntimeSettings(patch);
+      if (res && res.runtime) applyRuntime(res.runtime);
+      state.runtimeBanner =
+        res && res.ok === false
+          ? { ok: false, text: res.error || "保存失败" }
+          : { ok: true, text: "已保存并实时应用设置。" };
+    } catch (err) {
+      state.runtimeBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+    } finally {
+      state.busyAction = "";
+      if (state.view === "settings") renderSettings();
+    }
+  }
+
+  async function triggerGatewayAction(action) {
+    if (!bridge.gatewayAction) return;
+    state.busyAction = `gw-${action}`;
+    state.runtimeBanner = null;
+    renderSettings();
+    try {
+      const res = await bridge.gatewayAction(action);
+      if (res && res.runtime) applyRuntime(res.runtime);
+      if ((action === "generate_token" || action === "get_token") && res && res.token) {
+        copyTextFeedback("gw-token", res.token);
+        state.runtimeBanner = { ok: true, text: `本地访问令牌已复制到剪贴板（${res.hint || ""}）。` };
+      } else if (action === "install_hooks") {
+        state.runtimeBanner = { ok: true, text: "已安装 Antigravity hooks.json，重启或重载 Antigravity 后即自动同步日常对话。" };
+      } else if (res && res.ok === false) {
+        state.runtimeBanner = { ok: false, text: res.error || "操作失败" };
+      } else {
+        state.runtimeBanner = {
+          ok: true,
+          text: action === "stop" ? "本地代理网关已停止。" : "本地代理网关已就绪。",
+        };
+      }
+    } catch (err) {
+      state.runtimeBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+    } finally {
+      state.busyAction = "";
+      if (state.view === "settings") renderSettings();
+    }
+  }
+
+  function renderRuntimeSettingsCard(container) {
+    const rt = state.runtime || {};
+    const gw = rt.gateway || {};
+    const sync = rt.sync || {};
+    const eps = gw.endpoints || {};
+    const busy = Boolean(state.busyAction && (state.busyAction === "runtime" || state.busyAction.startsWith("gw-")));
+
+    container.appendChild(
+      el("div", { class: "settings-head" }, [
+        el("div", { class: "settings-head-left" }, [
+          el("span", { class: "settings-title", text: t("runtimeTitle") }),
+          el("span", {
+            class: "src-badge " + (rt.hooks_installed ? "chat" : "dual"),
+            text: rt.hooks_installed ? t("hooksReady") : t("hooksMissing"),
+          }),
+        ]),
+        !rt.hooks_installed
+          ? el("button", {
+              class: "glass-btn primary",
+              type: "button",
+              disabled: busy,
+              text: t("installHooksBtn"),
+              onClick: () => triggerGatewayAction("install_hooks"),
+            })
+          : null,
+      ])
+    );
+
+    if (state.runtimeBanner) {
+      container.appendChild(
+        el("div", {
+          class: "notice-banner " + (state.runtimeBanner.ok ? "ok" : "err"),
+          text: state.runtimeBanner.text,
+        })
+      );
+    }
+
+    // Section 1: Antigravity Everyday Chat Auto-Sync
+    container.appendChild(el("div", { class: "gw-sub-head", text: t("syncSection") }));
+    container.appendChild(
+      el("div", { class: "pref-grid" }, [
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: t("syncAntigravity") }),
+            el("div", { class: "pref-sub", text: t("syncAntigravitySub") }),
+          ]),
+          el("button", {
+            class: "glass-btn" + (sync.antigravity_hooks !== false ? " active" : ""),
+            type: "button",
+            disabled: busy,
+            text: sync.antigravity_hooks !== false ? "已开启" : "已关闭",
+            onClick: () => saveRuntimePatch({ sync: { antigravity_hooks: !(sync.antigravity_hooks !== false) } }),
+          }),
+        ]),
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: t("syncTools") }),
+            el("div", { class: "pref-sub", text: t("syncToolsSub") }),
+          ]),
+          el("button", {
+            class: "glass-btn" + (sync.track_tools !== false ? " active" : ""),
+            type: "button",
+            disabled: busy,
+            text: sync.track_tools !== false ? "已开启" : "已关闭",
+            onClick: () => saveRuntimePatch({ sync: { track_tools: !(sync.track_tools !== false) } }),
+          }),
+        ]),
+      ])
+    );
+
+    // Section 2: Tri-Protocol Local Proxy Gateway
+    container.appendChild(el("div", { class: "gw-sub-head", text: t("gwSection") }));
+    container.appendChild(
+      el("div", { class: "gw-status-bar" }, [
+        el("div", { class: "gw-status-left" }, [
+          el("span", { class: "gw-status-dot" + (gw.running ? " on" : "") }),
+          el("strong", {
+            class: "tabular",
+            text: gw.running ? `${t("gwOnline")} · ${gw.addr || "127.0.0.1:17420"}` : t("gwOffline"),
+          }),
+        ]),
+        el("div", { class: "gw-token-row" }, [
+          gw.running
+            ? el("button", {
+                class: "glass-btn",
+                type: "button",
+                disabled: busy,
+                text: t("gwRestart"),
+                onClick: () => triggerGatewayAction("restart"),
+              })
+            : null,
+          el("button", {
+            class: "glass-btn" + (gw.running ? "" : " primary"),
+            type: "button",
+            disabled: busy,
+            text: gw.running ? t("gwStop") : t("gwStart"),
+            onClick: () => triggerGatewayAction(gw.running ? "stop" : "start"),
+          }),
+        ]),
+      ])
+    );
+
+    const epRows = [
+      ["openai", "OpenAI", eps.openai || `http://127.0.0.1:${gw.port || 17420}/v1`],
+      ["gemini", "Gemini", eps.gemini || `http://127.0.0.1:${gw.port || 17420}/v1beta`],
+      ["anthropic", "Anthropic", eps.anthropic || `http://127.0.0.1:${gw.port || 17420}`],
+    ];
+    container.appendChild(
+      el(
+        "div",
+        { class: "gw-endpoints" },
+        epRows.map(([k, lbl, url]) =>
+          el("div", { class: "gw-ep-row" }, [
+            el("span", { class: "gw-ep-lbl", text: lbl }),
+            el("code", { class: "gw-ep-url", text: url, title: url }),
+            el("button", {
+              class: "glass-btn",
+              type: "button",
+              text: state.copiedKey === `ep-${k}` ? t("copiedBtn") : t("copyBtn"),
+              onClick: () => copyTextFeedback(`ep-${k}`, url),
+            }),
+          ])
+        )
+      )
+    );
+
+    const portInput = el("input", {
+      class: "gw-port-input tabular",
+      type: "number",
+      min: "1024",
+      max: "65535",
+      value: state.runtimePortDraft || String(gw.configured_port || gw.port || 17420),
+      onInput: (e) => {
+        state.runtimePortDraft = e.target.value;
+      },
+    });
+
+    container.appendChild(
+      el("div", { class: "pref-grid" }, [
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: t("gwPort") }),
+          ]),
+          el("div", { class: "gw-port-inline" }, [
+            portInput,
+            el("button", {
+              class: "glass-btn",
+              type: "button",
+              disabled: busy,
+              text: t("gwApplyPort"),
+              onClick: () => {
+                const p = parseInt(String(state.runtimePortDraft || ""), 10);
+                if (!Number.isFinite(p) || p < 1024 || p > 65535) {
+                  state.runtimeBanner = { ok: false, text: "端口范围必须在 1024 – 65535 之间。" };
+                  renderSettings();
+                  return;
+                }
+                saveRuntimePatch({ gateway: { port: p } });
+              },
+            }),
+          ]),
+        ]),
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: t("gwAutoStart") }),
+            el("div", { class: "pref-sub", text: t("gwAutoStartSub") }),
+          ]),
+          el("button", {
+            class: "glass-btn" + (gw.enabled !== false ? " active" : ""),
+            type: "button",
+            disabled: busy,
+            text: gw.enabled !== false ? "已开启" : "已关闭",
+            onClick: () => saveRuntimePatch({ gateway: { enabled: !(gw.enabled !== false) } }),
+          }),
+        ]),
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: t("gwReroute") }),
+            el("div", { class: "pref-sub", text: t("gwRerouteSub") }),
+          ]),
+          el("button", {
+            class: "glass-btn" + (gw.auto_reroute !== false ? " active" : ""),
+            type: "button",
+            disabled: busy,
+            text: gw.auto_reroute !== false ? "已开启" : "已关闭",
+            onClick: () => saveRuntimePatch({ gateway: { auto_reroute: !(gw.auto_reroute !== false) } }),
+          }),
+        ]),
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: t("gwCliBridge") }),
+            el("div", { class: "pref-sub", text: t("gwCliBridgeSub") }),
+          ]),
+          el("button", {
+            class: "glass-btn" + (gw.allow_cli_bridge !== false ? " active" : ""),
+            type: "button",
+            disabled: busy,
+            text: gw.allow_cli_bridge !== false ? "已开启" : "已关闭",
+            onClick: () => saveRuntimePatch({ gateway: { allow_cli_bridge: !(gw.allow_cli_bridge !== false) } }),
+          }),
+        ]),
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: t("gwAuth") }),
+            el("div", {
+              class: "pref-sub",
+              text: gw.require_auth && gw.auth_hint ? `当前令牌：${gw.auth_hint}` : t("gwAuthSub"),
+            }),
+          ]),
+          el("div", { class: "gw-token-row" }, [
+            gw.require_auth
+              ? el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: busy,
+                  text: state.copiedKey === "gw-token" ? t("copiedBtn") : t("gwCopyToken"),
+                  onClick: () => triggerGatewayAction("get_token"),
+                })
+              : null,
+            gw.require_auth
+              ? el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: busy,
+                  text: t("gwGenToken"),
+                  onClick: () => triggerGatewayAction("generate_token"),
+                })
+              : null,
+            el("button", {
+              class: "glass-btn" + (gw.require_auth ? " active" : ""),
+              type: "button",
+              disabled: busy,
+              text: gw.require_auth ? "已开启" : "已关闭",
+              onClick: () => saveRuntimePatch({ gateway: { require_auth: !gw.require_auth } }),
+            }),
+          ]),
+        ]),
+      ])
+    );
+  }
+
+  async function handleCheckUpdate() {
+    if (!bridge.checkUpdate) return;
+    state.busyAction = "update-check";
+    state.updateBanner = null;
+    renderSettings();
+    try {
+      const res = await bridge.checkUpdate();
+      state.updateInfo = res || null;
+      if (res && res.ok === false) {
+        state.updateBanner = { ok: false, text: res.error || "检查更新失败，请检查网络连接。" };
+      } else if (res && res.update_available) {
+        state.updateBanner = { ok: true, text: `${t("updateAvailable")} v${res.latest_version}（当前 v${res.current_version}）。` };
+      } else if (res) {
+        state.updateBanner = { ok: true, text: `${t("updateUpToDate")}（v${res.current_version || "1.1.0"}）。` };
+      }
+    } catch (err) {
+      state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+    } finally {
+      state.busyAction = "";
+      if (state.view === "settings") renderSettings();
+    }
+  }
+
+  async function handleRunUpgrade(target = "engine") {
+    if (!bridge.runUpgrade) return;
+    state.busyAction = `update-${target}`;
+    state.updateBanner = null;
+    renderSettings();
+    try {
+      const res = await bridge.runUpgrade(target);
+      if (res && res.check) state.updateInfo = res.check;
+      if (res && res.ok) {
+        if (target === "desktop") {
+          state.updateBanner = {
+            ok: true,
+            text: `已下载并${res.sha256_verified ? "通过 SHA-256 校验" : "保存"}桌面端安装包：${res.path || res.filename}`,
+          };
+        } else {
+          const stepText = Array.isArray(res.steps) && res.steps.length ? `（${res.steps.join("；")}）` : "";
+          state.updateBanner = {
+            ok: true,
+            text: `${res.restart_hint || "升级完成"}${stepText}`,
+          };
+          if (bridge.getRuntimeStatus) {
+            bridge.getRuntimeStatus().then((rt) => rt && applyRuntime(rt)).catch(() => {});
+          }
+        }
+      } else {
+        state.updateBanner = { ok: false, text: (res && res.error) || "升级未完成，请稍后重试。" };
+      }
+    } catch (err) {
+      state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+    } finally {
+      state.busyAction = "";
+      if (state.view === "settings") renderSettings();
+    }
+  }
+
+  function renderUpdateCard(container) {
+    const info = state.updateInfo || {};
+    const curVer = info.current_version || "1.1.0";
+    const latestVer = info.latest_version || "";
+    const hasUpdate = Boolean(info.update_available);
+    const busy = Boolean(state.busyAction && state.busyAction.startsWith("update-"));
+    const desktopAsset = info.assets && info.assets.desktop;
+
+    container.appendChild(
+      el("div", { class: "settings-head" }, [
+        el("div", { class: "settings-head-left" }, [
+          el("span", { class: "settings-title", text: t("updateTitle") }),
+          el("span", { class: "src-badge " + (hasUpdate ? "gateway" : "chat"), text: `v${curVer}` }),
+        ]),
+        el("button", {
+          class: "glass-btn",
+          type: "button",
+          disabled: busy,
+          text: state.busyAction === "update-check" ? t("updateChecking") : t("updateCheckBtn"),
+          onClick: handleCheckUpdate,
+        }),
+      ])
+    );
+
+    if (state.updateBanner) {
+      container.appendChild(
+        el("div", {
+          class: "notice-banner " + (state.updateBanner.ok ? "ok" : "err"),
+          text: state.updateBanner.text,
+        })
+      );
+    }
+
+    container.appendChild(
+      el("div", { class: "pref-grid" }, [
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", {
+              class: "pref-label",
+              text: hasUpdate
+                ? `${t("updateAvailable")}：v${latestVer}`
+                : latestVer
+                  ? `${t("updateUpToDate")}（v${curVer}）`
+                  : `${t("updateCurrent")}：v${curVer}`,
+            }),
+            el("div", {
+              class: "pref-sub",
+              text: "来自 GitHub Releases (a757675586/dual-ai)，下载自动核验 SHA-256 并同步插件与 hooks.json。",
+            }),
+          ]),
+          el("div", { class: "gw-token-row" }, [
+            el("button", {
+              class: "glass-btn" + (hasUpdate ? " primary" : ""),
+              type: "button",
+              disabled: busy,
+              text: state.busyAction === "update-engine" ? "升级中…" : t("updateApplyEngine"),
+              onClick: () => handleRunUpgrade("engine"),
+            }),
+            desktopAsset || isDesktop
+              ? el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: busy,
+                  text: state.busyAction === "update-desktop" ? "下载中…" : t("updateDownloadDesktop"),
+                  onClick: () => handleRunUpgrade("desktop"),
+                })
+              : null,
+          ]),
+        ]),
+      ])
+    );
+
+    if (info.release_notes) {
+      container.appendChild(
+        el("div", {
+          class: "notice-banner",
+          style: "margin-top:8px;white-space:pre-line;font-size:11.5px;line-height:1.5;",
+          text: info.release_notes,
+        })
+      );
+    }
+  }
+
+  function applyRuntime(rt) {
+    if (!rt || typeof rt !== "object") return;
+    if (rt.gateway && typeof rt.gateway === "object") {
+      state.runtime.gateway = { ...state.runtime.gateway, ...rt.gateway };
+      if (!state.busyAction && (rt.gateway.configured_port || rt.gateway.port)) {
+        state.runtimePortDraft = String(rt.gateway.configured_port || rt.gateway.port);
+      }
+    }
+    if (rt.sync && typeof rt.sync === "object") {
+      state.runtime.sync = { ...state.runtime.sync, ...rt.sync };
+    }
+    if (typeof rt.hooks_installed === "boolean") {
+      state.runtime.hooks_installed = rt.hooks_installed;
+    }
+    renderRouteCard();
+    if (state.view === "settings" && !state.providerForm) renderSettings();
+  }
+
   // ---- Data Application Helpers ----
   function applyStatusReport(st) {
     if (!st || typeof st !== "object") return;
@@ -2529,6 +3251,9 @@ export function mountDualAIGlassUI(bridge) {
       if (Array.isArray(snap.status.roster) && snap.status.roster.length) state.status.roster = snap.status.roster;
       if (typeof snap.status.provider_count === "number" && snap.status.provider_count > 0) state.status.provider_count = snap.status.provider_count;
       if (typeof snap.status.model_count === "number" && snap.status.model_count > 0) state.status.model_count = snap.status.model_count;
+    }
+    if (snap.runtime && typeof snap.runtime === "object") {
+      applyRuntime(snap.runtime);
     }
     if (typeof snap.autostart === "boolean") state.autostart = snap.autostart;
     if (metadataOnly) {
@@ -2661,6 +3386,7 @@ export function mountDualAIGlassUI(bridge) {
     state,
     applySnapshot,
     applyStatusReport,
+    applyRuntime,
     ingestLiveEvent(ev) {
       applyEvent(ev, { live: true });
       renderTopbar();

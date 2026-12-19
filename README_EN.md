@@ -1,7 +1,7 @@
 # Dual AI · SWARM
 
-> **Open-Source Multi-Model AI Orchestrator + Apple Liquid Glass Real-Time Routing Observatory**  
-> Unifies **Official CLIs / OAuth Subscriptions / HTTP API Relays / Local Ollama** with **live dynamic model discovery**, **complexity-adaptive reasoning effort**, **blind multi-family debates**, **4-stage Swarm pipelines**, **MCP App (SEP-1865)**, and a **cross-platform Tauri 2 desktop app**.
+> **Open-Source Multi-Model AI Orchestrator + Everyday Gemini Observatory + Tri-Protocol Local Proxy Gateway**  
+> Unifies **Official CLIs / OAuth Subscriptions / HTTP API Relays / Local Ollama** with **zero-token everyday Antigravity Gemini sync (`hooks.json`)**, a **Magpie-style loopback Tri-Protocol Proxy Gateway (OpenAI `/v1`, Gemini `/v1beta`, Anthropic `/v1/messages` on `127.0.0.1:17420`)**, **blind multi-family debates**, **4-stage Swarm pipelines**, **SHA-256 verified one-click upgrades**, and a **cross-platform Apple Liquid Glass UI**.
 
 [简体中文文档 → README.md](./README.md) · [Changelog](./CHANGELOG.md) · [Download Desktop Releases](https://github.com/a757675586/dual-ai/releases)
 
@@ -45,7 +45,7 @@ dual-ai install
 ```
 
 Safely backs up existing files (full rollback via `dual-ai uninstall`) and wires up:
-- **Antigravity**: installs `/dual-ai` skill + native MCP App side-pane plugin (`~/.gemini/config/plugins/dual-ai-swarm/`) with custom icon.
+- **Antigravity**: installs `/dual-ai` skill + native MCP App side-pane plugin (`~/.gemini/config/plugins/dual-ai-swarm/`) with custom icon and `hooks.json` for zero-token everyday chat sync.
 - **Codex CLI / Claude Code / Gemini CLI**: deploys `/dual-ai` skill shims.
 - **Cursor / Windsurf / Cline / Claude Desktop**: writes a ready-to-use MCP snippet to `~/.dual-ai/mcp-snippet.json`.
 
@@ -59,11 +59,15 @@ Safely backs up existing files (full rollback via `dual-ai uninstall`) and wires
 
 ## Key Capabilities
 
-1. **Unified Apple Liquid Glass UI Across All 3 Surfaces**
-   - Single-source zero-CDN build outputting self-contained bundles for Antigravity MCP App, Tauri 2 Desktop, and Local Web HUD.
-   - Adaptive light/dark glass theme (light default on desktop, auto-matching dark IDE side pane) with instant top-bar `Auto / Light / Dark` switch.
-   - Instant frame-1 linkage when `/dual-ai` starts via `dual_ai_emit_event` / `dual-ai emit`: animated 4-layer SVG cubic Bezier flows & luminous orbs, `#1` ranking rationale, automatic reroute visual feedback, inline reply inspection, and live `requests / reroutes / errors` counters.
-2. **Magpie-Style Provider & Auth Management**
+1. **Zero-Token Everyday Gemini Sync (`hooks.json`)**
+   - Uses official Antigravity plugin lifecycle hooks (`PreInvocation`, `PreToolUse`, `Stop`) so everyday Gemini 4 Neon / Carbon / Hydrogen and Claude conversations appear live on the Liquid Glass observatory without typing `/dual-ai` or spending extra tokens.
+   - Merges seamlessly with explicit `/dual-ai` runs inside the same turn (`chat → dual`) and redacts secrets from captured prompts.
+2. **Magpie-Style Tri-Protocol Local Proxy Gateway (`127.0.0.1:17420`)**
+   - Exposes loopback-only **OpenAI (`/v1`)**, **Google Gemini native (`/v1beta`)**, and **Anthropic (`/v1/messages`)** endpoints with native SSE streaming pass-through, cross-protocol translation, automatic `429/5xx` failover ("reroute"), optional local CLI subscription bridging (`agy` / `codex`), one-click copyable URLs, and optional OS-vault local access token auth.
+3. **Unified Apple Liquid Glass UI & SHA-256 Verified Online Upgrade**
+   - Single-source zero-CDN build for Antigravity MCP App, Tauri 2 Desktop, and Local Web HUD with `Chat / Gateway / Swarm` source badges & history filters.
+   - Built-in **Version & Online Upgrade** card and `dual-ai update` / `dual-ai upgrade` CLI verify GitHub Releases against `SHA256SUMS.txt` before upgrading the engine, syncing plugins/`hooks.json`, or saving desktop installers.
+4. **Magpie-Style Provider & Auth Management**
    - **Auto-Discovery**: detects local **Codex CLI**, **Antigravity CLI (`agy`)**, **Claude Code**, **Gemini CLI**, **Ollama**, and **LM Studio** without ever mutating `~/.codex/config.toml` and locking Google `useG1Credits=false`.
    - **14 Built-in Presets**: OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek, SiliconFlow, Kimi/Moonshot, Zhipu GLM, Qwen DashScope, Ollama, LM Studio, and custom OpenAI/Anthropic/Gemini relays.
    - **OS Vault Secret Storage**: stores API keys strictly via **Windows DPAPI / macOS Keychain / Linux `secret-tool`** (refuses plaintext fallback if OS vault is unavailable, never echoes keys back), alongside optional `Env` var mode and single-host-guarded smart `curl`/URL paste.
@@ -87,6 +91,9 @@ echo "Compare SQLite WAL vs Postgres" | dual-ai debate
 echo "Design & review rate limiting" | dual-ai swarm
 dual-ai provider discover --import-missing          # Scan & import local CLI/Ollama
 dual-ai hud                                         # Launch local Liquid Glass HUD
+dual-ai gateway status                              # Inspect 127.0.0.1:17420 tri-protocol gateway
+dual-ai update --check                              # Check GitHub Releases for new version
+dual-ai upgrade                                     # SHA-256 verified upgrade + plugin sync
 dual-ai uninstall                                   # Clean lossless rollback
 ```
 

@@ -35,6 +35,7 @@ DEFAULT_BINDINGS_DIR = DEFAULT_HOME / "bindings"
 DEFAULT_HISTORY_DIR = DEFAULT_HOME / "history"
 DEFAULT_HUD_STATE_PATH = DEFAULT_HOME / "hud.state.json"
 DEFAULT_HUD_PORT = 4299
+DEFAULT_GATEWAY_PORT = 17420
 
 
 def get_dual_ai_home() -> Path:
@@ -56,6 +57,14 @@ def get_history_dir() -> Path:
 
 def get_hud_state_path() -> Path:
     return get_dual_ai_home() / "hud.state.json"
+
+
+def get_gateway_state_path() -> Path:
+    return get_dual_ai_home() / "gateway.state.json"
+
+
+def get_hook_sessions_path() -> Path:
+    return get_dual_ai_home() / "events" / "hook_sessions.json"
 
 
 @contextmanager
@@ -174,6 +183,70 @@ def default_hud_config() -> dict[str, Any]:
     }
 
 
+def default_gateway_config() -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "host": "127.0.0.1",
+        "port": DEFAULT_GATEWAY_PORT,
+        "require_auth": False,
+        "allow_cli_bridge": True,
+        "auto_reroute": True,
+        "default_model": "",
+        "timeout_sec": 180,
+    }
+
+
+def default_sync_config() -> dict[str, Any]:
+    return {
+        "antigravity_hooks": True,
+        "gemini_cli_hooks": True,
+        "track_tools": True,
+        "redact_prompts": True,
+        "expand_desktop_on_chat": False,
+    }
+
+
+def _sanitize_gateway_config(raw: Any) -> dict[str, Any]:
+    gw = default_gateway_config()
+    if isinstance(raw, dict):
+        if "enabled" in raw:
+            gw["enabled"] = bool(raw["enabled"])
+        # Strict loopback invariant: reject non-loopback binds
+        host = str(raw.get("host") or "127.0.0.1").strip()
+        gw["host"] = host if host in ("127.0.0.1", "localhost") else "127.0.0.1"
+        if "port" in raw:
+            try:
+                port = int(raw["port"])
+                if 1024 <= port <= 65535:
+                    gw["port"] = port
+            except (TypeError, ValueError):
+                pass
+        if "require_auth" in raw:
+            gw["require_auth"] = bool(raw["require_auth"])
+        if "allow_cli_bridge" in raw:
+            gw["allow_cli_bridge"] = bool(raw["allow_cli_bridge"])
+        if "auto_reroute" in raw:
+            gw["auto_reroute"] = bool(raw["auto_reroute"])
+        if "default_model" in raw:
+            gw["default_model"] = str(raw["default_model"] or "").strip()[:120]
+        if "timeout_sec" in raw:
+            try:
+                t = int(raw["timeout_sec"])
+                gw["timeout_sec"] = max(15, min(600, t))
+            except (TypeError, ValueError):
+                pass
+    return gw
+
+
+def _sanitize_sync_config(raw: Any) -> dict[str, Any]:
+    sync = default_sync_config()
+    if isinstance(raw, dict):
+        for key in ("antigravity_hooks", "gemini_cli_hooks", "track_tools", "redact_prompts", "expand_desktop_on_chat"):
+            if key in raw:
+                sync[key] = bool(raw[key])
+    return sync
+
+
 def auto_detect_providers() -> list[ProviderConfig]:
     """Zero-config auto-detection of locally installed CLIs, relays, and API keys."""
     providers: list[ProviderConfig] = []
@@ -279,6 +352,8 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
     """Load ~/.dual-ai/config.json safely, distinguishing missing, explicit-empty, and corrupted configs."""
     path = config_path or get_config_path()
     hud = default_hud_config()
+    gateway = default_gateway_config()
+    sync = default_sync_config()
     if path.is_file():
         try:
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -289,6 +364,8 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
                 "default_leader": "cli",
                 "allow_paid_fallback": False,
                 "hud": hud,
+                "gateway": gateway,
+                "sync": sync,
                 "providers": auto_detect_providers(),
                 "dismissed_providers": [],
                 "source": "corrupted",
@@ -297,6 +374,8 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
             }
         if isinstance(raw, dict):
             hud.update({k: v for k, v in (raw.get("hud") or {}).items() if k in hud})
+            gateway = _sanitize_gateway_config(raw.get("gateway"))
+            sync = _sanitize_sync_config(raw.get("sync"))
             has_providers_key = "providers" in raw and isinstance(raw.get("providers"), list)
             raw_providers = raw.get("providers")
             if has_providers_key:
@@ -319,6 +398,8 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
                 "default_leader": str(raw.get("default_leader") or "cli"),
                 "allow_paid_fallback": bool(raw.get("allow_paid_fallback", False)),
                 "hud": hud,
+                "gateway": gateway,
+                "sync": sync,
                 "providers": providers,
                 "dismissed_providers": dismissed,
                 "source": str(path),
@@ -331,6 +412,8 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
             "default_leader": "cli",
             "allow_paid_fallback": False,
             "hud": hud,
+            "gateway": gateway,
+            "sync": sync,
             "providers": auto_detect_providers(),
             "dismissed_providers": [],
             "source": "corrupted",
@@ -344,6 +427,8 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
         "default_leader": "cli",
         "allow_paid_fallback": False,
         "hud": hud,
+        "gateway": gateway,
+        "sync": sync,
         "providers": auto_detect_providers(),
         "dismissed_providers": [],
         "source": "auto_detected",
@@ -364,6 +449,8 @@ def save_config(cfg: dict[str, Any], config_path: Path | None = None, *, force: 
         "default_leader": str(cfg.get("default_leader") or "cli"),
         "allow_paid_fallback": bool(cfg.get("allow_paid_fallback", False)),
         "hud": cfg.get("hud") or default_hud_config(),
+        "gateway": _sanitize_gateway_config(cfg.get("gateway")),
+        "sync": _sanitize_sync_config(cfg.get("sync")),
         "dismissed_providers": list(dict.fromkeys(str(x) for x in (cfg.get("dismissed_providers") or []) if str(x).strip())),
         "providers": [
             p.to_dict() if isinstance(p, ProviderConfig) else dict(p)
@@ -375,6 +462,35 @@ def save_config(cfg: dict[str, Any], config_path: Path | None = None, *, force: 
     tmp_path.replace(path)
     cfg["revision"] = next_rev
     return path
+
+
+def update_runtime_config(
+    *,
+    gateway_patch: dict[str, Any] | None = None,
+    sync_patch: dict[str, Any] | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Transactionally merge gateway & sync preferences into config.json under cross-process lock."""
+    path = config_path or get_config_path()
+    lock_path = path.parent / "config.lock"
+    with cross_process_lock(lock_path):
+        cfg = load_config(path)
+        if cfg.get("corrupted"):
+            raise ValueError(str(cfg.get("config_error") or "配置文件已损坏，请先修复后再修改设置。"))
+        if isinstance(gateway_patch, dict):
+            merged_gw = dict(cfg.get("gateway") or default_gateway_config())
+            merged_gw.update(gateway_patch)
+            cfg["gateway"] = _sanitize_gateway_config(merged_gw)
+        if isinstance(sync_patch, dict):
+            merged_sync = dict(cfg.get("sync") or default_sync_config())
+            merged_sync.update(sync_patch)
+            cfg["sync"] = _sanitize_sync_config(merged_sync)
+        save_config(cfg, path)
+        return {
+            "gateway": dict(cfg["gateway"]),
+            "sync": dict(cfg["sync"]),
+            "revision": int(cfg.get("revision") or 0),
+        }
 
 
 def bind_http_provider(provider: ProviderConfig) -> str:
@@ -469,5 +585,7 @@ def build_config_from_preset(
         "default_leader": "cli",
         "allow_paid_fallback": False,
         "hud": hud,
+        "gateway": default_gateway_config(),
+        "sync": default_sync_config(),
         "providers": providers,
     }

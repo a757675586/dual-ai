@@ -28,6 +28,12 @@ from dual_ai.events import (
     read_current_run,
     read_live_events,
 )
+from dual_ai.gateway import (
+    apply_runtime_settings,
+    ensure_gateway_running,
+    get_gateway_runtime_status,
+    run_gateway_action,
+)
 from dual_ai.provider_store import (
     delete_provider,
     discover_local_providers,
@@ -45,6 +51,7 @@ from dual_ai.security import (
     redact_obj,
     redact_secrets,
 )
+from dual_ai.updater import check_for_updates, download_desktop_update, perform_engine_upgrade
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -71,6 +78,8 @@ class HudBroker:
         self._seen_keys: set[tuple[str, int]] = set()
         self._status_cache: dict[str, Any] | None = None
         self._status_ts: float = 0.0
+        self._runtime_cache: dict[str, Any] | None = None
+        self._runtime_ts: float = 0.0
 
     def subscribe(self) -> queue.Queue[dict[str, Any]]:
         q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=256)
@@ -145,9 +154,26 @@ class HudBroker:
         for ev in evs:
             self.publish(ev)
 
+    def get_runtime(self, *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if not force and self._runtime_cache is not None and (now - self._runtime_ts) < 4.0:
+                return self._runtime_cache
+        rt = get_gateway_runtime_status()
+        with self._lock:
+            self._runtime_cache = rt
+            self._runtime_ts = time.monotonic()
+        return rt
+
+    def invalidate_runtime(self) -> None:
+        with self._lock:
+            self._runtime_cache = None
+            self._runtime_ts = 0.0
+
     def snapshot(self) -> dict[str, Any]:
         self.sync_from_disk()
         history = list_run_history(limit=50)
+        runtime = self.get_runtime()
         with self._lock:
             return {
                 "active_run": read_current_run(),
@@ -155,6 +181,7 @@ class HudBroker:
                 "events": list(self._active_events),
                 "history": history[:30],
                 "metrics": compute_run_metrics(history),
+                "runtime": runtime,
             }
 
     def get_status(self, *, force: bool = False) -> dict[str, Any]:
@@ -310,6 +337,14 @@ def _make_handler(broker: HudBroker, html_template: str):
                 self._send_json(HTTPStatus.OK, redact_obj(list_presets()))
                 return
 
+            if path == "/api/runtime":
+                self._send_json(HTTPStatus.OK, redact_obj(broker.get_runtime(force=True)))
+                return
+
+            if path == "/api/update/check":
+                self._send_json(HTTPStatus.OK, redact_obj(check_for_updates()))
+                return
+
             if path == "/events":
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -404,6 +439,37 @@ def _make_handler(broker: HudBroker, html_template: str):
                 try:
                     res = discover_local_providers(import_missing=bool(body.get("import_missing", True)))
                     broker.invalidate_status()
+                    self._send_json(HTTPStatus.OK, redact_obj(res))
+                except (ValueError, SecurityError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/runtime/settings":
+                try:
+                    res = apply_runtime_settings(body)
+                    broker.invalidate_runtime()
+                    self._send_json(HTTPStatus.OK, redact_obj(res))
+                except (ValueError, SecurityError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/gateway/action":
+                try:
+                    act = str(body.get("action") or "status")
+                    res = run_gateway_action(act)
+                    broker.invalidate_runtime()
+                    payload = res if act in ("generate_token", "get_token") else redact_obj(res)
+                    self._send_json(HTTPStatus.OK, payload)
+                except (ValueError, SecurityError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/update/apply":
+                try:
+                    tgt = str(body.get("target") or "engine").strip().lower()
+                    res = download_desktop_update() if tgt == "desktop" else perform_engine_upgrade()
+                    broker.invalidate_status()
+                    broker.invalidate_runtime()
                     self._send_json(HTTPStatus.OK, redact_obj(res))
                 except (ValueError, SecurityError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
@@ -538,6 +604,12 @@ class HudServer:
         self._thread.start()
         self._watcher_thread = threading.Thread(target=self._disk_watch_loop, name="DualAIHudDiskWatch", daemon=True)
         self._watcher_thread.start()
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            threading.Thread(
+                target=lambda: ensure_gateway_running(force=False),
+                name="DualAIHudGatewayBootstrap",
+                daemon=True,
+            ).start()
         return self
 
     def stop(self) -> None:

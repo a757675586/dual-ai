@@ -1,7 +1,7 @@
 # Dual AI · SWARM
 
-> **开源多模型智能协作编排器 + Apple 液态玻璃实时路由观测台**  
-> 统一调度 **官方 CLI / 订阅账号 OAuth / 各类中转站 API / 本地 Ollama**，支持 **动态发现最新模型**、**任务复杂度自适应思考强度**、**盲评并行 Debate**、**四阶段 Swarm 流水线**、**标准 MCP Server（SEP-1865）** 与 **跨平台 Tauri 桌面端**。
+> **开源多模型智能协作编排器 + 日常 Gemini 实时观测台 + 三协议本地代理网关**  
+> 统一调度 **官方 CLI / 订阅账号 OAuth / 各类中转站 API / 本地 Ollama**，支持 **Antigravity 日常 Gemini 对话零 Token 自动上屏（`hooks.json`）**、**Magpie 风格三协议本地代理网关（OpenAI `/v1` + Gemini `/v1beta` + Anthropic `/v1/messages`，`127.0.0.1:17420`）**、**盲评并行 Debate**、**四阶段 Swarm 流水线**、**SHA-256 校验一键在线升级** 与 **跨平台 Apple 液态玻璃观测台**。
 
 [English Documentation → README_EN.md](./README_EN.md) · [更新日志 CHANGELOG.md](./CHANGELOG.md) · [下载跨平台客户端 Releases](https://github.com/a757675586/dual-ai/releases)
 
@@ -45,7 +45,7 @@ dual-ai install
 ```
 
 这条命令会安全备份原配置并自动安装到你本机已存在的 AI 工具（支持 `dual-ai uninstall` 无损回滚）：
-- **Antigravity**：安装 `/dual-ai` 技能与原生侧边栏 MCP App 插件（`~/.gemini/config/plugins/dual-ai-swarm/`，含自定义图标与实时面板）
+- **Antigravity**：安装 `/dual-ai` 技能与原生侧边栏 MCP App 插件（`~/.gemini/config/plugins/dual-ai-swarm/`，含自定义图标、实时面板与 `hooks.json` 日常对话自动同步）
 - **Codex CLI / Claude Code / Gemini CLI**：自动部署 `/dual-ai` 技能脚本
 - **Cursor / Windsurf / Cline / Claude Desktop**：在 `~/.dual-ai/mcp-snippet.json` 生成标准 MCP 配置片段
 
@@ -59,10 +59,16 @@ dual-ai install
 
 ## 核心特性
 
-1. **三端统一 Apple 液态玻璃观测台**
-   - **单源统一渲染**：Antigravity MCP 面板、Tauri 2 桌面端与本地 Web HUD 共享同一套 Apple Liquid Glass 视觉与交互（零外部 CDN 依赖），默认桌面浅色冰白玻璃、深色 IDE 侧栏自动匹配深色曜石玻璃，顶栏一键切换 `自动 / 浅色 / 深色`。
-   - **极简实时路由流**：空闲态清爽等待；一旦通过 `/dual-ai` 发起协作，立即在首帧通过 `dual_ai_emit_event` / `dual-ai emit` 点亮，实时呈现 **你的 Agent → Dual AI Swarm → 命中/并行模型**、**#1 排位理由**、**429/异常自动改道动画**、**点击展开模型完整回复** 以及底部真实累计统计（`请求 / 改道 / Agent 收到的错误`）。
-2. **Magpie 风格零痛感渠道与授权管理**
+1. **Antigravity 日常 Gemini 对话自动上屏（零 Token）**
+   - 通过 Antigravity 官方插件生命周期 `hooks.json`（`PreInvocation` / `PreToolUse` / `Stop`），平时不敲 `/dual-ai`、直接使用 **Gemini 4 Neon / Carbon / Hydrogen** 或 **Claude** 聊天，也会自动实时点亮右侧液态玻璃观测台与桌面悬浮窗。
+   - 自动聚合代码编辑、命令验证、联网检索等简洁阶段，不刷屏；同一回合内若触发 `/dual-ai`，自动无缝合并到同一条时间线（`chat → dual`），并全程强制脱敏提示词中的敏感信息。
+2. **Magpie 风格三协议本地代理网关（`127.0.0.1:17420`）**
+   - 桌面端、Web HUD 与 Antigravity MCP 启动时自动在回环地址拉起本地网关，中枢节点直接展示实时 `127.0.0.1:17420` 在线状态，支持 **OpenAI (`/v1`)**、**Google Gemini 原生 (`/v1beta`)** 与 **Anthropic (`/v1/messages`)** 三协议直连与 SSE 流式透传。
+   - 支持 **跨协议互转**（如 OpenAI 客户端直连 Gemini 上游）、**429 / 5xx 自动改道重试**（实时点亮底部 `改道` 统计）、**本机 `agy`/`codex` CLI 订阅桥接**，以及设置页一键复制三协议地址、自定义端口与可选本地访问令牌鉴权。
+3. **三端统一 Apple 液态玻璃观测台与一键在线升级**
+   - **单源统一渲染**：Antigravity MCP 面板、Tauri 2 桌面端与本地 Web HUD 共享同一套 Apple Liquid Glass 视觉与交互（零外部 CDN 依赖），默认桌面浅色冰白玻璃、深色 IDE 侧栏自动匹配深色曜石玻璃，顶栏一键切换 `自动 / 浅色 / 深色`，历史列表支持 `日常 / 网关 / 协作` 徽标与分组筛选。
+   - **内置版本检查与一键升级**：设置页与 `dual-ai update` / `dual-ai upgrade` 支持自动检测 GitHub Releases 新版本、严格核验 `SHA256SUMS.txt` 后一键升级 Python 引擎并同步刷新插件与 `hooks.json`，并支持一键下载当前系统的新版桌面端安装包。
+4. **Magpie 风格零痛感渠道与授权管理**
    - **一键发现本机 CLI & 订阅**：自动识别并复用本机已登录的 **Codex CLI**（ChatGPT 订阅或已授权网关，绝不改动 `~/.codex/config.toml`）、**Antigravity CLI (`agy`)**（强制 `useG1Credits=false`）、**Claude Code (`claude`)**、**Gemini CLI (`gemini`)**、**Ollama** 与 **LM Studio**。
    - **14 套主流中转站/厂商预设**：OpenAI、Anthropic、Google Gemini、OpenRouter、DeepSeek、SiliconFlow、Kimi / Moonshot、智谱 GLM、通义千问 Qwen、Ollama 本地、LM Studio 以及自定义 OpenAI / Anthropic / Gemini 中转站。
    - **智能粘贴解析 + 系统密钥库加密**：支持粘贴单条 `curl` 命令或 `Base URL + Key` 自动解析协议（多域名/多密钥自动拒绝防凭据误投）；API Key 通过 **Windows DPAPI / macOS Keychain / Linux Secret Service** 加密保存，绝不明文落盘、绝不回显明文，同时兼容传统环境变量（Env）模式。
@@ -98,6 +104,16 @@ echo "设计并评审登录接口滑动窗口限流方案" | dual-ai swarm
 # 管理渠道与密钥库（JSON 经 stdin 传入，密钥不进命令行历史）
 dual-ai provider presets
 dual-ai provider discover --import-missing
+
+# 三协议本地代理网关管理（OpenAI /v1 · Gemini /v1beta · Anthropic /v1/messages）
+dual-ai gateway status
+dual-ai gateway start
+dual-ai gateway stop
+
+# 在线检查更新与一键安全升级（自动核验 SHA-256 并同步插件/hooks.json）
+dual-ai update --check
+dual-ai upgrade
+dual-ai upgrade --download-desktop
 dual-ai provider list
 
 # 启动本地 Web HUD 观测台 / 卸载并无损回滚宿主配置
