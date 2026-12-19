@@ -211,9 +211,24 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
                     .to_string()
             });
         let last_type = last.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let active_run_id = read_current_pointer().map(|(_, id)| id).unwrap_or_default();
+        let last_ts = last
+            .get("ts")
+            .and_then(|v| v.as_f64())
+            .or_else(|| first.get("ts").and_then(|v| v.as_f64()))
+            .unwrap_or(0.0);
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let is_stale_orphan = last_type != "run.completed"
+            && last_type != "run.error"
+            && ((!active_run_id.is_empty() && run_id != active_run_id)
+                || (last_ts > 0.0 && (now_sec - last_ts) > 300.0));
         let status = match last_type {
             "run.error" => "error",
             "run.completed" => "completed",
+            _ if is_stale_orphan => "completed",
             _ => "running",
         };
         let mode_str = payload.and_then(|p| p.get("mode")).and_then(|v| v.as_str()).unwrap_or("consult");

@@ -41,20 +41,20 @@ _EFFORT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:\blow\b|-low\b)", re.IGNORECASE), "low"),
 )
 
-_TOOL_STAGE_MAP: dict[str, tuple[str, str]] = {
-    "edit_file": ("代码编辑", "verify"),
-    "write_file": ("写入文件", "verify"),
-    "replace_file_content": ("代码编辑", "verify"),
-    "multi_replace_file_content": ("批量编辑", "verify"),
-    "run_command": ("命令验证", "verify"),
-    "search_web": ("联网检索", "route"),
-    "read_url_content": ("网页调研", "route"),
-    "invoke_subagent": ("子代理协同", "route"),
-    "call_mcp_tool": ("MCP 工具调用", "route"),
-    "read_file": ("阅读代码", "plan"),
-    "view_file": ("阅读代码", "plan"),
-    "grep_search": ("代码检索", "plan"),
-    "find_by_name": ("文件定位", "plan"),
+_TOOL_STAGE_MAP: dict[str, tuple[str, str, str]] = {
+    "edit_file": ("edit", "代码编辑", "verify"),
+    "write_file": ("write", "写入文件", "verify"),
+    "replace_file_content": ("edit", "代码编辑", "verify"),
+    "multi_replace_file_content": ("edit", "批量编辑", "verify"),
+    "run_command": ("command", "命令执行", "verify"),
+    "search_web": ("search", "联网检索", "route"),
+    "read_url_content": ("web", "网页调研", "route"),
+    "invoke_subagent": ("subagent", "子代理协同", "route"),
+    "call_mcp_tool": ("mcp", "工具调用", "route"),
+    "read_file": ("read", "阅读代码", "plan"),
+    "view_file": ("read", "阅读代码", "plan"),
+    "grep_search": ("grep", "代码检索", "plan"),
+    "find_by_name": ("find", "文件定位", "plan"),
 }
 
 
@@ -283,6 +283,36 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
 
             # Start a fresh run on invocationNum == 0 (new user turn) or when no open run exists
             if inv_num == 0 or not is_fresh_open:
+                # Auto-close any prior unclosed turn for this conversation so no ghost "running" entries remain
+                if existing is not None and not bool(existing.get("closed")):
+                    prev_id = str(existing.get("run_id") or "")
+                    if prev_id and has_run_history(prev_id) and not _is_run_closed_on_disk(prev_id):
+                        prev_dur = max(1, int((now - float(existing.get("started_ts") or now)) * 1000))
+                        prev_bus = RunEventBus(
+                            prev_id,
+                            hud_config=hud_cfg,
+                            persist_history=True,
+                            emit_hud=False,
+                            wake_hud=False,
+                            attach_existing=True,
+                        )
+                        prev_model = str(existing.get("model") or model_info["display_model"])
+                        prev_bus.emit(
+                            "worker.completed",
+                            phase="verify",
+                            node=str(existing.get("node") or model_info["node"]),
+                            model=prev_model,
+                            summary="回合已结束",
+                            payload={"duration_ms": prev_dur, "i18n": {"key": "chat.done", "model": prev_model}},
+                        )
+                        prev_bus.emit(
+                            "run.completed",
+                            phase="verify",
+                            node="hub",
+                            model=prev_model,
+                            summary="回合已结束",
+                            payload={"i18n": {"key": "chat.done", "model": prev_model}},
+                        )
                 prefix = "dual" if is_dual else "chat"
                 run_id = sanitize_run_id(f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}")
                 mode_val = "swarm" if is_dual else "chat"
@@ -310,9 +340,9 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     model=model_info["display_model"],
                     effort=model_info["effort"],
                     summary=(
-                        f"启动多模型协作（主机：{model_info['display_model']}）"
+                        f"已启动多模型协作 · {model_info['display_model']}"
                         if is_dual
-                        else f"{model_info['display_model']} 正在处理对话"
+                        else f"已接入日常对话 · {model_info['display_model']}"
                     ),
                     payload={
                         "mode": mode_val,
@@ -324,6 +354,10 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                         "conversation_id": conv_id[:48],
                         "workspace": ws_name,
                         "workflow": "antigravity_hook" if host == "antigravity" else "gemini_cli_hook",
+                        "i18n": {
+                            "key": "chat.started_dual" if is_dual else "chat.started",
+                            "model": model_info["display_model"],
+                        },
                     },
                 )
                 bus.emit(
@@ -332,15 +366,20 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     node=model_info["node"],
                     model=model_info["display_model"],
                     effort=model_info["effort"],
-                    summary=f"{model_info['display_model']} 正在思考并组织回复...",
+                    summary="正在思考与组织回复…",
                     payload={
                         "provider_id": host,
                         "provider_label": model_info["provider_label"],
                         "reason": (
-                            "Antigravity 主控对话模型"
+                            f"{model_info['provider_label']} · 主控模型"
                             if is_dual
-                            else ("Antigravity 当前对话模型（零 Token 自动同步）" if host == "antigravity" else "Gemini CLI 对话模型")
+                            else f"{model_info['provider_label']} · 日常对话同步"
                         ),
+                        "i18n": {"key": "chat.thinking"},
+                        "reason_i18n": {
+                            "key": "chat.reason_dual" if is_dual else "chat.reason_live",
+                            "host": model_info["provider_label"],
+                        },
                     },
                 )
                 sessions[conv_id] = {
@@ -384,11 +423,13 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                         node=model_info["node"],
                         model=model_info["display_model"],
                         effort=model_info["effort"],
-                        summary=f"当前模型已解析为 {model_info['display_model']}",
+                        summary=f"模型已解析为 {model_info['display_model']}",
                         payload={
                             "provider_id": host,
                             "provider_label": model_info["provider_label"],
-                            "reason": "Antigravity 路由解析结果",
+                            "reason": f"{model_info['provider_label']} · 日常对话同步",
+                            "i18n": {"key": "chat.resolved", "model": model_info["display_model"]},
+                            "reason_i18n": {"key": "chat.reason_live", "host": model_info["provider_label"]},
                         },
                     )
                 sessions[conv_id] = existing
@@ -425,7 +466,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 _save_sessions_unlocked(sessions_path, sessions)
                 return response
 
-            stage_label, phase_name = _TOOL_STAGE_MAP.get(tool_name, ("工具执行", "route"))
+            stage_key, stage_label, phase_name = _TOOL_STAGE_MAP.get(tool_name, ("tool", "工具执行", "route"))
             tool_count = int(existing.get("tool_count") or 0) + 1
             existing["tool_count"] = tool_count
             last_stage = str(existing.get("last_stage") or "")
@@ -446,7 +487,12 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     node=str(existing.get("node") or model_info["node"]),
                     model=str(existing.get("model") or model_info["display_model"]),
                     effort=str(existing.get("effort") or model_info["effort"]),
-                    summary=f"{existing.get('model') or model_info['display_model']} · {stage_label}（第 {tool_count} 步）",
+                    summary=f"{stage_label} · 第 {tool_count} 步",
+                    payload={
+                        "stage_key": stage_key,
+                        "step_num": tool_count,
+                        "i18n": {"key": "chat.tool", "stage": stage_key, "count": tool_count},
+                    },
                 )
             sessions[conv_id] = existing
             _save_sessions_unlocked(sessions_path, sessions)
@@ -487,7 +533,8 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 attach_existing=True,
             )
             if err_text or term_reason == "ERROR":
-                msg = f"{disp_model} 执行中断：{err_text[:140]}" if err_text else f"{disp_model} 执行异常结束"
+                msg = f"执行中断：{err_text[:140]}" if err_text else "执行异常结束"
+                err_i18n = {"key": "chat.error", "detail": err_text[:140]}
                 bus.emit(
                     "worker.failed",
                     phase="verify",
@@ -495,7 +542,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     model=disp_model,
                     effort=effort,
                     summary=msg,
-                    payload={"duration_ms": duration_ms, "error_tag": term_reason or "ERROR"},
+                    payload={"duration_ms": duration_ms, "error_tag": term_reason or "ERROR", "i18n": err_i18n},
                 )
                 bus.emit(
                     "run.error",
@@ -503,14 +550,18 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     node="hub",
                     model=disp_model,
                     summary=msg,
+                    payload={"i18n": err_i18n},
                 )
             else:
                 if term_reason == "USER_CANCELED":
-                    done_msg = f"{disp_model} 对话已取消"
+                    done_msg = "对话已取消"
+                    done_i18n: dict[str, Any] = {"key": "chat.canceled", "model": disp_model}
                 elif tool_count > 0:
-                    done_msg = f"{disp_model} 已完成回复（含 {tool_count} 次工具调用）"
+                    done_msg = f"已完成回复（含 {tool_count} 次工具调用）"
+                    done_i18n = {"key": "chat.done_tools", "count": tool_count, "model": disp_model}
                 else:
-                    done_msg = f"{disp_model} 已完成回复"
+                    done_msg = "已完成回复"
+                    done_i18n = {"key": "chat.done", "model": disp_model}
                 bus.emit(
                     "worker.completed",
                     phase="verify",
@@ -518,7 +569,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     model=disp_model,
                     effort=effort,
                     summary=done_msg,
-                    payload={"duration_ms": duration_ms, "response": done_msg},
+                    payload={"duration_ms": duration_ms, "response": done_msg, "i18n": done_i18n},
                 )
                 bus.emit(
                     "run.completed",
@@ -526,6 +577,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     node="hub",
                     model=disp_model,
                     summary=done_msg,
+                    payload={"i18n": done_i18n},
                 )
         return response
 

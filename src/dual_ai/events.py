@@ -388,10 +388,17 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
             first = json.loads(first_line)
             last = json.loads(last_line)
             last_type = last.get("type")
+            cur_ptr = read_current_run() or {}
+            cur_run_id = str(cur_ptr.get("run_id") or "")
+            item_run_id = str(first.get("run_id") or path.stem)
+            last_ts = float(last.get("ts") or first.get("ts") or 0.0)
+            is_stale_orphan = last_type not in ("run.completed", "run.error") and (
+                (cur_run_id and item_run_id != cur_run_id) or (last_ts > 0 and (time.time() - last_ts) > 300.0)
+            )
             status = (
                 "error"
                 if last_type == "run.error"
-                else ("completed" if last_type == "run.completed" else "running")
+                else ("completed" if (last_type == "run.completed" or is_stale_orphan) else "running")
             )
             first_payload = first.get("payload") or {}
             mode_val = str(first_payload.get("mode") or "consult")

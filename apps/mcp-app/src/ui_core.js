@@ -11,7 +11,7 @@ const PROTO_OPTIONS = [
   { key: "openai_resp", label: "Responses", kind: "openai_compat", wire_api: "responses" },
   { key: "anthropic", label: "Anthropic", kind: "anthropic_compat", wire_api: "messages" },
   { key: "gemini", label: "Gemini", kind: "gemini_api", wire_api: "generate_content" },
-  { key: "ollama", label: "Ollama 本地", kind: "openai_compat", wire_api: "chat_completions", isLocal: true },
+  { key: "ollama", labelZh: "Ollama 本地", labelEn: "Ollama Local", kind: "openai_compat", wire_api: "chat_completions", isLocal: true },
 ];
 
 const I18N = {
@@ -371,12 +371,17 @@ function fmtRelTime(ts) {
   return `${Math.floor(diff / 86400)}d`;
 }
 
-function parseSmartPaste(raw) {
+function parseSmartPaste(raw, lang = "zh-CN") {
+  const isEn = lang === "en-US";
   const text = String(raw || "").trim();
   if (!text) return null;
   // Reject multi-request curl pipelines to prevent credential/host mis-pairing
   if (/(?:^|\s)--next(?:\s|$)/i.test(text)) {
-    return { error: "检测到包含 --next 的多段 curl，为防凭据误配已拒绝自动解析，请手动填写。" };
+    return {
+      error: isEn
+        ? "Multi-request curl (--next) rejected to prevent credential mis-pairing. Please fill fields manually."
+        : "检测到包含 --next 的多段 curl，为防凭据误配已拒绝自动解析，请手动填写。",
+    };
   }
   const urlMatches = [...text.matchAll(/https?:\/\/[^\s"'\\`<>]+/gi)].map((m) => m[0]);
   const normalizedUrls = [];
@@ -385,7 +390,11 @@ function parseSmartPaste(raw) {
     try {
       const parsed = new URL(rawUrl);
       if (parsed.username || parsed.password) {
-        return { error: "检测到 URL 内嵌凭据，已拒绝解析，请改用安全密钥框填写。" };
+        return {
+          error: isEn
+            ? "Embedded credentials in URL rejected. Please use the secure API key input."
+            : "检测到 URL 内嵌凭据，已拒绝解析，请改用安全密钥框填写。",
+        };
       }
       const cleaned = rawUrl.replace(/\/+(chat\/completions|responses|messages|models).*$/i, "").replace(/\/+$/, "");
       if (!normalizedUrls.includes(cleaned)) normalizedUrls.push(cleaned);
@@ -395,7 +404,11 @@ function parseSmartPaste(raw) {
     }
   }
   if (hosts.size > 1 || normalizedUrls.length > 1) {
-    return { error: "检测到多个服务地址，为防密钥误投至错误域名已拒绝解析，请逐项手动粘贴。" };
+    return {
+      error: isEn
+        ? "Multiple endpoint hosts detected; rejected to prevent sending keys to the wrong host."
+        : "检测到多个服务地址，为防密钥误投至错误域名已拒绝解析，请逐项手动粘贴。",
+    };
   }
 
   const keySet = new Set();
@@ -412,7 +425,11 @@ function parseSmartPaste(raw) {
     }
   }
   if (keySet.size > 1) {
-    return { error: "检测到多个 API Key，为防凭据错配已拒绝自动填充，请手动录入目标密钥。" };
+    return {
+      error: isEn
+        ? "Multiple API keys detected; please paste only the target key manually."
+        : "检测到多个 API Key，为防凭据错配已拒绝自动填充，请手动录入目标密钥。",
+    };
   }
 
   const out = {};
@@ -568,6 +585,108 @@ export function mountDualAIGlassUI(bridge) {
   };
 
   const t = (key) => (I18N[state.lang] || I18N["zh-CN"])[key] || key;
+  const L = (zh, en) => (state.lang === "en-US" ? en : zh);
+
+  const STAGE_LABELS = {
+    edit: ["代码编辑", "Editing code"],
+    write: ["写入文件", "Writing file"],
+    command: ["命令执行", "Running command"],
+    search: ["联网检索", "Web search"],
+    web: ["网页调研", "Reading web page"],
+    subagent: ["子代理协同", "Subagent task"],
+    mcp: ["工具调用", "MCP tool call"],
+    read: ["阅读代码", "Reading code"],
+    grep: ["代码检索", "Searching codebase"],
+    find: ["文件定位", "Finding files"],
+    tool: ["工具执行", "Tool execution"],
+  };
+
+  function localizeLegacyText(raw, { stripModel = "" } = {}) {
+    let s = String(raw || "").trim();
+    if (!s) return "";
+    const isEn = state.lang === "en-US";
+    if (stripModel && s.startsWith(stripModel)) {
+      const rest = s.slice(stripModel.length).replace(/^[\s·\-—:：]+/, "").trim();
+      if (rest) s = rest;
+    }
+    if (!isEn) {
+      if (s.includes("当前对话模型（零 Token 自动同步）")) return "Antigravity · 日常对话同步";
+      return s;
+    }
+    if (s.includes("当前对话模型（零 Token 自动同步）") || s === "Antigravity · 日常对话同步") {
+      return "Antigravity · Live chat sync";
+    }
+    if (s === "Antigravity 主控对话模型" || s === "Antigravity · 主控模型") return "Antigravity · Lead model";
+    if (s === "Gemini CLI 对话模型" || s === "Gemini CLI · 日常对话同步") return "Gemini CLI · Live chat sync";
+    if (s === "Antigravity 路由解析结果") return "Resolved by Antigravity router";
+    if (s === "正在处理对话") return "Session started";
+    const mStart = s.match(/^(.+?)\s*正在处理对话$/);
+    if (mStart) return `Started live session · ${mStart[1]}`;
+    const mStart2 = s.match(/^已接入日常对话\s*·\s*(.+)$/);
+    if (mStart2) return `Live chat · ${mStart2[1]}`;
+    const mDual = s.match(/^(?:已)?启动多模型协作[（(]?.*?[：:·]\s*(.+?)[）)]?$/);
+    if (mDual) return `Multi-model session · ${mDual[1]}`;
+    if (s.includes("正在思考并组织回复") || s.includes("正在思考与组织回复") || s === "正在推理回应…") {
+      return "Thinking & drafting reply…";
+    }
+    const mTool = s.match(/(?:^|·\s*)(代码编辑|批量编辑|写入文件|命令验证|命令执行|联网检索|网页调研|子代理协同|MCP 工具调用|工具调用|阅读代码|代码检索|文件定位|工具执行)\s*[（(·]\s*第\s*(\d+)\s*步[）)]?/);
+    if (mTool) {
+      const mapEn = {
+        代码编辑: "Editing code",
+        批量编辑: "Batch editing",
+        写入文件: "Writing file",
+        命令验证: "Running command",
+        命令执行: "Running command",
+        联网检索: "Web search",
+        网页调研: "Reading web page",
+        子代理协同: "Subagent task",
+        "MCP 工具调用": "MCP tool call",
+        工具调用: "MCP tool call",
+        阅读代码: "Reading code",
+        代码检索: "Searching codebase",
+        文件定位: "Finding files",
+        工具执行: "Tool execution",
+      };
+      return `${mapEn[mTool[1]] || "Tool step"} · step ${mTool[2]}`;
+    }
+    const mDoneTools = s.match(/已完成回复[（(]含\s*(\d+)\s*次工具调用[）)]/);
+    if (mDoneTools) return `Reply completed (${mDoneTools[1]} tool steps)`;
+    if (s.includes("已完成回复") || s === "回合已结束" || s === "已返回回应") return "Reply completed";
+    if (s.includes("对话已取消")) return "Session canceled";
+    if (s.includes("执行中断") || s.includes("执行异常结束")) return "Execution interrupted";
+    if (s === "调用失败，准备改道" || s === "节点失败，已改道下一候选") return "Attempt failed, rerouting…";
+    if (s === "#1 首选") return "#1 Primary";
+    const mAlt = s.match(/^候补\s*#(\d+)$/);
+    if (mAlt) return `Fallback #${mAlt[1]}`;
+    return s;
+  }
+
+  function localizeI18nObj(i18nObj, fallbackText, { stripModel = "" } = {}) {
+    if (i18nObj && typeof i18nObj === "object" && i18nObj.key) {
+      const k = String(i18nObj.key);
+      const model = String(i18nObj.model || "");
+      const host = String(i18nObj.host || "Antigravity");
+      const cnt = Number(i18nObj.count || 0);
+      if (k === "chat.started") return L(`已接入日常对话 · ${model}`, `Live session · ${model}`);
+      if (k === "chat.started_dual") return L(`已启动多模型协作 · ${model}`, `Multi-model session · ${model}`);
+      if (k === "chat.thinking") return L("正在思考与组织回复…", "Thinking & drafting reply…");
+      if (k === "chat.resolved") return L(`模型已解析为 ${model}`, `Resolved model: ${model}`);
+      if (k === "chat.reason_live") return L(`${host} · 日常对话同步`, `${host} · Live chat sync`);
+      if (k === "chat.reason_dual") return L(`${host} · 主控模型`, `${host} · Lead model`);
+      if (k === "chat.tool") {
+        const pair = STAGE_LABELS[String(i18nObj.stage || "tool")] || STAGE_LABELS.tool;
+        return L(`${pair[0]} · 第 ${cnt} 步`, `${pair[1]} · step ${cnt}`);
+      }
+      if (k === "chat.done_tools") return L(`已完成回复（${cnt} 次工具步骤）`, `Reply completed (${cnt} tool steps)`);
+      if (k === "chat.done") return L("已完成回复", "Reply completed");
+      if (k === "chat.canceled") return L("对话已取消", "Session canceled");
+      if (k === "chat.error") {
+        const detail = String(i18nObj.detail || "");
+        return detail ? L(`执行中断：${detail}`, `Interrupted: ${detail}`) : L("执行异常结束", "Execution failed");
+      }
+    }
+    return localizeLegacyText(fallbackText, { stripModel });
+  }
 
   // Theme resolution: auto follows host IDE (for MCP) or crisp Apple Light (for Desktop)
   function resolveTheme() {
@@ -613,7 +732,7 @@ export function mountDualAIGlassUI(bridge) {
 
   // Mini Glass Capsule (Tauri Collapsed Mode)
   const capsuleDot = el("span", { class: "rt-livedot" });
-  const capsuleTitle = el("span", { class: "capsule-title", text: "Dual AI · 等待请求" });
+  const capsuleTitle = el("span", { class: "capsule-title", text: "Dual AI" });
   const capsuleMeta = el("span", { class: "capsule-meta tabular", text: "" });
   const capsuleBar = el(
     "div",
@@ -631,7 +750,6 @@ export function mountDualAIGlassUI(bridge) {
   // Top Bar
   const topTitle = el("span", {
     class: "topbar-title",
-    title: "回到路由视图",
     onClick: () => {
       if (state.view === "settings") toggleSettings(false);
     },
@@ -646,7 +764,6 @@ export function mountDualAIGlassUI(bridge) {
   const themeBtn = el("button", {
     class: "glass-btn",
     type: "button",
-    title: "切换液态玻璃主题",
     onClick: () => {
       const order = ["auto", "light", "dark"];
       const next = order[(order.indexOf(state.themePref) + 1) % order.length];
@@ -664,7 +781,6 @@ export function mountDualAIGlassUI(bridge) {
     {
       class: "glass-btn icon-only",
       type: "button",
-      title: "置顶窗口",
       onClick: async () => {
         if (!bridge.setPinned) return;
         state.pinned = !state.pinned;
@@ -679,7 +795,6 @@ export function mountDualAIGlassUI(bridge) {
     {
       class: "glass-btn icon-only",
       type: "button",
-      title: "切换显示器",
       onClick: () => bridge.moveToNextMonitor && bridge.moveToNextMonitor(),
     },
     [createIconSvg("swap")]
@@ -689,7 +804,6 @@ export function mountDualAIGlassUI(bridge) {
     {
       class: "glass-btn icon-only",
       type: "button",
-      title: "折叠为迷你玻璃胶囊",
       onClick: () => bridge.collapseToPill && bridge.collapseToPill(),
     },
     [createIconSvg("pill")]
@@ -699,7 +813,6 @@ export function mountDualAIGlassUI(bridge) {
     {
       class: "glass-btn icon-only",
       type: "button",
-      title: "隐藏到托盘",
       onClick: () => bridge.hideToTray && bridge.hideToTray(),
     },
     [createIconSvg("close")]
@@ -727,10 +840,11 @@ export function mountDualAIGlassUI(bridge) {
 
   // Desktop Missing-CLI Onboarding Banner (only shown if standalone .exe runs without dual-ai CLI)
   const CLI_INSTALL_CMD = "pip install git+https://github.com/a757675586/dual-ai.git && dual-ai install";
+  const cliGuideTitle = el("span", { class: "cli-guide-title" });
+  const cliGuideSub = el("div", { class: "cli-guide-sub" });
   const cliGuideCopyBtn = el("button", {
     class: "glass-btn primary",
     type: "button",
-    text: "复制安装命令",
     onClick: async () => {
       let copied = false;
       try {
@@ -752,21 +866,20 @@ export function mountDualAIGlassUI(bridge) {
         } catch {}
       }
       state.cliCopied = true;
-      cliGuideCopyBtn.textContent = copied ? "已复制 ✓" : "请手动复制下方命令";
+      cliGuideCopyBtn.textContent = copied ? t("copiedBtn") : L("请手动复制下方命令", "Please copy the command below");
       setTimeout(() => {
         state.cliCopied = false;
-        cliGuideCopyBtn.textContent = "复制安装命令";
+        cliGuideCopyBtn.textContent = L("复制安装命令", "Copy Install Command");
       }, 2200);
     },
   });
   const cliGuideRetryBtn = el("button", {
     class: "glass-btn",
     type: "button",
-    text: "重新检测",
     onClick: async () => {
       if (!bridge.checkCliReady) return;
       cliGuideRetryBtn.disabled = true;
-      cliGuideRetryBtn.textContent = "检测中…";
+      cliGuideRetryBtn.textContent = L("检测中…", "Checking…");
       try {
         const res = await bridge.checkCliReady();
         state.cliMissing = !(res && res.installed);
@@ -777,19 +890,16 @@ export function mountDualAIGlassUI(bridge) {
         }
       } finally {
         cliGuideRetryBtn.disabled = false;
-        cliGuideRetryBtn.textContent = "重新检测";
+        cliGuideRetryBtn.textContent = L("重新检测", "Re-check");
       }
     },
   });
   const cliGuideCard = el("div", { class: "cli-guide-card" }, [
     el("div", { class: "cli-guide-head" }, [
-      el("span", { class: "cli-guide-title", text: "尚未检测到本机 dual-ai CLI 引擎" }),
+      cliGuideTitle,
       el("div", { class: "action-row" }, [cliGuideCopyBtn, cliGuideRetryBtn]),
     ]),
-    el("div", {
-      class: "cli-guide-sub",
-      text: "桌面端负责实时可视化；在终端运行下方命令安装零依赖 Python 引擎并挂载 IDE 插件，完成后点击「重新检测」即可开始使用：",
-    }),
+    cliGuideSub,
     el("code", { class: "cli-guide-cmd", text: CLI_INSTALL_CMD }),
   ]);
   root.appendChild(cliGuideCard);
@@ -855,7 +965,7 @@ export function mountDualAIGlassUI(bridge) {
     class: "rt-hub-addr tabular",
     onClick: () => {
       if (state.runtime && state.runtime.gateway && state.runtime.gateway.running) {
-        toggleSettings(true);
+        toggleSettings(true, { scrollToGateway: true });
       }
     },
   });
@@ -1260,6 +1370,7 @@ export function mountDualAIGlassUI(bridge) {
         kind: "route",
         who: state.leader.toUpperCase(),
         text: ev.summary || state.brief,
+        i18n: p.i18n || null,
         meta: fmtDuration(ev.elapsed_sec || 0),
         files: ev.files || [],
         response: "",
@@ -1292,15 +1403,18 @@ export function mountDualAIGlassUI(bridge) {
             providerLabel: c.provider_label || c.provider_id || "",
             effort: c.effort || "",
             reason: c.reason || (idx === 0 ? "#1 首选" : `候补 #${idx + 1}`),
-            state: idx === 0 ? "standby" : "standby",
+            reasonI18n: c.reason_i18n || null,
+            state: "standby",
           });
         });
         const top = cands[0];
         state.steps.push({
           id: `s-${seq}`,
           kind: "route",
+          whoKey: "rankReason",
           who: t("rankReason"),
           text: `${top.provider_label || top.alias || top.provider_id} (${top.model || ""}${top.effort ? ` · ${top.effort}` : ""}) — ${top.reason || ev.summary || ""}`,
+          i18n: p.i18n || null,
           meta: fmtDuration(ev.elapsed_sec || 0),
           files: ev.files || [],
           response: "",
@@ -1311,6 +1425,7 @@ export function mountDualAIGlassUI(bridge) {
           kind: "route",
           who: "ROUTER",
           text: ev.summary,
+          i18n: p.i18n || null,
           meta: fmtDuration(ev.elapsed_sec || 0),
           files: ev.files || [],
           response: "",
@@ -1320,11 +1435,14 @@ export function mountDualAIGlassUI(bridge) {
     } else if (ev.type === "phase.changed") {
       state.running = true;
       if (ev.summary) {
+        const isToolStep = Boolean(p.stage_key || (p.i18n && p.i18n.key === "chat.tool") || /第\s*\d+\s*步/.test(String(ev.summary)));
         state.steps.push({
           id: `s-${seq}`,
           kind: "route",
-          who: String(ev.phase || "PHASE").toUpperCase(),
+          who: isToolStep ? "TOOL" : String(ev.phase || "PHASE").toUpperCase(),
           text: ev.summary,
+          i18n: p.i18n || null,
+          stripModel: String(ev.model || ""),
           meta: fmtDuration(ev.elapsed_sec || 0),
           files: ev.files || [],
           response: "",
@@ -1333,23 +1451,31 @@ export function mountDualAIGlassUI(bridge) {
     } else if (ev.type === "worker.started") {
       state.running = true;
       const dec = p.decision || {};
+      const modelVal = ev.model || dec.model || "";
+      const effVal = ev.effort || dec.effort || "";
       const acct = upsertAcct(ev.node, {
         alias: ev.node,
-        model: ev.model || dec.model || "",
+        model: modelVal,
         providerLabel: p.provider_label || "",
-        effort: ev.effort || dec.effort || "",
+        effort: effVal,
         reason: p.reason || dec.reason || ev.summary || "",
+        reasonI18n: p.reason_i18n || null,
         state: "active",
         summary: ev.summary || "",
+        summaryI18n: p.i18n || null,
         errorTag: "",
         hit: false,
       });
+      const whoLabel = acct ? acct.displayName : ev.node;
+      const metaParts = [modelVal && modelVal !== whoLabel ? modelVal : "", effVal].filter(Boolean);
       state.steps.push({
         id: `s-${seq}`,
         kind: "wait",
-        who: acct ? acct.displayName : ev.node,
-        text: ev.summary || dec.reason || "正在推理回应…",
-        meta: [ev.model || dec.model, ev.effort || dec.effort].filter(Boolean).join(" · "),
+        who: whoLabel,
+        text: ev.summary || dec.reason || "",
+        i18n: p.i18n || (!ev.summary && !dec.reason ? { key: "chat.thinking" } : null),
+        stripModel: whoLabel,
+        meta: metaParts.join(" · "),
         files: ev.files || [],
         response: "",
         acctKey: ev.node,
@@ -1372,19 +1498,22 @@ export function mountDualAIGlassUI(bridge) {
         state: "done",
         durationMs: dur,
         summary: ev.summary || "",
+        summaryI18n: p.i18n || null,
         response: resp,
         errorTag: "",
       });
-      // Replace pending wait step for same node if present, else append
+      const whoLabel = acct ? acct.displayName : ev.node;
       const waitIdx = [...state.steps].reverse().findIndex((s) => s.kind === "wait" && s.acctKey === ev.node);
       const stepObj = {
         id: `s-${seq}`,
         kind: "ok",
-        who: acct ? acct.displayName : ev.node,
-        text: ev.summary || "已返回回应",
+        who: whoLabel,
+        text: ev.summary || "",
+        i18n: p.i18n || (!ev.summary ? { key: "chat.done" } : null),
+        stripModel: whoLabel,
         meta: [fmtMs(dur), ev.effort || dec.effort].filter(Boolean).join(" · ") || fmtDuration(ev.elapsed_sec || 0),
         files: ev.files || [],
-        response: resp,
+        response: resp === ev.summary ? "" : resp,
         acctKey: ev.node,
       };
       if (waitIdx !== -1) {
@@ -1404,8 +1533,9 @@ export function mountDualAIGlassUI(bridge) {
         alias: ev.node,
         model: ev.model || "",
         state: "error",
-        summary: ev.summary || "调用失败，准备改道",
-        errorTag: String(p.error_tag || "改道"),
+        summary: ev.summary || "",
+        summaryI18n: p.i18n || null,
+        errorTag: String(p.error_tag || ""),
         hit: live,
       });
       state.steps.push({
@@ -1413,6 +1543,7 @@ export function mountDualAIGlassUI(bridge) {
         kind: "bad",
         who: acct ? acct.displayName : ev.node,
         text: ev.summary || "节点失败，已改道下一候选",
+        i18n: p.i18n || null,
         meta: fmtDuration(ev.elapsed_sec || 0),
         files: ev.files || [],
         response: "",
@@ -1435,7 +1566,8 @@ export function mountDualAIGlassUI(bridge) {
         id: `s-${seq}`,
         kind: "ok",
         who: "Dual AI",
-        text: ev.summary || t("titleDone"),
+        text: ev.summary || "",
+        i18n: p.i18n || (!ev.summary ? { key: "chat.done" } : null),
         meta: fmtDuration(ev.elapsed_sec || 0),
         files: ev.files || [],
         response: "",
@@ -1450,7 +1582,8 @@ export function mountDualAIGlassUI(bridge) {
         id: `s-${seq}`,
         kind: "bad",
         who: "Dual AI",
-        text: ev.summary || t("titleError"),
+        text: ev.summary || "",
+        i18n: p.i18n || null,
         meta: fmtDuration(ev.elapsed_sec || 0),
         files: ev.files || [],
         response: "",
@@ -1464,6 +1597,19 @@ export function mountDualAIGlassUI(bridge) {
   // ---- Renderers ----
   function renderTopbar() {
     topTitle.textContent = t("route");
+    topTitle.title = L("回到路由视图", "Back to Routing");
+    themeBtn.title = L("切换液态玻璃主题", "Toggle Liquid Glass theme");
+    pinBtn.title = L("置顶窗口", "Always on top");
+    nextScreenBtn.title = L("切换显示器", "Move to next monitor");
+    pillBtn.title = L("折叠为迷你玻璃胶囊", "Collapse to mini glass capsule");
+    hideBtn.title = L("隐藏到托盘", "Hide to tray");
+    cliGuideTitle.textContent = L("尚未检测到本机 dual-ai CLI 引擎", "Local dual-ai CLI engine not detected");
+    cliGuideSub.textContent = L(
+      "桌面端负责实时可视化；在终端运行下方命令安装零依赖 Python 引擎并挂载 IDE 插件，完成后点击「重新检测」即可开始使用：",
+      "The desktop app visualizes live routing. Run the command below in a terminal to install the zero-dependency Python engine & IDE plugin, then click Re-check:"
+    );
+    if (!state.cliCopied) cliGuideCopyBtn.textContent = L("复制安装命令", "Copy Install Command");
+    if (!cliGuideRetryBtn.disabled) cliGuideRetryBtn.textContent = L("重新检测", "Re-check");
     const isErr = !state.running && state.events.some((e) => e.type === "run.error");
     liveDot.className =
       "rt-livedot" +
@@ -1480,7 +1626,9 @@ export function mountDualAIGlassUI(bridge) {
         : state.running
           ? t("liveRunningSub")
           : t("liveSub");
-    returnLiveBtn.textContent = state.pendingLiveNotice ? `● ${t("backToLive")} (新请求)` : `‹ ${t("backToLive")}`;
+    returnLiveBtn.textContent = state.pendingLiveNotice
+      ? `● ${t("backToLive")} (${L("新请求", "New")})`
+      : `‹ ${t("backToLive")}`;
     returnLiveBtn.classList.toggle("show", state.viewMode === "replay");
     settingsBtn.textContent = state.view === "settings" ? `‹ ${t("backToRoute")}` : `${t("settings")} ›`;
     applyTheme();
@@ -1582,14 +1730,17 @@ export function mountDualAIGlassUI(bridge) {
     if (gwInfo.running && gwInfo.addr) {
       hubAddrEl.className = "rt-hub-addr tabular gw-live";
       hubAddrEl.textContent = gwInfo.addr;
-      hubAddrEl.title = `本地三协议网关在线：OpenAI /v1 · Gemini /v1beta · Anthropic /v1/messages（点击配置）`;
+      hubAddrEl.title = L(
+        "本地三协议网关在线：OpenAI /v1 · Gemini /v1beta · Anthropic /v1/messages（点击配置）",
+        "Local tri-protocol gateway online: OpenAI /v1 · Gemini /v1beta · Anthropic /v1/messages (click to configure)"
+      );
     } else {
       hubAddrEl.className = "rt-hub-addr tabular";
       hubAddrEl.title = "";
       hubAddrEl.textContent =
         pCnt > 0 || mCnt > 0
-          ? `${pCnt} 渠道 · ${mCnt} 模型`
-          : bridge.hubSubtitle || "MCP · 本机调度";
+          ? L(`${pCnt} 渠道 · ${mCnt} 模型`, `${pCnt} providers · ${mCnt} models`)
+          : bridge.hubSubtitle || L("MCP · 本机调度", "MCP · Local Router");
     }
     hubNode.classList.toggle("running", state.running);
     if (idle) {
@@ -1598,13 +1749,9 @@ export function mountDualAIGlassUI(bridge) {
       hubPillEl.className = "rt-hub-pill show";
       hubPillEl.textContent = state.running
         ? state.source === "chat"
-          ? state.lang === "en-US"
-            ? "Syncing"
-            : "对话同步中"
+          ? L("对话同步中", "Syncing")
           : state.source === "gateway"
-            ? state.lang === "en-US"
-              ? "Proxying"
-              : "网关代理中"
+            ? L("网关代理中", "Proxying")
             : state.phase === "route"
               ? t("hubRouting")
               : t("hubWorking")
@@ -1638,12 +1785,17 @@ export function mountDualAIGlassUI(bridge) {
           (a.hit ? " hit" : "");
         const statusText =
           a.state === "active"
-            ? "推理中…"
+            ? L("推理中…", "Thinking…")
             : a.state === "done"
-              ? `✓ ${fmtMs(a.durationMs) || "完成"}`
+              ? `✓ ${fmtMs(a.durationMs) || L("完成", "Done")}`
               : a.state === "error"
-                ? "已改道"
-                : "候补";
+                ? L("已改道", "Rerouted")
+                : L("候补", "Standby");
+        const acctSubText =
+          a.state === "done" || a.state === "error"
+            ? localizeI18nObj(a.summaryI18n, a.summary || a.reason, { stripModel: a.displayName })
+            : localizeI18nObj(a.reasonI18n, a.reason || a.summary, { stripModel: a.displayName });
+        const errBadge = a.errorTag || (a.state === "error" ? L("改道", "Reroute") : "");
         const li = el(
           "li",
           {
@@ -1659,19 +1811,19 @@ export function mountDualAIGlassUI(bridge) {
             },
           },
           [
-            a.errorTag ? el("span", { class: "acct-tag", text: a.errorTag }) : null,
+            errBadge && a.state === "error" ? el("span", { class: "acct-tag", text: errBadge }) : null,
             el("div", { class: "rt-acct-top" }, [
               el("span", { class: "acct-dot" }),
               el("span", { class: "acct-name", text: a.displayName }),
               a.effort ? el("span", { class: "acct-mdl", text: String(a.effort).toUpperCase() }) : null,
               el("span", { class: "acct-status tabular", text: statusText }),
             ]),
-            a.reason || a.summary || a.model
+            acctSubText || (a.model && a.model !== a.displayName)
               ? el("div", {
                   class: "acct-why",
                   text: [
                     a.model && a.model !== a.displayName ? a.model : "",
-                    a.state === "done" || a.state === "error" ? a.summary || a.reason : a.reason || a.summary,
+                    acctSubText,
                   ]
                     .filter(Boolean)
                     .join(" · "),
@@ -1695,7 +1847,8 @@ export function mountDualAIGlassUI(bridge) {
     if (!idle) {
       const lastStep = state.steps[state.steps.length - 1];
       if (lastStep) {
-        capEl.appendChild(el("span", { class: "rt-cap-text", text: String(lastStep.text || "").replace(/\s+/g, " ") }));
+        const capText = localizeI18nObj(lastStep.i18n, lastStep.text, { stripModel: lastStep.stripModel || "" }).replace(/\s+/g, " ");
+        capEl.appendChild(el("span", { class: "rt-cap-text", text: capText }));
       }
       const doneAccts = state.accts.filter((a) => a.state === "done" && a.durationMs > 0);
       if (!state.running && doneAccts.length) {
@@ -1714,7 +1867,7 @@ export function mountDualAIGlassUI(bridge) {
     statErrVal.textContent = String(errCount);
     statErrLbl.textContent = t("statErrors");
     statErrBtn.classList.toggle("clickable", errCount > 0 && Boolean(state.metrics.last_error_run_id));
-    statErrBtn.title = errCount > 0 ? "点击查看最近一次异常记录" : "";
+    statErrBtn.title = errCount > 0 ? L("点击查看最近一次异常记录", "Click to inspect the latest error run") : "";
 
     renderCapsule();
     requestAnimationFrame(() => redrawWires());
@@ -1725,7 +1878,9 @@ export function mountDualAIGlassUI(bridge) {
     // Show concise ordered decision log (limit last 8 steps to stay airy & crisp)
     const visible = state.steps.slice(-8);
     visible.forEach((step) => {
-      const cleanStepText = String(step.text || "").replace(/\s+/g, " ").trim();
+      const localized = localizeI18nObj(step.i18n, step.text, { stripModel: step.stripModel || "" });
+      const cleanStepText = String(localized || "").replace(/\s+/g, " ").trim();
+      const whoText = step.whoKey ? t(step.whoKey) : step.who;
       const longStepText = cleanStepText.length > 96;
       const hasBody = Boolean(step.response || (step.files && step.files.length) || longStepText);
       const isOpen = hasBody && state.openSteps.has(step.id);
@@ -1746,7 +1901,7 @@ export function mountDualAIGlassUI(bridge) {
           [
             el("span", { class: `step-ico ${step.kind}`, text: icoChar }),
             el("div", { class: "step-main" }, [
-              el("span", { class: "step-who", text: step.who }),
+              el("span", { class: "step-who", text: whoText }),
               el("span", { class: "step-text", text: cleanStepText }),
             ]),
             el("div", { class: "step-meta tabular" }, [
@@ -1815,7 +1970,7 @@ export function mountDualAIGlassUI(bridge) {
           ]),
           el("div", {
             class: "roster-meta",
-            text: `Flagship: ${p.flagship || p.default_model || "-"} · ${Number(p.model_count || (p.models || []).length)} 模型`,
+            text: `Flagship: ${p.flagship || p.default_model || "-"} · ${Number(p.model_count || (p.models || []).length)} ${L("模型", "models")}`,
           }),
           quotas.length
             ? el(
@@ -1901,7 +2056,12 @@ export function mountDualAIGlassUI(bridge) {
             el("span", { class: "history-brief", text: h.brief || h.run_id }),
             el("span", {
               class: "history-meta tabular",
-              text: [h.model || h.mode, fmtDuration(h.elapsed_sec || 0), h.reroutes ? `${h.reroutes} 改道` : "", fmtRelTime(h.ts)]
+              text: [
+                h.model || h.mode,
+                fmtDuration(h.elapsed_sec || 0),
+                h.reroutes ? `${h.reroutes} ${L("改道", "reroutes")}` : "",
+                fmtRelTime(h.ts),
+              ]
                 .filter(Boolean)
                 .join(" · "),
             }),
@@ -1914,7 +2074,7 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   // ---- Settings View (Magpie Provider & Auth UX + Apple Liquid Glass) ----
-  async function toggleSettings(open) {
+  async function toggleSettings(open, { scrollToGateway = false } = {}) {
     state.view = open ? "settings" : "route";
     state.confirmDeleteId = "";
     rtCard.classList.toggle("is-hidden", state.view === "settings");
@@ -1925,6 +2085,12 @@ export function mountDualAIGlassUI(bridge) {
       state.providerForm = null;
       state.probeResult = null;
       renderSettings();
+      if (scrollToGateway) {
+        requestAnimationFrame(() => {
+          const gwCard = settingsView.querySelector(".js-runtime-card");
+          if (gwCard) gwCard.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      }
       await ensureSettingsLoaded();
     } else {
       renderRouteCard();
@@ -1955,7 +2121,7 @@ export function mountDualAIGlassUI(bridge) {
         if (rt) applyRuntime(rt);
       }
       if (forceRefresh) {
-        state.providerBanner = { ok: true, text: "已刷新所有渠道状态、余量与模型目录。" };
+        state.providerBanner = { ok: true, text: L("已刷新所有渠道状态、余量与模型目录。", "Refreshed all provider statuses, quotas, and model catalogs.") };
       }
     } catch (err) {
       state.providerBanner = { ok: false, text: String(err && err.message ? err.message : err) };
@@ -2038,7 +2204,7 @@ export function mountDualAIGlassUI(bridge) {
 
     // Card 2: Everyday Gemini Sync (Hooks) & Tri-Protocol Local Proxy Gateway
     if (!state.providerForm) {
-      const rtSettingsCard = el("div", { class: "settings-card" });
+      const rtSettingsCard = el("div", { class: "settings-card js-runtime-card" });
       renderRuntimeSettingsCard(rtSettingsCard);
       settingsView.appendChild(rtSettingsCard);
     }
@@ -2094,7 +2260,7 @@ export function mountDualAIGlassUI(bridge) {
                 el("button", {
                   class: "glass-btn" + (state.pinned ? " active" : ""),
                   type: "button",
-                  text: state.pinned ? "已置顶" : "未置顶",
+                  text: state.pinned ? L("已置顶", "Pinned") : L("未置顶", "Unpinned"),
                   onClick: async () => {
                     state.pinned = !state.pinned;
                     if (bridge.setPinned) await bridge.setPinned(state.pinned);
@@ -2108,7 +2274,7 @@ export function mountDualAIGlassUI(bridge) {
                 el("button", {
                   class: "glass-btn" + (state.autostart ? " active" : ""),
                   type: "button",
-                  text: state.autostart ? "已开启" : "已关闭",
+                  text: state.autostart ? L("已开启", "On") : L("已关闭", "Off"),
                   onClick: async () => {
                     if (!bridge.setAutostart) return;
                     const res = await bridge.setAutostart(!state.autostart);
@@ -2122,7 +2288,7 @@ export function mountDualAIGlassUI(bridge) {
                 el("button", {
                   class: "glass-btn",
                   type: "button",
-                  text: "⇄ 切换",
+                  text: L("⇄ 切换", "⇄ Switch"),
                   onClick: () => bridge.moveToNextMonitor && bridge.moveToNextMonitor(),
                 }),
               ]),
@@ -2131,7 +2297,7 @@ export function mountDualAIGlassUI(bridge) {
                 el("button", {
                   class: "glass-btn",
                   type: "button",
-                  text: "▾ 折叠",
+                  text: L("▾ 折叠", "▾ Collapse"),
                   onClick: () => bridge.collapseToPill && bridge.collapseToPill(),
                 }),
               ]),
@@ -2168,7 +2334,7 @@ export function mountDualAIGlassUI(bridge) {
               onClick: async () => {
                 if (!bridge.discoverProviders || state.busyAction) return;
                 state.busyAction = "discover";
-                state.providerBanner = { ok: true, text: "正在扫描本机 CLI、OAuth 订阅与本地模型服务…" };
+                state.providerBanner = { ok: true, text: L("正在扫描本机 CLI、OAuth 订阅与本地模型服务…", "Scanning local CLIs, OAuth subscriptions, and local model servers…") };
                 renderSettings();
                 try {
                   const res = await bridge.discoverProviders(true);
@@ -2176,7 +2342,10 @@ export function mountDualAIGlassUI(bridge) {
                   const added = (res && res.imported) || [];
                   state.providerBanner = {
                     ok: true,
-                    text: `发现 ${found.length} 个本机渠道${added.length ? `，已自动导入：${added.join(", ")}` : "（均已在列表中）"}。`,
+                    text: L(
+                      `发现 ${found.length} 个本机渠道${added.length ? `，已自动导入：${added.join(", ")}` : "（均已在列表中）"}。`,
+                      `Discovered ${found.length} local provider(s)${added.length ? `; imported: ${added.join(", ")}` : " (already listed)"}.`
+                    ),
                   };
                   if (bridge.refreshStatus) {
                     const st = await bridge.refreshStatus();
@@ -2190,7 +2359,7 @@ export function mountDualAIGlassUI(bridge) {
                 renderSettings();
               },
             },
-            [createIconSvg("radar"), el("span", { text: state.busyAction === "discover" ? "扫描中…" : t("discoverBtn") })]
+            [createIconSvg("radar"), el("span", { text: state.busyAction === "discover" ? L("扫描中…", "Scanning…") : t("discoverBtn") })]
           ),
           el("button", {
             class: "glass-btn",
@@ -2202,7 +2371,7 @@ export function mountDualAIGlassUI(bridge) {
             class: "glass-btn",
             type: "button",
             disabled: state.busyAction === "refresh",
-            text: state.busyAction === "refresh" ? "刷新中…" : `↻ ${t("refreshBtn")}`,
+            text: state.busyAction === "refresh" ? L("刷新中…", "Refreshing…") : `↻ ${t("refreshBtn")}`,
             onClick: () => ensureSettingsLoaded(true),
           }),
         ]),
@@ -2229,7 +2398,13 @@ export function mountDualAIGlassUI(bridge) {
       const pid = p.provider_id;
       const isEnabled = p.enabled !== false;
       const quotas = extractQuotas(p);
-      const credDesc = p.key_hint || (p.key_source === "vault" ? "系统密钥库加密" : p.key_source === "env" ? `Env: ${p.api_key_env}` : "本机 CLI / 订阅");
+      const credDesc =
+        p.key_hint ||
+        (p.key_source === "vault"
+          ? L("系统密钥库加密", "OS Vault Encrypted")
+          : p.key_source === "env"
+            ? `Env: ${p.api_key_env}`
+            : L("本机 CLI / 订阅", "Local CLI / OAuth"));
       const confirming = state.confirmDeleteId === pid;
       const testingThis = state.busyAction === `test:${pid}`;
       const card = el("div", { class: "prov-card" + (isEnabled ? "" : " disabled") }, [
@@ -2241,7 +2416,7 @@ export function mountDualAIGlassUI(bridge) {
           el("div", { class: "prov-badges" }, [
             el("span", {
               class: "status-pill " + (p.available ? "ok" : "off"),
-              text: p.available ? "在线" : isEnabled ? "离线" : "已停用",
+              text: p.available ? L("在线", "Online") : isEnabled ? L("离线", "Offline") : L("已停用", "Disabled"),
             }),
             el("span", { class: "status-pill", text: `${p.kind}${p.wire_api ? `/${p.wire_api}` : ""}` }),
             typeof p.balance_usd === "number"
@@ -2251,7 +2426,10 @@ export function mountDualAIGlassUI(bridge) {
         ]),
         el("div", {
           class: "prov-meta",
-          text: `凭据：${credDesc} · Flagship: ${p.flagship || p.default_model || "-"} · 共 ${Number(p.model_count || (p.models || []).length)} 个模型`,
+          text: L(
+            `凭据：${credDesc} · Flagship: ${p.flagship || p.default_model || "-"} · 共 ${Number(p.model_count || (p.models || []).length)} 个模型`,
+            `Auth: ${credDesc} · Flagship: ${p.flagship || p.default_model || "-"} · ${Number(p.model_count || (p.models || []).length)} models`
+          ),
         }),
         quotas.length
           ? el(
@@ -2279,15 +2457,30 @@ export function mountDualAIGlassUI(bridge) {
                 if (!bridge.testProvider || state.busyAction) return;
                 state.confirmDeleteId = "";
                 state.busyAction = `test:${pid}`;
-                state.providerBanner = { ok: true, text: `正在探测 ${p.display_name || pid} 连通性与可用模型…` };
+                state.providerBanner = {
+                  ok: true,
+                  text: L(`正在探测 ${p.display_name || pid} 连通性与可用模型…`, `Probing ${p.display_name || pid} connectivity & models…`),
+                };
                 renderSettings();
                 try {
                   const res = await bridge.testProvider({ id: pid, kind: p.kind });
                   const lat = res && res.latency_ms ? `${res.latency_ms}ms` : "";
                   const mc = res && Array.isArray(res.models) ? res.models.length : 0;
                   state.providerBanner = res && res.ok
-                    ? { ok: true, text: `${p.display_name || pid} 连通正常（${lat}，发现 ${mc} 个模型，Flagship: ${res.flagship || "-"}）。` }
-                    : { ok: false, text: `${p.display_name || pid} 探测失败：${(res && res.error) || "未知错误"}` };
+                    ? {
+                        ok: true,
+                        text: L(
+                          `${p.display_name || pid} 连通正常（${lat}，发现 ${mc} 个模型，Flagship: ${res.flagship || "-"}）。`,
+                          `${p.display_name || pid} healthy (${lat}, ${mc} models, Flagship: ${res.flagship || "-"}).`
+                        ),
+                      }
+                    : {
+                        ok: false,
+                        text: L(
+                          `${p.display_name || pid} 探测失败：${(res && res.error) || "未知错误"}`,
+                          `${p.display_name || pid} probe failed: ${(res && res.error) || "Unknown error"}`
+                        ),
+                      };
                 } catch (err) {
                   state.providerBanner = { ok: false, text: String(err && err.message ? err.message : err) };
                 } finally {
@@ -2296,7 +2489,7 @@ export function mountDualAIGlassUI(bridge) {
                 renderSettings();
               },
             },
-            [createIconSvg("bolt"), el("span", { text: testingThis ? "探测中…" : t("testBtn") })]
+            [createIconSvg("bolt"), el("span", { text: testingThis ? L("探测中…", "Probing…") : t("testBtn") })]
           ),
           el("button", {
             class: "glass-btn",
@@ -2336,7 +2529,10 @@ export function mountDualAIGlassUI(bridge) {
               if (!bridge.deleteProvider) return;
               try {
                 await bridge.deleteProvider(pid);
-                state.providerBanner = { ok: true, text: `已移除渠道 ${pid} 并清理绑定密钥。` };
+                state.providerBanner = {
+                  ok: true,
+                  text: L(`已移除渠道 ${pid} 并清理绑定密钥。`, `Removed provider ${pid} and cleared stored credentials.`),
+                };
                 if (bridge.refreshStatus) {
                   const st = await bridge.refreshStatus();
                   if (st) applyStatusReport(st);
@@ -2358,7 +2554,10 @@ export function mountDualAIGlassUI(bridge) {
     const f = state.providerForm;
     container.appendChild(
       el("div", { class: "settings-head" }, [
-        el("span", { class: "settings-title", text: f.isEdit ? `编辑渠道 · ${f.id}` : "+ 添加渠道 / 中转站" }),
+        el("span", {
+          class: "settings-title",
+          text: f.isEdit ? L(`编辑渠道 · ${f.id}`, `Edit Provider · ${f.id}`) : L("+ 添加渠道 / 中转站", "+ Add Provider / Relay"),
+        }),
         el("button", {
           class: "glass-btn",
           type: "button",
@@ -2382,7 +2581,7 @@ export function mountDualAIGlassUI(bridge) {
     }
 
     if (!f.isEdit && state.presets.length) {
-      container.appendChild(el("div", { class: "form-section-title", text: "1. 一键主流预设模板" }));
+      container.appendChild(el("div", { class: "form-section-title", text: L("1. 一键主流预设模板", "1. Quick Provider Presets") }));
       const pGrid = el("div", { class: "preset-grid" });
       state.presets.forEach((p) => {
         pGrid.appendChild(
@@ -2403,7 +2602,7 @@ export function mountDualAIGlassUI(bridge) {
         placeholder: t("smartPastePh"),
         autocomplete: "off",
         onInput: (e) => {
-          const parsed = parseSmartPaste(e.target.value);
+          const parsed = parseSmartPaste(e.target.value, state.lang);
           if (!parsed) return;
           e.target.value = "";
           if (parsed.error) {
@@ -2420,7 +2619,7 @@ export function mountDualAIGlassUI(bridge) {
           }
           const mp = PROTO_OPTIONS.find((o) => o.kind === f.kind && o.wire_api === f.wire_api);
           if (mp) f.protoKey = mp.key;
-          const hostTip = parsed.host ? `（目标域名：${parsed.host}）` : "";
+          const hostTip = parsed.host ? L(`（目标域名：${parsed.host}）`, ` (host: ${parsed.host})`) : "";
           state.providerBanner = { ok: true, text: `${t("smartPasteOk")}${hostTip}` };
           renderSettings();
         },
@@ -2432,18 +2631,23 @@ export function mountDualAIGlassUI(bridge) {
     if (isCliKind) {
       container.appendChild(
         el("div", { class: "notice-banner" }, [
-          el("span", { text: `本机 CLI / 订阅协议：${f.kind}（凭据由本机登录态托管，无需填写 API Key）` }),
+          el("span", {
+            text: L(
+              `本机 CLI / 订阅协议：${f.kind}（凭据由本机登录态托管，无需填写 API Key）`,
+              `Local CLI / OAuth protocol: ${f.kind} (managed by local CLI login; no API key required)`
+            ),
+          }),
         ])
       );
     } else {
-      container.appendChild(el("div", { class: "form-section-title", text: "2. 协议类型（可视化选择）" }));
+      container.appendChild(el("div", { class: "form-section-title", text: L("2. 协议类型（可视化选择）", "2. Protocol Type") }));
       const protoSeg = el("div", { class: "seg-bar", style: "flex-wrap:wrap;" });
       PROTO_OPTIONS.forEach((opt) => {
         protoSeg.appendChild(
           el("button", {
             class: "seg-btn" + (f.protoKey === opt.key ? " active" : ""),
             type: "button",
-            text: opt.label,
+            text: opt.label || L(opt.labelZh, opt.labelEn),
             onClick: () => {
               f.protoKey = opt.key;
               f.kind = opt.kind;
@@ -2462,7 +2666,7 @@ export function mountDualAIGlassUI(bridge) {
     container.appendChild(
       el("div", { class: "form-grid-2" }, [
         el("div", { class: "field" }, [
-          el("label", { text: "渠道 ID" }),
+          el("label", { text: L("渠道 ID", "Provider ID") }),
           el("input", {
             class: "glass-input mono",
             value: f.id,
@@ -2474,11 +2678,11 @@ export function mountDualAIGlassUI(bridge) {
           }),
         ]),
         el("div", { class: "field" }, [
-          el("label", { text: "显示名称" }),
+          el("label", { text: L("显示名称", "Display Name") }),
           el("input", {
             class: "glass-input",
             value: f.display_name,
-            placeholder: "渠道展示名",
+            placeholder: L("渠道展示名", "Display name"),
             onInput: (e) => {
               f.display_name = e.target.value;
             },
@@ -2502,12 +2706,17 @@ export function mountDualAIGlassUI(bridge) {
               f.confirm_endpoint_change = e.target.checked;
             },
           }),
-          el("span", { text: "确认修改中转站地址并重新绑定安全指纹（防止凭据误发他处）" }),
+          el("span", {
+            text: L(
+              "确认修改中转站地址并重新绑定安全指纹（防止凭据误发他处）",
+              "Confirm endpoint URL change and re-bind security fingerprint"
+            ),
+          }),
         ]
       );
       container.appendChild(
         el("div", { class: "field" }, [
-          el("label", { text: "服务地址 (Base URL)" }),
+          el("label", { text: L("服务地址 (Base URL)", "Base URL") }),
           el("input", {
             class: "glass-input mono",
             value: f.base_url,
@@ -2523,13 +2732,13 @@ export function mountDualAIGlassUI(bridge) {
       );
       container.appendChild(endpointWarnRow);
 
-      container.appendChild(el("div", { class: "form-section-title", text: "3. 凭据管理模式（屏蔽明文回显）" }));
+      container.appendChild(el("div", { class: "form-section-title", text: L("3. 凭据管理模式（屏蔽明文回显）", "3. Credential Storage (No Plaintext Echo)") }));
       container.appendChild(
         el("div", { class: "seg-bar" }, [
           el("button", {
             class: "seg-btn" + (f.auth_mode === "vault" ? " active" : ""),
             type: "button",
-            text: "🔒 系统密钥库加密",
+            text: L("🔒 系统密钥库加密", "🔒 OS Keychain / DPAPI"),
             onClick: () => {
               f.auth_mode = "vault";
               renderSettings();
@@ -2538,7 +2747,7 @@ export function mountDualAIGlassUI(bridge) {
           el("button", {
             class: "seg-btn" + (f.auth_mode === "env" ? " active" : ""),
             type: "button",
-            text: "🌿 环境变量 (Env)",
+            text: L("🌿 环境变量 (Env)", "🌿 Environment Variable"),
             onClick: () => {
               f.auth_mode = "env";
               renderSettings();
@@ -2552,15 +2761,15 @@ export function mountDualAIGlassUI(bridge) {
           el("div", { class: "field" }, [
             el("label", {
               text: f.has_key
-                ? `API Key（已安全保存 ${f.key_hint || "****"}；留空则保持原密钥不变）`
-                : "API Key（仅加密写入本机 DPAPI / Keychain，绝不明文落盘）",
+                ? L(`API Key（已安全保存 ${f.key_hint || "****"}；留空则保持原密钥不变）`, `API Key (saved ${f.key_hint || "****"}; leave blank to keep current)`)
+                : L("API Key（仅加密写入本机 DPAPI / Keychain，绝不明文落盘）", "API Key (encrypted via OS DPAPI / Keychain, never saved in plaintext)"),
             }),
             el("input", {
               class: "glass-input mono",
               type: "password",
               autocomplete: "off",
               value: f.api_key,
-              placeholder: f.has_key ? "输入新密钥以轮换，留空保持不变" : "sk-...",
+              placeholder: f.has_key ? L("输入新密钥以轮换，留空保持不变", "Enter new key to rotate, or leave blank") : "sk-...",
               onInput: (e) => {
                 f.api_key = e.target.value;
               },
@@ -2570,7 +2779,7 @@ export function mountDualAIGlassUI(bridge) {
       } else {
         container.appendChild(
           el("div", { class: "field" }, [
-            el("label", { text: "环境变量名 (API Key Env Var)" }),
+            el("label", { text: L("环境变量名 (API Key Env Var)", "API Key Environment Variable") }),
             el("input", {
               class: "glass-input mono",
               value: f.api_key_env,
@@ -2586,11 +2795,11 @@ export function mountDualAIGlassUI(bridge) {
 
     container.appendChild(
       el("div", { class: "field" }, [
-        el("label", { text: "4. 默认模型（支持下方一键拉取并点选）" }),
+        el("label", { text: L("4. 默认模型（支持下方一键拉取并点选）", "4. Default Model (click fetched chips below)") }),
         el("input", {
           class: "glass-input mono",
           value: f.default_model,
-          placeholder: "自动发现旗舰或点击下方拉取的模型",
+          placeholder: L("自动发现旗舰或点击下方拉取的模型", "Auto-detect flagship or pick below"),
           onInput: (e) => {
             f.default_model = e.target.value.trim();
           },
@@ -2620,10 +2829,10 @@ export function mountDualAIGlassUI(bridge) {
 
     container.appendChild(
       el("details", { class: "adv-details" }, [
-        el("summary", { text: "高级设置（余额查询路径 / 路由优先级）" }),
+        el("summary", { text: L("高级设置（余额查询路径 / 路由优先级）", "Advanced (Balance Path / Priority)") }),
         el("div", { class: "form-grid-2" }, [
           el("div", { class: "field" }, [
-            el("label", { text: "余额查询路径（可选）" }),
+            el("label", { text: L("余额查询路径（可选）", "Balance Endpoint Path (optional)") }),
             el("input", {
               class: "glass-input mono",
               value: f.usage_path,
@@ -2634,7 +2843,7 @@ export function mountDualAIGlassUI(bridge) {
             }),
           ]),
           el("div", { class: "field" }, [
-            el("label", { text: "路由优先级（越小越优先）" }),
+            el("label", { text: L("路由优先级（越小越优先）", "Routing Priority (lower = higher)") }),
             el("input", {
               class: "glass-input mono",
               type: "number",
@@ -2661,7 +2870,7 @@ export function mountDualAIGlassUI(bridge) {
             onClick: async () => {
               if (!bridge.testProvider) return;
               state.probeBusy = true;
-              state.providerBanner = { ok: true, text: "正在测试连通性并拉取可用模型列表…" };
+              state.providerBanner = { ok: true, text: L("正在测试连通性并拉取可用模型列表…", "Testing connectivity & fetching models…") };
               renderSettings();
               try {
                 const payload = {
@@ -2681,10 +2890,16 @@ export function mountDualAIGlassUI(bridge) {
                   if (!f.default_model && res.flagship) f.default_model = res.flagship;
                   state.providerBanner = {
                     ok: true,
-                    text: `连通成功（${res.latency_ms || 0}ms，拉取 ${cnt} 个模型${typeof res.balance_usd === "number" ? `，余额 $${res.balance_usd.toFixed(2)}` : ""}）。`,
+                    text: L(
+                      `连通成功（${res.latency_ms || 0}ms，拉取 ${cnt} 个模型${typeof res.balance_usd === "number" ? `，余额 $${res.balance_usd.toFixed(2)}` : ""}）。`,
+                      `Connected (${res.latency_ms || 0}ms, ${cnt} models${typeof res.balance_usd === "number" ? `, balance $${res.balance_usd.toFixed(2)}` : ""}).`
+                    ),
                   };
                 } else {
-                  state.providerBanner = { ok: false, text: `探测失败：${(res && res.error) || "请检查地址与密钥"}` };
+                  state.providerBanner = {
+                    ok: false,
+                    text: L(`探测失败：${(res && res.error) || "请检查地址与密钥"}`, `Probe failed: ${(res && res.error) || "Check URL & API key"}`),
+                  };
                 }
               } catch (err) {
                 state.providerBanner = { ok: false, text: String(err && err.message ? err.message : err) };
@@ -2694,17 +2909,17 @@ export function mountDualAIGlassUI(bridge) {
               }
             },
           },
-          [createIconSvg("bolt"), el("span", { text: state.probeBusy ? "探测中…" : t("probeBtn") })]
+          [createIconSvg("bolt"), el("span", { text: state.probeBusy ? L("探测中…", "Probing…") : t("probeBtn") })]
         ),
         el("button", {
           class: "glass-btn primary",
           type: "button",
           disabled: state.busyAction === "save",
-          text: state.busyAction === "save" ? "保存中…" : t("saveBtn"),
+          text: state.busyAction === "save" ? L("保存中…", "Saving…") : t("saveBtn"),
           onClick: async () => {
             if (!bridge.saveProvider || state.busyAction) return;
             if (!f.id) {
-              state.providerBanner = { ok: false, text: "请先填写渠道 ID（如 openrouter 或 my-relay）。" };
+              state.providerBanner = { ok: false, text: L("请先填写渠道 ID（如 openrouter 或 my-relay）。", "Please enter a Provider ID (e.g. openrouter).") };
               renderSettings();
               return;
             }
@@ -2732,7 +2947,10 @@ export function mountDualAIGlassUI(bridge) {
               f.api_key = "";
               state.providerForm = null;
               state.probeResult = null;
-              state.providerBanner = { ok: true, text: `已保存渠道 ${payload.id} 并绑定安全指纹。` };
+              state.providerBanner = {
+                ok: true,
+                text: L(`已保存渠道 ${payload.id} 并绑定安全指纹。`, `Saved provider ${payload.id} and bound security fingerprint.`),
+              };
               if (bridge.refreshStatus) {
                 const st = await bridge.refreshStatus();
                 if (st) applyStatusReport(st);
@@ -2790,8 +3008,8 @@ export function mountDualAIGlassUI(bridge) {
       if (res && res.runtime) applyRuntime(res.runtime);
       state.runtimeBanner =
         res && res.ok === false
-          ? { ok: false, text: res.error || "保存失败" }
-          : { ok: true, text: "已保存并实时应用设置。" };
+          ? { ok: false, text: res.error || L("保存失败", "Failed to save settings") }
+          : { ok: true, text: L("已保存并实时应用设置。", "Settings saved and applied.") };
     } catch (err) {
       state.runtimeBanner = { ok: false, text: String(err && err.message ? err.message : err) };
     } finally {
@@ -2810,15 +3028,21 @@ export function mountDualAIGlassUI(bridge) {
       if (res && res.runtime) applyRuntime(res.runtime);
       if ((action === "generate_token" || action === "get_token") && res && res.token) {
         copyTextFeedback("gw-token", res.token);
-        state.runtimeBanner = { ok: true, text: `本地访问令牌已复制到剪贴板（${res.hint || ""}）。` };
+        state.runtimeBanner = {
+          ok: true,
+          text: L(`本地访问令牌已复制到剪贴板（${res.hint || ""}）。`, `Local gateway token copied to clipboard (${res.hint || ""}).`),
+        };
       } else if (action === "install_hooks") {
-        state.runtimeBanner = { ok: true, text: "已安装 Antigravity hooks.json，重启或重载 Antigravity 后即自动同步日常对话。" };
+        state.runtimeBanner = {
+          ok: true,
+          text: L("已安装 Antigravity hooks.json，重启或重载 Antigravity 后即自动同步日常对话。", "Installed Antigravity hooks.json. Reload Antigravity to enable everyday chat sync."),
+        };
       } else if (res && res.ok === false) {
-        state.runtimeBanner = { ok: false, text: res.error || "操作失败" };
+        state.runtimeBanner = { ok: false, text: res.error || L("操作失败", "Action failed") };
       } else {
         state.runtimeBanner = {
           ok: true,
-          text: action === "stop" ? "本地代理网关已停止。" : "本地代理网关已就绪。",
+          text: action === "stop" ? L("本地代理网关已停止。", "Local proxy gateway stopped.") : L("本地代理网关已就绪。", "Local proxy gateway is running."),
         };
       }
     } catch (err) {
@@ -2879,7 +3103,7 @@ export function mountDualAIGlassUI(bridge) {
             class: "glass-btn" + (sync.antigravity_hooks !== false ? " active" : ""),
             type: "button",
             disabled: busy,
-            text: sync.antigravity_hooks !== false ? "已开启" : "已关闭",
+            text: sync.antigravity_hooks !== false ? L("已开启", "On") : L("已关闭", "Off"),
             onClick: () => saveRuntimePatch({ sync: { antigravity_hooks: !(sync.antigravity_hooks !== false) } }),
           }),
         ]),
@@ -2892,7 +3116,7 @@ export function mountDualAIGlassUI(bridge) {
             class: "glass-btn" + (sync.track_tools !== false ? " active" : ""),
             type: "button",
             disabled: busy,
-            text: sync.track_tools !== false ? "已开启" : "已关闭",
+            text: sync.track_tools !== false ? L("已开启", "On") : L("已关闭", "Off"),
             onClick: () => saveRuntimePatch({ sync: { track_tools: !(sync.track_tools !== false) } }),
           }),
         ]),
@@ -2982,7 +3206,7 @@ export function mountDualAIGlassUI(bridge) {
               onClick: () => {
                 const p = parseInt(String(state.runtimePortDraft || ""), 10);
                 if (!Number.isFinite(p) || p < 1024 || p > 65535) {
-                  state.runtimeBanner = { ok: false, text: "端口范围必须在 1024 – 65535 之间。" };
+                  state.runtimeBanner = { ok: false, text: L("端口范围必须在 1024 – 65535 之间。", "Port must be between 1024 and 65535.") };
                   renderSettings();
                   return;
                 }
@@ -3000,7 +3224,7 @@ export function mountDualAIGlassUI(bridge) {
             class: "glass-btn" + (gw.enabled !== false ? " active" : ""),
             type: "button",
             disabled: busy,
-            text: gw.enabled !== false ? "已开启" : "已关闭",
+            text: gw.enabled !== false ? L("已开启", "On") : L("已关闭", "Off"),
             onClick: () => saveRuntimePatch({ gateway: { enabled: !(gw.enabled !== false) } }),
           }),
         ]),
@@ -3013,7 +3237,7 @@ export function mountDualAIGlassUI(bridge) {
             class: "glass-btn" + (gw.auto_reroute !== false ? " active" : ""),
             type: "button",
             disabled: busy,
-            text: gw.auto_reroute !== false ? "已开启" : "已关闭",
+            text: gw.auto_reroute !== false ? L("已开启", "On") : L("已关闭", "Off"),
             onClick: () => saveRuntimePatch({ gateway: { auto_reroute: !(gw.auto_reroute !== false) } }),
           }),
         ]),
@@ -3026,7 +3250,7 @@ export function mountDualAIGlassUI(bridge) {
             class: "glass-btn" + (gw.allow_cli_bridge !== false ? " active" : ""),
             type: "button",
             disabled: busy,
-            text: gw.allow_cli_bridge !== false ? "已开启" : "已关闭",
+            text: gw.allow_cli_bridge !== false ? L("已开启", "On") : L("已关闭", "Off"),
             onClick: () => saveRuntimePatch({ gateway: { allow_cli_bridge: !(gw.allow_cli_bridge !== false) } }),
           }),
         ]),
@@ -3035,7 +3259,7 @@ export function mountDualAIGlassUI(bridge) {
             el("div", { class: "pref-label", text: t("gwAuth") }),
             el("div", {
               class: "pref-sub",
-              text: gw.require_auth && gw.auth_hint ? `当前令牌：${gw.auth_hint}` : t("gwAuthSub"),
+              text: gw.require_auth && gw.auth_hint ? L(`当前令牌：${gw.auth_hint}`, `Active token: ${gw.auth_hint}`) : t("gwAuthSub"),
             }),
           ]),
           el("div", { class: "gw-token-row" }, [
@@ -3061,7 +3285,7 @@ export function mountDualAIGlassUI(bridge) {
               class: "glass-btn" + (gw.require_auth ? " active" : ""),
               type: "button",
               disabled: busy,
-              text: gw.require_auth ? "已开启" : "已关闭",
+              text: gw.require_auth ? L("已开启", "On") : L("已关闭", "Off"),
               onClick: () => saveRuntimePatch({ gateway: { require_auth: !gw.require_auth } }),
             }),
           ]),
@@ -3079,11 +3303,17 @@ export function mountDualAIGlassUI(bridge) {
       const res = await bridge.checkUpdate();
       state.updateInfo = res || null;
       if (res && res.ok === false) {
-        state.updateBanner = { ok: false, text: res.error || "检查更新失败，请检查网络连接。" };
+        state.updateBanner = { ok: false, text: res.error || L("检查更新失败，请检查网络连接。", "Update check failed. Please check your network.") };
       } else if (res && res.update_available) {
-        state.updateBanner = { ok: true, text: `${t("updateAvailable")} v${res.latest_version}（当前 v${res.current_version}）。` };
+        state.updateBanner = {
+          ok: true,
+          text: L(`${t("updateAvailable")} v${res.latest_version}（当前 v${res.current_version}）。`, `${t("updateAvailable")} v${res.latest_version} (current v${res.current_version}).`),
+        };
       } else if (res) {
-        state.updateBanner = { ok: true, text: `${t("updateUpToDate")}（v${res.current_version || "1.1.0"}）。` };
+        state.updateBanner = {
+          ok: true,
+          text: L(`${t("updateUpToDate")}（v${res.current_version || "1.1.0"}）。`, `${t("updateUpToDate")} (v${res.current_version || "1.1.0"}).`),
+        };
       }
     } catch (err) {
       state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
@@ -3105,20 +3335,23 @@ export function mountDualAIGlassUI(bridge) {
         if (target === "desktop") {
           state.updateBanner = {
             ok: true,
-            text: `已下载并${res.sha256_verified ? "通过 SHA-256 校验" : "保存"}桌面端安装包：${res.path || res.filename}`,
+            text: L(
+              `已下载并${res.sha256_verified ? "通过 SHA-256 校验" : "保存"}桌面端安装包：${res.path || res.filename}`,
+              `Downloaded${res.sha256_verified ? " & SHA-256 verified" : ""} desktop installer: ${res.path || res.filename}`
+            ),
           };
         } else {
-          const stepText = Array.isArray(res.steps) && res.steps.length ? `（${res.steps.join("；")}）` : "";
+          const stepText = Array.isArray(res.steps) && res.steps.length ? ` (${res.steps.join("; ")})` : "";
           state.updateBanner = {
             ok: true,
-            text: `${res.restart_hint || "升级完成"}${stepText}`,
+            text: `${res.restart_hint || L("升级完成", "Upgrade complete")}${stepText}`,
           };
           if (bridge.getRuntimeStatus) {
             bridge.getRuntimeStatus().then((rt) => rt && applyRuntime(rt)).catch(() => {});
           }
         }
       } else {
-        state.updateBanner = { ok: false, text: (res && res.error) || "升级未完成，请稍后重试。" };
+        state.updateBanner = { ok: false, text: (res && res.error) || L("升级未完成，请稍后重试。", "Upgrade did not complete. Please retry.") };
       }
     } catch (err) {
       state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
@@ -3175,7 +3408,10 @@ export function mountDualAIGlassUI(bridge) {
             }),
             el("div", {
               class: "pref-sub",
-              text: "来自 GitHub Releases (a757675586/dual-ai)，下载自动核验 SHA-256 并同步插件与 hooks.json。",
+              text: L(
+                "来自 GitHub Releases (a757675586/dual-ai)，下载自动核验 SHA-256 并同步插件与 hooks.json。",
+                "Powered by GitHub Releases (a757675586/dual-ai) with SHA-256 verification and plugin/hooks sync."
+              ),
             }),
           ]),
           el("div", { class: "gw-token-row" }, [
@@ -3183,7 +3419,7 @@ export function mountDualAIGlassUI(bridge) {
               class: "glass-btn" + (hasUpdate ? " primary" : ""),
               type: "button",
               disabled: busy,
-              text: state.busyAction === "update-engine" ? "升级中…" : t("updateApplyEngine"),
+              text: state.busyAction === "update-engine" ? L("升级中…", "Upgrading…") : t("updateApplyEngine"),
               onClick: () => handleRunUpgrade("engine"),
             }),
             desktopAsset || isDesktop
@@ -3191,7 +3427,7 @@ export function mountDualAIGlassUI(bridge) {
                   class: "glass-btn",
                   type: "button",
                   disabled: busy,
-                  text: state.busyAction === "update-desktop" ? "下载中…" : t("updateDownloadDesktop"),
+                  text: state.busyAction === "update-desktop" ? L("下载中…", "Downloading…") : t("updateDownloadDesktop"),
                   onClick: () => handleRunUpgrade("desktop"),
                 })
               : null,

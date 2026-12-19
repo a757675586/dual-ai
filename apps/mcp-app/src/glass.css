@@ -192,13 +192,35 @@ body::after {
   min-width: 0;
 }
 
-#app::-webkit-scrollbar {
-  width: 6px;
+#app::-webkit-scrollbar,
+.rt-steps::-webkit-scrollbar,
+.rt-sub.expanded::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
 }
 
-#app::-webkit-scrollbar-thumb {
+#app::-webkit-scrollbar-track,
+.rt-steps::-webkit-scrollbar-track,
+.rt-sub.expanded::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+#app::-webkit-scrollbar-button,
+.rt-steps::-webkit-scrollbar-button,
+.rt-sub.expanded::-webkit-scrollbar-button {
+  display: none;
+}
+
+#app::-webkit-scrollbar-thumb,
+.rt-steps::-webkit-scrollbar-thumb,
+.rt-sub.expanded::-webkit-scrollbar-thumb {
   background: var(--border-hi);
   border-radius: 999px;
+}
+
+#app::-webkit-scrollbar-thumb:hover,
+.rt-steps::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-3);
 }
 
 /* Top Bar — Exact Magpie Serene Rhythm + Liquid Glass Controls */
@@ -412,8 +434,8 @@ body.is-desktop .win-ctrls {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 18px 20px 16px;
+  gap: 12px;
+  padding: 15px 18px 14px;
   border-radius: 22px;
   background: var(--glass-card);
   backdrop-filter: blur(32px) saturate(190%);
