@@ -1243,3 +1243,243 @@ def test_mcp_codex_host_detection_anti_self_call_and_recursion_guard(monkeypatch
     )
     assert res_rec and res_rec["result"]["isError"] is True
     assert "递归" in res_rec["result"]["structuredContent"]["error"]
+
+
+def test_hooks_parent_wait_keeps_run_alive_during_subagent_and_closes_on_last_subagent(monkeypatch, tmp_path: Path):
+    from dual_ai.events import get_active_runs_path, load_run_events, read_active_runs, touch_active_run
+    from dual_ai.hooks import process_hook_payload
+
+    monkeypatch.setenv("DUAL_AI_HOME", str(tmp_path))
+    save_config({"providers": [], "hud": {"enabled": False}})
+    ws_dir = str(tmp_path / "dailyOperate")
+
+    # 1. Parent starts and spawns TWO subagents
+    process_hook_payload(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-parent-1",
+            "workspacePaths": [ws_dir],
+            "modelName": "Gemini 4 Neon (High)",
+            "lastUserInput": "去网站寻找高精度模型",
+            "invocationNum": 0,
+        },
+        host="antigravity",
+    )
+    for role, sub_cid in (("W223 Hunter", "conv-sub-a"), ("Asset Verifier", "conv-sub-b")):
+        process_hook_payload(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-parent-1",
+                "workspacePaths": [ws_dir],
+                "toolCall": {"name": "invoke_subagent", "args": {"Role": role}},
+            },
+            host="antigravity",
+        )
+        process_hook_payload(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": sub_cid,
+                "workspacePaths": [ws_dir],
+                "modelName": "Gemini 4 Hydrogen (Low)",
+                "lastUserInput": "",
+                "invocationNum": 0,
+            },
+            host="antigravity",
+        )
+
+    runs_init = {r["conversation_id"]: r for r in read_active_runs(running_only=True)}
+    assert set(runs_init.keys()) == {"conv-parent-1"}
+    parent_rid = runs_init["conv-parent-1"]["run_id"]
+
+    # 2. Parent hits Stop while waiting reactively for subagents -> MUST stay running!
+    process_hook_payload(
+        {"hookEventName": "Stop", "conversationId": "conv-parent-1", "terminationReason": "NO_TOOL_CALL"},
+        host="antigravity",
+    )
+    runs_waiting = {r["conversation_id"]: r for r in read_active_runs(running_only=True)}
+    assert "conv-parent-1" in runs_waiting and runs_waiting["conv-parent-1"]["status"] == "running"
+    evs_waiting = load_run_events(parent_rid)
+    assert evs_waiting[-1]["type"] != "run.completed"
+
+    # 3. First subagent finishes -> second subagent still running -> parent MUST stay running!
+    process_hook_payload(
+        {"hookEventName": "Stop", "conversationId": "conv-sub-a", "terminationReason": "NO_TOOL_CALL"},
+        host="antigravity",
+    )
+    runs_mid = {r["conversation_id"]: r for r in read_active_runs(running_only=True)}
+    assert "conv-parent-1" in runs_mid and runs_mid["conv-parent-1"]["status"] == "running"
+
+    # 4. Second (last) subagent finishes while parent is still waiting -> parent cleanly closes!
+    process_hook_payload(
+        {"hookEventName": "Stop", "conversationId": "conv-sub-b", "terminationReason": "NO_TOOL_CALL"},
+        host="antigravity",
+    )
+    runs_done = {r["conversation_id"]: r for r in read_active_runs(running_only=True)}
+    assert "conv-parent-1" not in runs_done
+    assert load_run_events(parent_rid)[-1]["type"] == "run.completed"
+
+    # 5. Scenario B: Parent wakes up mid-wait -> resumes same run_id cleanly, AND touch_active_run revives stale_closed runs
+    process_hook_payload(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-parent-2",
+            "workspacePaths": [ws_dir],
+            "modelName": "Gemini 4 Neon (High)",
+            "lastUserInput": "长任务分析",
+            "invocationNum": 0,
+        },
+        host="antigravity",
+    )
+    rid2 = {r["conversation_id"]: r for r in read_active_runs(running_only=True)}["conv-parent-2"]["run_id"]
+    process_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-parent-2",
+            "workspacePaths": [ws_dir],
+            "toolCall": {"name": "invoke_subagent", "args": {"Role": "Researcher"}},
+        },
+        host="antigravity",
+    )
+    process_hook_payload(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-sub-c",
+            "workspacePaths": [ws_dir],
+            "modelName": "Gemini 4 Hydrogen (Low)",
+            "lastUserInput": "",
+            "invocationNum": 0,
+        },
+        host="antigravity",
+    )
+    process_hook_payload(
+        {"hookEventName": "Stop", "conversationId": "conv-parent-2", "terminationReason": "NO_TOOL_CALL"},
+        host="antigravity",
+    )
+    # Parent wakes up on PreInvocation before subagent stops -> must keep exact same run_id!
+    process_hook_payload(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-parent-2",
+            "workspacePaths": [ws_dir],
+            "modelName": "Gemini 4 Neon (High)",
+            "lastUserInput": "长任务分析",
+            "invocationNum": 2,
+        },
+        host="antigravity",
+    )
+    assert {r["conversation_id"]: r for r in read_active_runs(running_only=True)}["conv-parent-2"]["run_id"] == rid2
+
+    # Simulate stale_closed on active_runs.json -> touch_active_run MUST revive it back to running!
+    ar_path = get_active_runs_path()
+    ar_data = json.loads(ar_path.read_text(encoding="utf-8"))
+    for item in ar_data["runs"]:
+        if item["run_id"] == rid2:
+            item["status"] = "completed"
+            item["stale_closed"] = True
+            item["ended_at"] = time.time() - 10.0
+    ar_path.write_text(json.dumps(ar_data), encoding="utf-8")
+    assert touch_active_run(rid2) is True
+    assert {r["run_id"]: r for r in read_active_runs(running_only=True)}[rid2]["status"] == "running"
+
+
+def test_antigravity_transcript_watcher_math_worker_filter_quote_safety_and_privacy_canary(monkeypatch, tmp_path: Path):
+    from datetime import datetime, timezone
+    from dual_ai.antigravity_watcher import (
+        AntigravityTranscriptWatcher,
+        get_antigravity_usage_status,
+        import_antigravity_history,
+    )
+
+    dual_home = tmp_path / "dual_home"
+    brain_dir = tmp_path / "agy_brain"
+    monkeypatch.setenv("DUAL_AI_HOME", str(dual_home))
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path / "agy_root"))
+    db = dual_home / "usage_stats.sqlite3"
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    canary = "AGY_PRIVACY_CANARY_88421"
+
+    def _mk_transcript(cid: str, lines: list[str], partial: str = "") -> Path:
+        p = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(lines) + "\n" + partial, encoding="utf-8")
+        return p
+
+    # 1. Normal Gemini conversation that QUOTES [DUAL_AI_WORKER] in user prose (MUST NOT be skipped!)
+    t_normal = _mk_transcript(
+        "conv-normal-gemini",
+        [
+            json.dumps({"type": "USER_INPUT", "content": f"请解释为什么代码里有 [DUAL_AI_WORKER] 标记？{canary}"}),
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "created_at": now_iso,
+                "model": "gemini-4-neon-high",
+                "input_tokens": 1200,
+                "cache_read_tokens": 4800,
+                "output_tokens": 500,
+                "response": canary,
+            }),
+        ],
+        partial='{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"' + now_iso + '","model":"gemini-4-hydrogen-low","input_tokens":',
+    )
+
+    # 2. Internal [DUAL_AI_WORKER] worker transcript (MUST be skipped so zero double-counting with /dual-ai!)
+    _mk_transcript(
+        "conv-internal-worker",
+        [
+            json.dumps({"type": "USER_INPUT", "content": "[DUAL_AI_WORKER] 你是只读协作者，请审查如下改动"}),
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "created_at": now_iso,
+                "model": "claude-opus-5-5-high",
+                "input_tokens": 9000,
+                "cache_read_tokens": 1000,
+                "output_tokens": 500,
+            }),
+        ],
+    )
+
+    watcher = AntigravityTranscriptWatcher(brain_dir=brain_dir, db_path=db)
+    r1 = watcher.poll_once()
+    assert r1["inserted"] == 1
+
+    # Verify exact math: total_in = 1200 + 4800 = 6000, cached = 4800, output = 500, total = 6500
+    agy_sum = get_usage_summary(db_path=db, source_filter="antigravity")
+    assert agy_sum["all_time"]["input_tokens"] == 6000
+    assert agy_sum["all_time"]["cached_tokens"] == 4800
+    assert agy_sum["all_time"]["output_tokens"] == 500
+    assert agy_sum["all_time"]["total_tokens"] == 6500
+    assert agy_sum["source_totals"]["antigravity"] == 6500
+
+    # Complete the partial line -> next poll picks up step 2 cleanly (+1000 tokens -> 7500 total)
+    with t_normal.open("a", encoding="utf-8") as fh:
+        fh.write('300,"cache_read_tokens":500,"output_tokens":200}\n')
+    r2 = watcher.poll_once()
+    assert r2["inserted"] == 1
+    agy_sum2 = get_usage_summary(db_path=db, source_filter="antigravity")
+    assert agy_sum2["all_time"]["total_tokens"] == 7500
+    today_cell = [c for c in agy_sum2["activity"]["heatmap_days"] if c["total_tokens"] > 0][-1]
+    assert today_cell["agy_tokens"] == 7500
+
+    # Idempotent history import must insert 0 duplicates and skip worker file
+    imp1 = import_antigravity_history(brain_dir=brain_dir, db_path=db)
+    assert imp1["files_scanned"] == 2
+    assert imp1["files_skipped_worker"] == 1
+    assert imp1["events_inserted"] == 0
+
+    # Reset epoch guard: reset prevents resurrection on subsequent import
+    reset_usage(db_path=db)
+    assert get_usage_summary(db_path=db, source_filter="antigravity")["all_time"]["total_tokens"] == 0
+    imp2 = import_antigravity_history(brain_dir=brain_dir, db_path=db)
+    assert imp2["events_inserted"] == 0
+
+    # Privacy canary: ZERO occurrences anywhere in DUAL_AI_HOME
+    for p in dual_home.rglob("*"):
+        if p.is_file():
+            assert canary.encode("utf-8") not in p.read_bytes(), f"Privacy canary leaked into {p}"
+
+    st = get_antigravity_usage_status(brain_dir=brain_dir, db_path=db)
+    assert st["brain_dir_exists"] is True
+    assert st["transcript_files_count"] == 2
+    assert st["unimported_history_available"] is True

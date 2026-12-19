@@ -19,6 +19,7 @@ from typing import Any
 import uuid
 
 from dual_ai import __version__
+from dual_ai.antigravity_watcher import get_antigravity_usage_status, import_antigravity_history
 from dual_ai.codex_watcher import get_codex_linkage_status, import_codex_history
 from dual_ai.config import get_history_dir, load_config
 from dual_ai.events import (
@@ -465,7 +466,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "source_filter": {"type": "string", "enum": ["all", "dual", "codex"], "default": "all"},
+                "source_filter": {"type": "string", "enum": ["all", "dual", "antigravity", "codex"], "default": "all"},
                 "year": {"type": ["integer", "null"]},
             },
             "additionalProperties": False,
@@ -502,6 +503,26 @@ TOOLS: list[dict[str, Any]] = [
         },
         "_meta": APP_ONLY_META,
     },
+    {
+        "name": "dual_ai_app_antigravity_status",
+        "description": "App-only: inspect read-only Antigravity Gemini/Claude transcript token watcher status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_import_antigravity_history",
+        "description": "App-only: explicitly and idempotently import historical Antigravity transcript.jsonl Gemini/Claude tokens.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
 ]
 
 _FAST_METHODS = frozenset({"initialize", "ping", "resources/list", "resources/read", "tools/list"})
@@ -517,6 +538,7 @@ _FAST_APP_TOOLS = frozenset(
         "dual_ai_app_usage_stats",
         "dual_ai_app_usage_reset",
         "dual_ai_app_codex_status",
+        "dual_ai_app_antigravity_status",
     }
 )
 
@@ -1329,10 +1351,16 @@ def handle_mcp_request(
                 yr_val = int(yr_raw) if isinstance(yr_raw, int) else None
                 stats = redact_obj(get_usage_summary(source_filter=sf, year=yr_val))
                 clink = redact_obj(get_codex_linkage_status())
+                alink = redact_obj(get_antigravity_usage_status())
                 return ok(
                     {
                         "content": [{"type": "text", "text": f"today {stats.get('today', {}).get('total_tokens', 0)} tokens"}],
-                        "structuredContent": {"ok": True, "usage": stats, "codex_linkage": clink},
+                        "structuredContent": {
+                            "ok": True,
+                            "usage": stats,
+                            "codex_linkage": clink,
+                            "antigravity_linkage": alink,
+                        },
                         "isError": False,
                     }
                 )
@@ -1340,10 +1368,16 @@ def handle_mcp_request(
             if name == "dual_ai_app_usage_reset":
                 stats = redact_obj(reset_usage())
                 clink = redact_obj(get_codex_linkage_status())
+                alink = redact_obj(get_antigravity_usage_status())
                 return ok(
                     {
                         "content": [{"type": "text", "text": "usage stats cleared"}],
-                        "structuredContent": {"ok": True, "usage": stats, "codex_linkage": clink},
+                        "structuredContent": {
+                            "ok": True,
+                            "usage": stats,
+                            "codex_linkage": clink,
+                            "antigravity_linkage": alink,
+                        },
                         "isError": False,
                     }
                 )
@@ -1362,11 +1396,48 @@ def handle_mcp_request(
                 imp = redact_obj(import_codex_history())
                 stats = redact_obj(get_usage_summary())
                 clink = redact_obj(get_codex_linkage_status())
+                alink = redact_obj(get_antigravity_usage_status())
                 _invalidate_runtime_cache()
                 return ok(
                     {
                         "content": [{"type": "text", "text": f"imported {imp.get('events_inserted', 0)} codex events"}],
-                        "structuredContent": {"ok": True, "import_result": imp, "usage": stats, "codex_linkage": clink},
+                        "structuredContent": {
+                            "ok": True,
+                            "import_result": imp,
+                            "usage": stats,
+                            "codex_linkage": clink,
+                            "antigravity_linkage": alink,
+                        },
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_antigravity_status":
+                alink = redact_obj(get_antigravity_usage_status())
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"antigravity transcripts={alink.get('transcript_files_count', 0)}"}],
+                        "structuredContent": {"ok": True, "antigravity_linkage": alink},
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_import_antigravity_history":
+                imp = redact_obj(import_antigravity_history())
+                stats = redact_obj(get_usage_summary())
+                alink = redact_obj(get_antigravity_usage_status())
+                clink = redact_obj(get_codex_linkage_status())
+                _invalidate_runtime_cache()
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"imported {imp.get('events_inserted', 0)} antigravity events"}],
+                        "structuredContent": {
+                            "ok": True,
+                            "import_result": imp,
+                            "usage": stats,
+                            "antigravity_linkage": alink,
+                            "codex_linkage": clink,
+                        },
                         "isError": False,
                     }
                 )

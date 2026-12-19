@@ -284,7 +284,7 @@ fn read_active_runs_state() -> Option<ActiveRunsState> {
                 .unwrap_or("running")
                 .to_string();
             let src = entry.get("source").and_then(|x| x.as_str()).unwrap_or("");
-            let stale_sec = if src == "dual" { 600.0 } else { 300.0 };
+            let stale_sec = if src == "dual" || src == "chat" { 600.0 } else { 300.0 };
             let last_ev_ts = entry
                 .get("last_event_at")
                 .and_then(|x| x.as_f64())
@@ -1159,7 +1159,7 @@ async fn get_usage_stats(source_filter: Option<String>, year: Option<i32>) -> Re
     let sf = source_filter
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "all" | "dual" | "codex"))
+        .filter(|s| matches!(s.as_str(), "all" | "dual" | "antigravity" | "codex"))
         .unwrap_or_else(|| "all".to_string());
     let yr_str = year.filter(|y| (2000..=2100).contains(y)).map(|y| y.to_string());
     tauri::async_runtime::spawn_blocking(move || {
@@ -1197,6 +1197,24 @@ async fn get_codex_status() -> Result<Value, String> {
 async fn import_codex_history() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         run_dual_ai_cli_json(&["codex", "import-history"], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_antigravity_status() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["antigravity", "status"], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_antigravity_history() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["antigravity", "import-history"], None, false)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1655,6 +1673,8 @@ pub fn run() {
             reset_usage_stats,
             get_codex_status,
             import_codex_history,
+            get_antigravity_status,
+            import_antigravity_history,
             open_downloaded_installer,
             reveal_in_folder,
             open_release_url,

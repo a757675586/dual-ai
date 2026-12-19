@@ -99,6 +99,12 @@ const ui = mountDualAIGlassUI({
   async importCodexHistory() {
     return apiPost("/api/codex/import-history", {});
   },
+  async getAntigravityStatus() {
+    return apiGet("/api/antigravity/status");
+  },
+  async importAntigravityHistory() {
+    return apiPost("/api/antigravity/import-history", {});
+  },
 });
 
 window.__DUAL_AI_UI__ = ui;

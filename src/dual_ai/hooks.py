@@ -32,6 +32,7 @@ from dual_ai.events import (
     load_run_events,
     post_hud_event,
     sanitize_run_id,
+    touch_active_run,
 )
 from dual_ai.security import redact_secrets
 
@@ -76,6 +77,29 @@ def _prune_pending_subagents(items: Any, now: float) -> list[dict[str, Any]]:
     return out[-12:]
 
 
+def _has_open_subagents_for_parent(
+    sessions: dict[str, Any],
+    parent_conv_id: str,
+    parent_run_id: str,
+    now: float,
+    *,
+    exclude_conv_id: str = "",
+) -> bool:
+    """Return True if any attached subagent is still open (<600s) or pending (<25s) for this parent."""
+    for cid_k, rec in sessions.items():
+        if cid_k.startswith("__") or cid_k == exclude_conv_id or not isinstance(rec, dict):
+            continue
+        if str(rec.get("attached_parent_run_id") or "") == parent_run_id and not bool(rec.get("closed")):
+            upd = float(rec.get("updated_ts") or rec.get("started_ts") or 0.0)
+            if (now - upd) < 600.0:
+                return True
+    pend = _prune_pending_subagents(sessions.get("__pending_subagents__"), now)
+    for item in pend:
+        if str(item.get("parent_conv_id") or "") == parent_conv_id:
+            return True
+    return False
+
+
 def _prune_pending_dual_handoffs(items: Any, now: float) -> list[dict[str, Any]]:
     if not isinstance(items, list):
         return []
@@ -89,26 +113,78 @@ def _prune_pending_dual_handoffs(items: Any, now: float) -> list[dict[str, Any]]
     return out[-12:]
 
 
-def _fetch_antigravity_conversation_meta(conv_id: str) -> dict[str, str]:
-    """Best-effort loopback lookup via documented ConversationService/GetConversation (fail-open, <=180ms)."""
-    cid = str(conv_id or "").strip()
-    if not cid or cid.endswith("-default"):
+def _get_title_cache_path() -> Path:
+    return get_events_dir() / "title_cache.json"
+
+
+def _load_title_cache() -> dict[str, dict[str, Any]]:
+    path = _get_title_cache_path()
+    if not path.is_file():
         return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _read_transcript_opening_title(conv_id: str) -> str:
+    """Fallback: extract opening topic from documented transcript.jsonl first USER_INPUT."""
+    cid = str(conv_id or "").strip()
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return ""
+    env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    brain_dir = (Path(env_dir) / "brain") if env_dir else (Path.home() / ".gemini" / "antigravity" / "brain")
+    tp = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tp.is_file():
+        return ""
+    try:
+        with tp.open("rb") as fh:
+            for _ in range(20):
+                raw = fh.readline(131072)
+                if not raw or not raw.endswith(b"\n"):
+                    break
+                if b'"USER_INPUT"' not in raw:
+                    continue
+                ev = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(ev, dict) and ev.get("type") == "USER_INPUT":
+                    txt = str(ev.get("content") or "").strip()
+                    if txt.lstrip().startswith("[DUAL_AI_WORKER]"):
+                        return ""
+                    txt = re.sub(r"</?USER_REQUEST>", " ", txt, flags=re.IGNORECASE).strip()
+                    return _extract_dialog_title(txt)
+    except Exception:
+        return ""
+    return ""
+
+
+def sync_antigravity_titles(*, force: bool = False) -> dict[str, Any]:
+    """Sync official sidebar titles via documented ConversationService/ListConversations (never persists tokens)."""
     addr = str(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
     csrf = str(os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
     if not addr or not csrf:
-        return {}
+        return {"ok": False, "synced": 0, "reason": "no_env"}
     parsed = urlsplit(f"http://{addr}" if "://" not in addr else addr)
     host = (parsed.hostname or "").lower()
     if host not in ("127.0.0.1", "localhost", "::1") or not parsed.port:
-        return {}
+        return {"ok": False, "synced": 0, "reason": "non_loopback"}
+
+    cache_path = _get_title_cache_path()
+    now = time.time()
+    if not force and cache_path.is_file():
+        try:
+            if (now - cache_path.stat().st_mtime) < 45.0:
+                return {"ok": True, "synced": 0, "cached": True}
+        except OSError:
+            pass
+
     conn: http.client.HTTPConnection | None = None
     try:
-        conn = http.client.HTTPConnection(host, int(parsed.port), timeout=0.18)
-        body = json.dumps({"conversationId": cid}).encode("utf-8")
+        conn = http.client.HTTPConnection(host, int(parsed.port), timeout=0.6)
+        body = json.dumps({"pageSize": 60, "includeArchived": False}).encode("utf-8")
         conn.request(
             "POST",
-            "/product.v1.ConversationService/GetConversation",
+            "/product.v1.ConversationService/ListConversations",
             body=body,
             headers={
                 "Content-Type": "application/json",
@@ -117,34 +193,173 @@ def _fetch_antigravity_conversation_meta(conv_id: str) -> dict[str, str]:
             },
         )
         resp = conn.getresponse()
-        raw = resp.read(32768)
+        raw = resp.read(512 * 1024)
         if resp.status != 200:
-            return {}
+            return {"ok": False, "synced": 0, "status": resp.status}
         data = json.loads(raw.decode("utf-8", errors="replace"))
-        if not isinstance(data, dict):
-            return {}
-        ann = data.get("annotations") if isinstance(data.get("annotations"), dict) else {}
-        st = data.get("state") if isinstance(data.get("state"), dict) else {}
-        meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-        title = " ".join(str(ann.get("title") or st.get("summary") or "").split()).strip()[:48]
-        parent_id = str(meta.get("parentConversationId") or "").strip()
-        root_id = str(meta.get("rootConversationId") or "").strip()
-        out: dict[str, str] = {}
-        if title:
-            out["title"] = redact_secrets(title)[:48]
-        if parent_id:
-            out["parent_conv_id"] = parent_id
-        if root_id:
-            out["root_conv_id"] = root_id
-        return out
+        convs = data.get("conversations") if isinstance(data, dict) else None
+        if not isinstance(convs, list):
+            return {"ok": False, "synced": 0, "reason": "invalid_response"}
+
+        cache = _load_title_cache()
+        synced = 0
+        title_map: dict[str, str] = {}
+        for item in convs:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()
+            if not cid:
+                continue
+            ann = item.get("annotations") if isinstance(item.get("annotations"), dict) else {}
+            st = item.get("state") if isinstance(item.get("state"), dict) else {}
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            title = " ".join(str(ann.get("title") or st.get("summary") or "").split()).strip()[:48]
+            if not title:
+                continue
+            safe_title = redact_secrets(title)[:48]
+            entry: dict[str, Any] = {"title": safe_title, "updated_at": now}
+            p_cid = str(meta.get("parentConversationId") or "").strip()
+            if p_cid:
+                entry["parent_conv_id"] = p_cid
+            cache[cid] = entry
+            title_map[cid] = safe_title
+            synced += 1
+
+        # Keep bounded cache (most recent 250 conversations)
+        if len(cache) > 250:
+            keep = sorted(
+                cache.items(),
+                key=lambda kv: float((kv[1] or {}).get("updated_at") or 0.0) if isinstance(kv[1], dict) else 0.0,
+                reverse=True,
+            )[:250]
+            cache = dict(keep)
+        _atomic_write_text(cache_path, json.dumps(cache, ensure_ascii=False) + "\n")
+
+        # Immediately upgrade any open hook_sessions & active_runs entries to official titles
+        updated_runs = 0
+        if title_map:
+            sessions_path = get_hook_sessions_path()
+            lock_path = get_events_dir() / "hooks.lock"
+            with cross_process_lock(lock_path, timeout_sec=1.5):
+                sessions = _load_sessions_unlocked(sessions_path)
+                sess_dirty = False
+                for cid_k, rec in sessions.items():
+                    if cid_k.startswith("__") or not isinstance(rec, dict) or rec.get("is_subagent"):
+                        continue
+                    off_t = title_map.get(cid_k)
+                    if off_t and (rec.get("dialog_title") != off_t or not rec.get("title_is_official")):
+                        rec["dialog_title"] = off_t
+                        rec["title_is_official"] = True
+                        sess_dirty = True
+                if sess_dirty:
+                    _save_sessions_unlocked(sessions_path, sessions)
+
+            from dual_ai.events import get_active_runs_path
+
+            ar_path = get_active_runs_path()
+            ev_lock = get_events_dir() / "events.lock"
+            with cross_process_lock(ev_lock, timeout_sec=1.5):
+                if ar_path.is_file():
+                    try:
+                        ar_raw = json.loads(ar_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        ar_raw = None
+                    if isinstance(ar_raw, dict) and isinstance(ar_raw.get("runs"), list):
+                        ar_dirty = False
+                        for run_obj in ar_raw["runs"]:
+                            if not isinstance(run_obj, dict) or run_obj.get("is_subagent"):
+                                continue
+                            rcid = str(run_obj.get("conversation_id") or "").strip()
+                            off_t = title_map.get(rcid)
+                            if off_t and (run_obj.get("dialog_title") != off_t or not run_obj.get("title_is_official")):
+                                run_obj["dialog_title"] = off_t
+                                run_obj["title_is_official"] = True
+                                ar_dirty = True
+                                updated_runs += 1
+                        if ar_dirty:
+                            ar_raw["revision"] = int(ar_raw.get("revision") or 0) + 1
+                            ar_raw["updated_at"] = now
+                            _atomic_write_text(ar_path, json.dumps(ar_raw, ensure_ascii=False) + "\n")
+
+        return {"ok": True, "synced": synced, "updated_active_runs": updated_runs}
     except Exception:
-        return {}
+        return {"ok": False, "synced": 0}
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
+
+
+def _fetch_antigravity_conversation_meta(conv_id: str) -> dict[str, str]:
+    """Best-effort loopback lookup via documented ConversationService/GetConversation + local title cache."""
+    cid = str(conv_id or "").strip()
+    if not cid or cid.endswith("-default"):
+        return {}
+    addr = str(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    csrf = str(os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if addr and csrf:
+        parsed = urlsplit(f"http://{addr}" if "://" not in addr else addr)
+        host = (parsed.hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1") and parsed.port:
+            conn: http.client.HTTPConnection | None = None
+            try:
+                conn = http.client.HTTPConnection(host, int(parsed.port), timeout=0.18)
+                body = json.dumps({"conversationId": cid}).encode("utf-8")
+                conn.request(
+                    "POST",
+                    "/product.v1.ConversationService/GetConversation",
+                    body=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Connect-Protocol-Version": "1",
+                        "x-antigravity-csrf-token": csrf,
+                    },
+                )
+                resp = conn.getresponse()
+                raw = resp.read(32768)
+                if resp.status == 200:
+                    data = json.loads(raw.decode("utf-8", errors="replace"))
+                    if isinstance(data, dict):
+                        conv = data.get("conversation") if isinstance(data.get("conversation"), dict) else data
+                        ann = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
+                        st = conv.get("state") if isinstance(conv.get("state"), dict) else {}
+                        meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+                        title = " ".join(str(ann.get("title") or st.get("summary") or "").split()).strip()[:48]
+                        parent_id = str(meta.get("parentConversationId") or "").strip()
+                        root_id = str(meta.get("rootConversationId") or "").strip()
+                        out: dict[str, str] = {}
+                        if title:
+                            out["title"] = redact_secrets(title)[:48]
+                        if parent_id:
+                            out["parent_conv_id"] = parent_id
+                        if root_id:
+                            out["root_conv_id"] = root_id
+                        if out:
+                            return out
+            except Exception:
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    # Fallback 1: Official title cache populated via documented ListConversations (never stores credentials)
+    cached = _load_title_cache().get(cid)
+    if isinstance(cached, dict):
+        out_c: dict[str, str] = {}
+        ct = str(cached.get("title") or "").strip()
+        if ct:
+            out_c["title"] = redact_secrets(ct)[:48]
+        pc = str(cached.get("parent_conv_id") or "").strip()
+        if pc:
+            out_c["parent_conv_id"] = pc
+        if out_c:
+            return out_c
+    return {}
 _EFFORT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:\bextra\s*high\b|\bxhigh\b|-xhigh\b)", re.IGNORECASE), "xhigh"),
     (re.compile(r"(?:\bhigh\b|-high\b)", re.IGNORECASE), "high"),
@@ -403,17 +618,72 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
             sessions = _load_sessions_unlocked(sessions_path)
             existing = sessions.get(conv_id) if isinstance(sessions.get(conv_id), dict) else None
 
-            # If this conversation is already attached as a subagent under a parent run, keep it rolled up
+            # If this conversation is already attached as a subagent under a parent run, keep parent alive & fresh
             if existing and existing.get("attached_parent_run_id"):
                 existing["updated_ts"] = now
+                p_cid = str(existing.get("parent_conv_id") or "")
+                p_rid = str(existing.get("attached_parent_run_id") or "")
+                if p_cid and isinstance(sessions.get(p_cid), dict):
+                    sessions[p_cid]["updated_ts"] = now
+                if p_rid and has_run_history(p_rid) and not _is_run_closed_on_disk(p_rid) and (now - float(existing.get("last_hb_ts") or 0.0)) >= 3.0:
+                    existing["last_hb_ts"] = now
+                    hb_bus = RunEventBus(p_rid, hud_config=hud_cfg, persist_history=True, emit_hud=False, wake_hud=False, attach_existing=True)
+                    role_lbl = str(existing.get("subagent_role") or "Subagent")
+                    pending_hud_events.append(
+                        hb_bus.emit(
+                            "phase.changed",
+                            phase="route",
+                            node=str(existing.get("node") or model_info["node"]),
+                            model=str(existing.get("model") or model_info["display_model"]),
+                            effort=str(existing.get("effort") or model_info["effort"]),
+                            summary=f"子代理 · {role_lbl} 正在执行…",
+                            payload={"is_subagent": True, "subagent_role": role_lbl},
+                        )
+                    )
                 sessions[conv_id] = existing
                 _save_sessions_unlocked(sessions_path, sessions)
+                if hud_enabled:
+                    for ev in pending_hud_events:
+                        post_hud_event(ev)
+                return response
+
+            # If parent was waiting on active subagents and just woke up, seamlessly resume its existing run!
+            if (
+                existing is not None
+                and bool(existing.get("parent_waiting_subagents"))
+                and not bool(existing.get("closed"))
+                and has_run_history(str(existing.get("run_id") or ""))
+                and not _is_run_closed_on_disk(str(existing.get("run_id") or ""))
+            ):
+                existing["parent_waiting_subagents"] = False
+                existing["updated_ts"] = now
+                existing["last_hb_ts"] = now
+                existing["node"] = model_info["node"]
+                existing["model"] = model_info["display_model"]
+                existing["effort"] = model_info["effort"]
+                res_bus = RunEventBus(str(existing["run_id"]), hud_config=hud_cfg, persist_history=True, emit_hud=False, wake_hud=False, attach_existing=True)
+                pending_hud_events.append(
+                    res_bus.emit(
+                        "worker.started",
+                        phase="route",
+                        node=model_info["node"],
+                        model=model_info["display_model"],
+                        effort=model_info["effort"],
+                        summary="子代理已返回，主控模型继续处理…",
+                        payload={"provider_id": host, "provider_label": model_info["provider_label"]},
+                    )
+                )
+                sessions[conv_id] = existing
+                _save_sessions_unlocked(sessions_path, sessions)
+                if hud_enabled:
+                    for ev in pending_hud_events:
+                        post_hud_event(ev)
                 return response
 
             is_fresh_open = (
                 existing is not None
                 and not bool(existing.get("closed"))
-                and (now - float(existing.get("updated_ts") or existing.get("started_ts") or 0.0)) < 300.0
+                and (now - float(existing.get("updated_ts") or existing.get("started_ts") or 0.0)) < 600.0
                 and has_run_history(str(existing.get("run_id") or ""))
                 and not _is_run_closed_on_disk(str(existing.get("run_id") or ""))
             )
@@ -465,19 +735,24 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 prev_title = str((existing or {}).get("dialog_title") or "").strip()
                 prev_official = bool((existing or {}).get("title_is_official", False))
                 new_title = _extract_dialog_title(raw_input)
-                # Prefer official sidebar chat title -> existing conversation title -> first meaningful prompt
+                # Prefer official sidebar chat title -> existing official title -> transcript opening prompt -> existing/current prompt
                 if official_title:
                     dialog_title = official_title
                     title_is_official = True
                 elif prev_official and prev_title:
                     dialog_title = prev_title
                     title_is_official = True
-                elif prev_title:
-                    dialog_title = prev_title
-                    title_is_official = False
                 else:
-                    dialog_title = new_title
-                    title_is_official = False
+                    opening_t = _read_transcript_opening_title(conv_id) if host == "antigravity" else ""
+                    if opening_t:
+                        dialog_title = opening_t
+                        title_is_official = False
+                    elif prev_title:
+                        dialog_title = prev_title
+                        title_is_official = False
+                    else:
+                        dialog_title = new_title
+                        title_is_official = False
 
                 is_subagent = bool((existing or {}).get("is_subagent", False)) or bool(meta_parent_cid)
                 subagent_role = str((existing or {}).get("subagent_role") or "").strip()
@@ -728,6 +1003,15 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                             },
                         )
                     )
+                # Keep active_runs fresh during long reading/thinking turns where no matched PreToolUse fires
+                if (now - float(existing.get("last_hb_ts") or existing.get("started_ts") or 0.0)) >= 15.0:
+                    existing["last_hb_ts"] = now
+                    touch_active_run(
+                        str(existing["run_id"]),
+                        now=now,
+                        model=str(existing.get("model") or model_info["display_model"]),
+                        effort=str(existing.get("effort") or model_info["effort"]),
+                    )
                 sessions[conv_id] = existing
                 _save_sessions_unlocked(sessions_path, sessions)
         if hud_enabled:
@@ -759,8 +1043,31 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
 
             existing["updated_ts"] = now
             if existing.get("attached_parent_run_id"):
+                p_cid = str(existing.get("parent_conv_id") or "")
+                p_rid = str(existing.get("attached_parent_run_id") or "")
+                if p_cid and isinstance(sessions.get(p_cid), dict):
+                    sessions[p_cid]["updated_ts"] = now
+                if p_rid and has_run_history(p_rid) and not _is_run_closed_on_disk(p_rid) and (now - float(existing.get("last_hb_ts") or 0.0)) >= 3.0:
+                    existing["last_hb_ts"] = now
+                    stage_key, stage_label, phase_name = _TOOL_STAGE_MAP.get(tool_name, ("tool", "工具执行", "route"))
+                    role_lbl = str(existing.get("subagent_role") or "Subagent")
+                    hb_bus = RunEventBus(p_rid, hud_config=hud_cfg, persist_history=True, emit_hud=False, wake_hud=False, attach_existing=True)
+                    pending_hud_events.append(
+                        hb_bus.emit(
+                            "phase.changed",
+                            phase=phase_name,
+                            node=str(existing.get("node") or model_info["node"]),
+                            model=str(existing.get("model") or model_info["display_model"]),
+                            effort=str(existing.get("effort") or model_info["effort"]),
+                            summary=f"子代理 · {role_lbl} · {stage_label}",
+                            payload={"stage_key": stage_key, "is_subagent": True, "subagent_role": role_lbl},
+                        )
+                    )
                 sessions[conv_id] = existing
                 _save_sessions_unlocked(sessions_path, sessions)
+                if hud_enabled:
+                    for ev in pending_hud_events:
+                        post_hud_event(ev)
                 return response
 
             if tool_name == "invoke_subagent":
@@ -813,6 +1120,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     )
                 existing["merged_dual"] = True
                 existing["source"] = "dual"
+                existing["last_hb_ts"] = now
                 sessions[conv_id] = existing
                 _save_sessions_unlocked(sessions_path, sessions)
                 if hud_enabled:
@@ -827,6 +1135,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
             # Emit concise stage updates only on stage change or every 5th tool call (keeps timeline uncluttered)
             if stage_label != last_stage or tool_count % 5 == 0:
                 existing["last_stage"] = stage_label
+                existing["last_hb_ts"] = now
                 bus = RunEventBus(
                     run_id,
                     hud_config=hud_cfg,
@@ -850,6 +1159,15 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                         },
                     )
                 )
+            elif (now - float(existing.get("last_hb_ts") or existing.get("started_ts") or 0.0)) >= 15.0:
+                existing["last_hb_ts"] = now
+                touch_active_run(
+                    run_id,
+                    now=now,
+                    phase=phase_name,
+                    model=str(existing.get("model") or model_info["display_model"]),
+                    effort=str(existing.get("effort") or model_info["effort"]),
+                )
             sessions[conv_id] = existing
             _save_sessions_unlocked(sessions_path, sessions)
         if hud_enabled:
@@ -868,8 +1186,25 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
             if not existing or bool(existing.get("closed")):
                 return response
             run_id = str(existing.get("run_id") or "")
-            existing["closed"] = True
-            existing["updated_ts"] = now
+            is_attached_sub = bool(existing.get("attached_parent_run_id"))
+
+            # If a parent turn ends while its subagent(s) are still actively running or just spawned,
+            # keep the parent run LIVE so the conversation pill & subagent card remain visible!
+            parent_keep_alive = (
+                not is_attached_sub
+                and term_reason != "USER_CANCELED"
+                and not err_text
+                and term_reason != "ERROR"
+                and _has_open_subagents_for_parent(sessions, conv_id, run_id, now)
+            )
+            if parent_keep_alive:
+                existing["closed"] = False
+                existing["parent_waiting_subagents"] = True
+                existing["updated_ts"] = now
+            else:
+                existing["closed"] = True
+                existing["parent_waiting_subagents"] = False
+                existing["updated_ts"] = now
             sessions[conv_id] = existing
             _save_sessions_unlocked(sessions_path, sessions)
 
@@ -891,8 +1226,20 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 wake_hud=False,
                 attach_existing=True,
             )
-            if existing.get("attached_parent_run_id"):
-                # Attached subagent closes ONLY its own worker card — NEVER closes parent conversation run!
+            if parent_keep_alive:
+                pending_hud_events.append(
+                    bus.emit(
+                        "worker.completed",
+                        phase="route",
+                        node=node_id,
+                        model=disp_model,
+                        effort=effort,
+                        summary="等待子代理返回结果…",
+                        payload={"duration_ms": duration_ms},
+                    )
+                )
+            elif is_attached_sub:
+                # Attached subagent closes its own worker card; only close parent run if parent is waiting AND no siblings/pending remain!
                 if err_text or term_reason == "ERROR":
                     pending_hud_events.append(
                         bus.emit(
@@ -924,6 +1271,28 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                                 "is_subagent": True,
                                 "subagent_role": str(existing.get("subagent_role") or ""),
                             },
+                        )
+                    )
+                p_cid = str(existing.get("parent_conv_id") or "")
+                p_sess = sessions.get(p_cid) if p_cid and isinstance(sessions.get(p_cid), dict) else None
+                if (
+                    p_sess is not None
+                    and bool(p_sess.get("parent_waiting_subagents"))
+                    and not bool(p_sess.get("closed"))
+                    and not _has_open_subagents_for_parent(sessions, p_cid, run_id, now, exclude_conv_id=conv_id)
+                ):
+                    p_sess["closed"] = True
+                    p_sess["parent_waiting_subagents"] = False
+                    p_sess["updated_ts"] = now
+                    sessions[p_cid] = p_sess
+                    _save_sessions_unlocked(sessions_path, sessions)
+                    pending_hud_events.append(
+                        bus.emit(
+                            "run.completed",
+                            phase="verify",
+                            node="hub",
+                            model=str(p_sess.get("model") or disp_model),
+                            summary="子代理已全部完成",
                         )
                     )
             elif err_text or term_reason == "ERROR":

@@ -84,7 +84,7 @@ def read_current_run() -> dict[str, Any] | None:
 
 def _run_stale_timeout_sec(entry: dict[str, Any]) -> float:
     src = str(entry.get("source") or "").lower()
-    return 600.0 if src == "dual" else 300.0
+    return 600.0 if src in ("dual", "chat") else 300.0
 
 
 def _normalize_active_runs_list(raw_runs: Any, *, now: float | None = None, prune_stale: bool = True) -> list[dict[str, Any]]:
@@ -108,6 +108,7 @@ def _normalize_active_runs_list(raw_runs: Any, *, now: float | None = None, prun
         if status == "running" and prune_stale and last_ev_ts > 0 and (ts_now - last_ev_ts) > _run_stale_timeout_sec(entry):
             entry["status"] = "completed"
             entry["ended_at"] = last_ev_ts
+            entry["stale_closed"] = True
             status = "completed"
             ended_ts = last_ev_ts
         if status != "running" and prune_stale and ended_ts > 0 and (ts_now - ended_ts) > 120.0:
@@ -178,6 +179,56 @@ def read_active_runs(*, running_only: bool = False, prune_stale: bool = True) ->
     if running_only:
         return [r for r in runs if str(r.get("status") or "") == "running"]
     return runs
+
+
+def touch_active_run(
+    run_id: str,
+    *,
+    now: float | None = None,
+    phase: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+) -> bool:
+    """Refresh last_event_at (and revive stale-timed-out entries) without adding timeline noise."""
+    safe_id = sanitize_run_id(run_id)
+    if not safe_id:
+        return False
+    ts_now = float(now if now is not None else time.time())
+    lock_path = get_events_dir() / "events.lock"
+    path = get_active_runs_path()
+    with cross_process_lock(lock_path, timeout_sec=1.5):
+        raw = _read_json_with_retry(path, attempts=2)
+        if not isinstance(raw, dict):
+            return False
+        runs_list = _normalize_active_runs_list(raw.get("runs"), now=ts_now, prune_stale=False)
+        entry = next((r for r in runs_list if r["run_id"] == safe_id), None)
+        if entry is None:
+            return False
+        if str(entry.get("status") or "") in ("completed", "error") and not bool(entry.get("stale_closed")):
+            return False
+        entry["status"] = "running"
+        entry.pop("ended_at", None)
+        entry.pop("stale_closed", None)
+        entry["last_event_at"] = ts_now
+        if phase:
+            entry["phase"] = str(phase)
+        if model:
+            entry["model"] = str(model)
+        if effort:
+            entry["effort"] = str(effort)
+        normalized = _normalize_active_runs_list(runs_list, now=ts_now, prune_stale=True)
+        running = [r for r in normalized if str(r.get("status") or "") == "running"]
+        running_ids = {r["run_id"] for r in running}
+        prev_focused = sanitize_run_id(str(raw.get("focused_run_id") or ""))
+        focused = prev_focused if prev_focused in running_ids else safe_id
+        payload = {
+            "revision": int(raw.get("revision") or 0) + 1,
+            "updated_at": ts_now,
+            "focused_run_id": focused,
+            "runs": normalized,
+        }
+        _atomic_write_text(path, json.dumps(payload, ensure_ascii=False) + "\n")
+        return True
 
 
 _ACTIVE_RUNS_LAST_FLUSH: dict[str, tuple[float, str, str, str, str]] = {}
@@ -292,17 +343,22 @@ def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
         if payload.get("upgrade_mode"):
             entry["mode"] = str(payload["upgrade_mode"])
 
-    already_terminal = str(entry.get("status") or "") in ("completed", "error")
+    stale_closed = bool(entry.get("stale_closed"))
+    already_terminal = str(entry.get("status") or "") in ("completed", "error") and not stale_closed
     if ev_type == "run.started" and not already_terminal:
         entry["status"] = "running"
         entry["started_at"] = now
         entry.pop("ended_at", None)
-    elif ev_type == "worker.started" and not already_terminal and str(entry.get("source") or "") in ("dual", "gateway"):
-        entry["status"] = "running"
-        entry.pop("ended_at", None)
+        entry.pop("stale_closed", None)
+    elif ev_type in ("worker.started", "phase.changed", "phase.route") and not already_terminal:
+        if stale_closed or str(entry.get("source") or "") in ("dual", "gateway", "chat"):
+            entry["status"] = "running"
+            entry.pop("ended_at", None)
+            entry.pop("stale_closed", None)
     elif ev_type in ("run.completed", "run.error"):
         entry["status"] = "error" if ev_type == "run.error" else "completed"
         entry["ended_at"] = now
+        entry.pop("stale_closed", None)
 
     normalized = _normalize_active_runs_list(runs_list, now=now, prune_stale=True)
     running = [r for r in normalized if str(r.get("status") or "") == "running"]

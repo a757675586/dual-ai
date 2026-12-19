@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from dual_ai import __version__
+from dual_ai.antigravity_watcher import get_antigravity_usage_status, import_antigravity_history
 from dual_ai.codex_watcher import get_codex_linkage_status, import_codex_history
 from dual_ai.config import (
     bind_http_provider,
@@ -36,7 +37,7 @@ from dual_ai.usage_store import get_usage_summary, reset_usage
 
 KNOWN_ALIASES = (*sorted(ALIAS_FAMILY.keys()), "codex")
 WORKFLOW_MODES = ("auto", "status", "debate", "swarm", *ROUTES.keys())
-MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models", "usage", "codex")
+MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models", "usage", "codex", "antigravity")
 
 
 def _ensure_utf8_stdio() -> None:
@@ -391,16 +392,30 @@ def _handle_usage(argv: list[str]) -> int:
     try:
         parser = argparse.ArgumentParser(prog="dual-ai usage", description="查看或重置 Token 用量统计。")
         parser.add_argument("action", nargs="?", default="stats", choices=("stats", "reset"))
-        parser.add_argument("--source", default="all", choices=("all", "dual", "codex"))
+        parser.add_argument("--source", default="all", choices=("all", "dual", "antigravity", "codex"))
         parser.add_argument("--year", type=int, default=None)
         parser.add_argument("--json", action="store_true", help="输出 JSON（默认已为 JSON）")
         opts = parser.parse_args(argv)
         if opts.action == "reset":
             stats = reset_usage()
-            _print_json({"ok": True, "usage": stats, "codex_linkage": get_codex_linkage_status()})
+            _print_json(
+                {
+                    "ok": True,
+                    "usage": stats,
+                    "codex_linkage": get_codex_linkage_status(),
+                    "antigravity_linkage": get_antigravity_usage_status(),
+                }
+            )
             return 0
         stats = get_usage_summary(source_filter=opts.source, year=opts.year)
-        _print_json({"ok": True, "usage": stats, "codex_linkage": get_codex_linkage_status()})
+        _print_json(
+            {
+                "ok": True,
+                "usage": stats,
+                "codex_linkage": get_codex_linkage_status(),
+                "antigravity_linkage": get_antigravity_usage_status(),
+            }
+        )
         return 0
     except Exception as exc:
         _print_json({"ok": False, "error": redact_secrets(str(exc))})
@@ -416,9 +431,52 @@ def _handle_codex(argv: list[str]) -> int:
         if opts.action == "import-history":
             imp = import_codex_history()
             stats = get_usage_summary()
-            _print_json({"ok": True, "import_result": imp, "usage": stats, "codex_linkage": get_codex_linkage_status()})
+            _print_json(
+                {
+                    "ok": True,
+                    "import_result": imp,
+                    "usage": stats,
+                    "codex_linkage": get_codex_linkage_status(),
+                    "antigravity_linkage": get_antigravity_usage_status(),
+                }
+            )
             return 0
         _print_json({"ok": True, "codex_linkage": get_codex_linkage_status()})
+        return 0
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+
+
+def _handle_antigravity(argv: list[str]) -> int:
+    try:
+        parser = argparse.ArgumentParser(
+            prog="dual-ai antigravity",
+            description="Antigravity Gemini/Claude 对话 transcript 零侵入只读统计、历史导入与官方标题同步。",
+        )
+        parser.add_argument("action", nargs="?", default="status", choices=("status", "import-history", "sync-titles"))
+        parser.add_argument("--json", action="store_true", help="输出 JSON（默认已为 JSON）")
+        opts = parser.parse_args(argv)
+        if opts.action == "sync-titles":
+            from dual_ai.hooks import sync_antigravity_titles
+
+            res = sync_antigravity_titles(force=True)
+            _print_json(res)
+            return 0 if res.get("ok") else 1
+        if opts.action == "import-history":
+            imp = import_antigravity_history()
+            stats = get_usage_summary()
+            _print_json(
+                {
+                    "ok": True,
+                    "import_result": imp,
+                    "usage": stats,
+                    "antigravity_linkage": get_antigravity_usage_status(),
+                    "codex_linkage": get_codex_linkage_status(),
+                }
+            )
+            return 0
+        _print_json({"ok": True, "antigravity_linkage": get_antigravity_usage_status()})
         return 0
     except Exception as exc:
         _print_json({"ok": False, "error": redact_secrets(str(exc))})
@@ -429,6 +487,14 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
     _ensure_utf8_stdio()
     if os.environ.get("DUAL_AI_WORKER"):
         sys.exit("协作者不能递归分配任务。")
+
+    if os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN") and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from dual_ai.hooks import sync_antigravity_titles
+
+            sync_antigravity_titles(force=False)
+        except Exception:
+            pass
 
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] in ("-V", "--version"):
@@ -466,6 +532,8 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             sys.exit(_handle_usage(rest))
         if sub == "codex":
             sys.exit(_handle_codex(rest))
+        if sub == "antigravity":
+            sys.exit(_handle_antigravity(rest))
         if sub == "mcp":
             from dual_ai.mcp_server import serve_mcp_stdio
 

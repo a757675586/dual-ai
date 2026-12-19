@@ -1431,6 +1431,7 @@ class DualAIGatewayServer:
         self._request_count = 0
         self._lock = threading.Lock()
         self._codex_watcher: Any = None
+        self._agy_watcher: Any = None
 
     def _inc_requests(self) -> int:
         with self._lock:
@@ -1486,6 +1487,13 @@ class DualAIGatewayServer:
                 self._codex_watcher.start()
             except Exception:
                 self._codex_watcher = None
+            try:
+                from dual_ai.antigravity_watcher import AntigravityTranscriptWatcher
+
+                self._agy_watcher = AntigravityTranscriptWatcher()
+                self._agy_watcher.start()
+            except Exception:
+                self._agy_watcher = None
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -1495,6 +1503,12 @@ class DualAIGatewayServer:
             except Exception:
                 pass
             self._codex_watcher = None
+        if self._agy_watcher is not None:
+            try:
+                self._agy_watcher.stop()
+            except Exception:
+                pass
+            self._agy_watcher = None
         httpd = self._httpd
         if httpd is not None:
             try:
@@ -2568,6 +2582,39 @@ def ensure_gateway_running(*, force: bool = False, wait_ready_sec: float = 2.0) 
         return status
 
 
+_LINKAGE_CACHE_LOCK = threading.Lock()
+_LINKAGE_CACHE: dict[str, Any] = {"ts": 0.0, "port": 0, "codex": {}, "antigravity": {}}
+
+
+def _get_cached_linkage_info(active_port: int, *, probe_live: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    now = time.monotonic()
+    with _LINKAGE_CACHE_LOCK:
+        if _LINKAGE_CACHE["ts"] > 0 and _LINKAGE_CACHE["port"] == active_port and (now - _LINKAGE_CACHE["ts"]) < 20.0:
+            return dict(_LINKAGE_CACHE["codex"]), dict(_LINKAGE_CACHE["antigravity"])
+    if not probe_live:
+        return {}, {}
+    codex_link: dict[str, Any] = {}
+    agy_link: dict[str, Any] = {}
+    try:
+        from dual_ai.codex_watcher import get_codex_linkage_status
+
+        codex_link = get_codex_linkage_status(gateway_port=active_port)
+    except Exception:
+        codex_link = {}
+    try:
+        from dual_ai.antigravity_watcher import get_antigravity_usage_status
+
+        agy_link = get_antigravity_usage_status()
+    except Exception:
+        agy_link = {}
+    with _LINKAGE_CACHE_LOCK:
+        _LINKAGE_CACHE["ts"] = time.monotonic()
+        _LINKAGE_CACHE["port"] = active_port
+        _LINKAGE_CACHE["codex"] = dict(codex_link)
+        _LINKAGE_CACHE["antigravity"] = dict(agy_link)
+    return codex_link, agy_link
+
+
 def get_gateway_runtime_status(
     *,
     cfg: dict[str, Any] | None = None,
@@ -2590,13 +2637,7 @@ def get_gateway_runtime_status(
     running = live_health is not None
     active_port = int((live_health or {}).get("port") or port)
     active_host = str((live_health or {}).get("host") or host)
-    codex_link: dict[str, Any] = {}
-    try:
-        from dual_ai.codex_watcher import get_codex_linkage_status
-
-        codex_link = get_codex_linkage_status(gateway_port=active_port)
-    except Exception:
-        codex_link = {}
+    codex_link, agy_link = _get_cached_linkage_info(active_port, probe_live=probe_live)
     return {
         "gateway": {
             "enabled": bool(gw_cfg.get("enabled", True)),
@@ -2626,6 +2667,7 @@ def get_gateway_runtime_status(
         "registry": build_registry_summary(conf),
         "hooks_installed": is_antigravity_hooks_installed(),
         "codex_linkage": codex_link,
+        "antigravity_linkage": agy_link,
     }
 
 

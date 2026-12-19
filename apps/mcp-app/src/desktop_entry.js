@@ -88,6 +88,12 @@ const ui = mountDualAIGlassUI({
   async importCodexHistory() {
     return invoke("import_codex_history");
   },
+  async getAntigravityStatus() {
+    return invoke("get_antigravity_status");
+  },
+  async importAntigravityHistory() {
+    return invoke("import_antigravity_history");
+  },
   async openDownloadedInstaller(path, expectedSha256) {
     return invoke("open_downloaded_installer", { path, expectedSha256 });
   },

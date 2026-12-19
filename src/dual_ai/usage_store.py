@@ -36,7 +36,7 @@ def _today_str(now_ts: float | None = None) -> str:
 
 def _normalize_source_filter(source_filter: str | None) -> str:
     val = str(source_filter or "all").strip().lower()
-    if val in ("dual", "codex", "all"):
+    if val in ("dual", "codex", "antigravity", "all"):
         return val
     return "all"
 
@@ -45,8 +45,10 @@ def _source_where_clause(source_filter: str) -> tuple[str, tuple[Any, ...]]:
     sf = _normalize_source_filter(source_filter)
     if sf == "codex":
         return "source = ?", ("codex_session",)
+    if sf == "antigravity":
+        return "source = ?", ("antigravity_session",)
     if sf == "dual":
-        return "source != ?", ("codex_session",)
+        return "source NOT IN (?, ?)", ("codex_session", "antigravity_session")
     return "1=1", ()
 
 
@@ -885,6 +887,7 @@ def _build_activity_insights(
                 "input_tokens": inp_t,
                 "cached_tokens": cac_t,
                 "dual_tokens": int(split.get("dual", 0)),
+                "agy_tokens": int(split.get("antigravity", 0)),
                 "codex_tokens": int(split.get("codex", 0)),
                 "level": 0 if (is_future or out_of_year) else _level(tok),
                 "future": is_future,
@@ -1012,7 +1015,7 @@ def get_usage_summary(
             "source_filter": sf,
             "year": sel_year,
             "available_years": default_years,
-            "source_totals": {"all": 0, "dual": 0, "codex": 0},
+            "source_totals": {"all": 0, "dual": 0, "antigravity": 0, "codex": 0},
             "today": dict(empty_bucket),
             "week": dict(empty_bucket),
             "all_time": dict(empty_bucket),
@@ -1039,17 +1042,21 @@ def get_usage_summary(
             "SELECT source, COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM daily_usage GROUP BY source"
         ).fetchall()
         dual_tot = 0
+        agy_tot = 0
         codex_tot = 0
         for s_name, s_in, s_out in src_tot_rows:
             val = int(s_in or 0) + int(s_out or 0)
             if str(s_name) == "codex_session":
                 codex_tot += val
+            elif str(s_name) == "antigravity_session":
+                agy_tot += val
             else:
                 dual_tot += val
         arch_all = int(meta_rows.get("archived_input_tokens") or 0) + int(meta_rows.get("archived_output_tokens") or 0)
         source_totals = {
-            "all": dual_tot + codex_tot + arch_all,
+            "all": dual_tot + agy_tot + codex_tot + arch_all,
             "dual": dual_tot,
+            "antigravity": agy_tot,
             "codex": codex_tot,
         }
 
@@ -1162,9 +1169,11 @@ def get_usage_summary(
         ).fetchall()
         day_source_map: dict[str, dict[str, int]] = {}
         for d_s, s_n, s_tok in day_split_rows:
-            bucket = day_source_map.setdefault(str(d_s), {"dual": 0, "codex": 0})
+            bucket = day_source_map.setdefault(str(d_s), {"dual": 0, "antigravity": 0, "codex": 0})
             if str(s_n) == "codex_session":
                 bucket["codex"] += int(s_tok or 0)
+            elif str(s_n) == "antigravity_session":
+                bucket["antigravity"] += int(s_tok or 0)
             else:
                 bucket["dual"] += int(s_tok or 0)
 
@@ -1178,7 +1187,7 @@ def get_usage_summary(
             """,
             (*src_params, *year_params),
         ).fetchall()
-        if not effort_rows and sf != "codex":
+        if not effort_rows and sf not in ("codex", "antigravity"):
             has_any_v3 = conn.execute("SELECT 1 FROM source_effort_usage LIMIT 1").fetchone() is not None
             if not has_any_v3:
                 effort_rows = conn.execute(
@@ -1223,7 +1232,7 @@ def get_usage_summary(
             "source_filter": sf,
             "year": sel_year,
             "available_years": default_years,
-            "source_totals": {"all": 0, "dual": 0, "codex": 0},
+            "source_totals": {"all": 0, "dual": 0, "antigravity": 0, "codex": 0},
             "today": dict(empty_bucket),
             "week": dict(empty_bucket),
             "all_time": dict(empty_bucket),

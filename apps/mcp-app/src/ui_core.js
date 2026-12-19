@@ -594,6 +594,8 @@ export function mountDualAIGlassUI(bridge) {
       },
       sync: {
         antigravity_hooks: true,
+        antigravity_usage_sync: true,
+        antigravity_history_dismissed: false,
         gemini_cli_hooks: true,
         track_tools: true,
         codex_session_watch: true,
@@ -612,17 +614,20 @@ export function mountDualAIGlassUI(bridge) {
       registry: { updated_ts: 0, auto_refresh_hours: 6, total_models: 0, providers: [] },
       hooks_installed: false,
       codex_linkage: null,
+      antigravity_linkage: null,
     },
     runtimeBanner: null,
     routingBanner: null,
     usageBanner: null,
     codexBanner: null,
+    agyBanner: null,
     usageStats: null,
     usagePeriod: "daily", // "daily" | "weekly" | "cumulative"
     usageGroup: "model", // "model" | "provider"
-    usageSource: "all", // "all" | "dual" | "codex"
+    usageSource: "all", // "all" | "antigravity" | "codex" | "dual"
     usageYear: null, // null (rolling 53w) | 2026 | ...
     codexLinkage: null,
+    antigravityLinkage: null,
     confirmResetUsage: false,
     runtimePortDraft: "17420",
     runtimePortDirty: false,
@@ -1705,7 +1710,7 @@ export function mountDualAIGlassUI(bridge) {
         if (!r || !r.run_id || r.status !== "running") return false;
         const rawT = String(r.dialog_title || r.brief || "").trim();
         if (rawT.startsWith("[DUAL_AI_WORKER]")) return false;
-        const staleLimit = r.source === "dual" ? 600 : 300;
+        const staleLimit = r.source === "dual" || r.source === "chat" ? 600 : 300;
         const lastTs = Number(r.last_event_at || r.started_at || 0);
         return !lastTs || nowSec - lastTs <= staleLimit;
       })
@@ -2133,6 +2138,7 @@ export function mountDualAIGlassUI(bridge) {
           return;
         }
       }
+      if (p.heartbeat) return;
       if (ev.summary) {
         const isToolStep = Boolean(p.stage_key || (p.i18n && p.i18n.key === "chat.tool") || /第\s*\d+\s*步/.test(String(ev.summary)));
         state.steps.push({
@@ -2987,6 +2993,9 @@ export function mountDualAIGlassUI(bridge) {
           }
           if (us && us.codex_linkage) {
             state.codexLinkage = us.codex_linkage;
+          }
+          if (us && us.antigravity_linkage) {
+            state.antigravityLinkage = us.antigravity_linkage;
           }
         } catch (uErr) {
           state.usageBanner = {
@@ -4028,6 +4037,8 @@ export function mountDualAIGlassUI(bridge) {
         };
         state._sigMetrics = `${state.metrics.requests}:${state.metrics.reroutes}:${state.metrics.errors}:${state.metrics.last_error_run_id || ""}:${state.metrics.usage_day}:0:0`;
         state.confirmResetUsage = false;
+        if (res && res.codex_linkage) state.codexLinkage = res.codex_linkage;
+        if (res && res.antigravity_linkage) state.antigravityLinkage = res.antigravity_linkage;
         state.usageBanner = { ok: true, text: L("已清空全部 Token 用量记录。", "Cleared all token usage statistics.") };
         renderRouteCard();
       }
@@ -4282,6 +4293,9 @@ export function mountDualAIGlassUI(bridge) {
       if (res && res.codex_linkage) {
         state.codexLinkage = res.codex_linkage;
       }
+      if (res && res.antigravity_linkage) {
+        state.antigravityLinkage = res.antigravity_linkage;
+      }
     } catch (err) {
       state.usageBanner = { ok: false, text: String(err && err.message ? err.message : err) };
     } finally {
@@ -4304,6 +4318,7 @@ export function mountDualAIGlassUI(bridge) {
         state.codexBanner = { ok: false, text: msg };
       } else {
         if (res && res.codex_linkage) state.codexLinkage = res.codex_linkage;
+        if (res && res.antigravity_linkage) state.antigravityLinkage = res.antigravity_linkage;
         const imp = (res && res.import_result) || {};
         const added = safeNum(imp.events_inserted);
         const toks = safeNum(imp.tokens_added);
@@ -4320,6 +4335,7 @@ export function mountDualAIGlassUI(bridge) {
           const fresh = await bridge.getUsageStats({ sourceFilter: state.usageSource, year: state.usageYear });
           if (fresh && fresh.usage) state.usageStats = fresh.usage;
           if (fresh && fresh.codex_linkage) state.codexLinkage = fresh.codex_linkage;
+          if (fresh && fresh.antigravity_linkage) state.antigravityLinkage = fresh.antigravity_linkage;
         } else if (res && res.usage) {
           state.usageStats = res.usage;
         }
@@ -4328,6 +4344,55 @@ export function mountDualAIGlassUI(bridge) {
       const msg = String(err && err.message ? err.message : err);
       state.usageBanner = { ok: false, text: msg };
       state.codexBanner = { ok: false, text: msg };
+    } finally {
+      state.busyAction = "";
+      if (state.view === "settings") safeRenderSettings();
+    }
+  }
+
+  async function triggerImportAntigravityHistory() {
+    if (!bridge.importAntigravityHistory) return;
+    state.busyAction = "import-antigravity";
+    state.usageBanner = null;
+    state.agyBanner = null;
+    renderSettings();
+    try {
+      const res = await bridge.importAntigravityHistory();
+      if (res && res.ok === false) {
+        const msg = res.error || L("导入 Antigravity 对话记录失败", "Failed to import Antigravity transcripts");
+        state.usageBanner = { ok: false, text: msg };
+        state.agyBanner = { ok: false, text: msg };
+      } else {
+        if (res && res.antigravity_linkage) state.antigravityLinkage = res.antigravity_linkage;
+        if (res && res.codex_linkage) state.codexLinkage = res.codex_linkage;
+        const imp = (res && res.import_result) || {};
+        const added = safeNum(imp.events_inserted);
+        const toks = safeNum(imp.tokens_added);
+        const msg =
+          added > 0
+            ? L(
+                `已安全导入 ${added} 条 Antigravity (Gemini/Claude) 真实记录（+${fmtTokensCodex(toks)} tokens，已自动去重并跳过内部协作重复计费）。`,
+                `Imported ${added} Antigravity (Gemini/Claude) records (+${fmtTokensCodex(toks)} tokens, deduplicated).`
+              )
+            : L(
+                "所有历史 Antigravity 对话记录均已同步，无需重复导入。",
+                "All Antigravity transcripts are already imported (0 duplicates)."
+              );
+        state.usageBanner = { ok: true, text: msg };
+        state.agyBanner = { ok: true, text: msg };
+        if (bridge.getUsageStats) {
+          const fresh = await bridge.getUsageStats({ sourceFilter: state.usageSource, year: state.usageYear });
+          if (fresh && fresh.usage) state.usageStats = fresh.usage;
+          if (fresh && fresh.antigravity_linkage) state.antigravityLinkage = fresh.antigravity_linkage;
+          if (fresh && fresh.codex_linkage) state.codexLinkage = fresh.codex_linkage;
+        } else if (res && res.usage) {
+          state.usageStats = res.usage;
+        }
+      }
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      state.usageBanner = { ok: false, text: msg };
+      state.agyBanner = { ok: false, text: msg };
     } finally {
       state.busyAction = "";
       if (state.view === "settings") safeRenderSettings();
@@ -4377,6 +4442,7 @@ export function mountDualAIGlassUI(bridge) {
         ? us.available_years
         : [new Date().getFullYear()];
     const clink = state.codexLinkage || (state.runtime && state.runtime.codex_linkage) || null;
+    const alink = state.antigravityLinkage || (state.runtime && state.runtime.antigravity_linkage) || null;
 
     const allTotalTok = safeNum(allBucket.total_tokens);
     const allReqs = safeNum(allBucket.requests);
@@ -4387,7 +4453,11 @@ export function mountDualAIGlassUI(bridge) {
     const cachePct = safeNum(ins.cache_hit_pct ?? allBucket.cache_hit_pct);
     const hasAnyAllTime = allTotalTok > 0 || allReqs > 0 || safeNum((us.source_totals || {}).all) > 0;
     const gwAddr = (state.runtime && state.runtime.gateway && state.runtime.gateway.addr) || "127.0.0.1:17420";
-    const isBusy = state.busyAction === "usage-filter" || state.busyAction === "import-codex" || state.busyAction === "reset-usage";
+    const isBusy =
+      state.busyAction === "usage-filter" ||
+      state.busyAction === "import-codex" ||
+      state.busyAction === "import-antigravity" ||
+      state.busyAction === "reset-usage";
 
     // Card header + source filter tabs + clear controls
     container.appendChild(
@@ -4397,8 +4467,9 @@ export function mountDualAIGlassUI(bridge) {
           el("div", { class: "cdx-text-tabs", style: "margin-left:8px;" }, [
             ...[
               ["all", L("全部", "All")],
-              ["dual", "Dual AI"],
+              ["antigravity", "Antigravity"],
               ["codex", "Codex"],
+              ["dual", "Dual AI"],
             ].map(([k, lbl]) =>
               el("button", {
                 class: "cdx-text-tab" + (activeSource === k ? " active" : ""),
@@ -4454,6 +4525,40 @@ export function mountDualAIGlassUI(bridge) {
           "aria-live": "polite",
           text: state.usageBanner.text,
         })
+      );
+    }
+
+    // One-time non-blocking Antigravity (Gemini/Claude) historical transcript import banner
+    if (alink && alink.unimported_history_available && !state.agyBanner) {
+      container.appendChild(
+        el("div", { class: "cdx-import-bar" }, [
+          el("span", {
+            class: "cdx-import-text",
+            text: L(
+              `检测到本机 ${alink.transcript_files_count} 份 Antigravity (Gemini / Claude) 官方对话日志，是否只读导入真实 Token 与缓存命中统计？（绝不存储对话内容，自动去重）`,
+              `Detected ${alink.transcript_files_count} local Antigravity (Gemini / Claude) transcripts. Import real token & cache stats read-only?`
+            ),
+          }),
+          el("div", { class: "action-row" }, [
+            el("button", {
+              class: "glass-btn primary",
+              type: "button",
+              disabled: isBusy,
+              text: state.busyAction === "import-antigravity" ? L("导入中…", "Importing…") : L("导入 Gemini 记录", "Import Gemini Logs"),
+              onClick: triggerImportAntigravityHistory,
+            }),
+            el("button", {
+              class: "glass-btn",
+              type: "button",
+              disabled: isBusy,
+              text: L("忽略", "Dismiss"),
+              onClick: () => {
+                if (state.antigravityLinkage) state.antigravityLinkage.unimported_history_available = false;
+                saveRuntimePatch({ sync: { antigravity_history_dismissed: true } }, { bannerKey: "agyBanner" });
+              },
+            }),
+          ]),
+        ])
       );
     }
 
@@ -4641,8 +4746,10 @@ export function mountDualAIGlassUI(bridge) {
         ];
         const dualT = safeNum(d.dual_tokens);
         const codexT = safeNum(d.codex_tokens);
-        if (activeSource === "all" && (dualT > 0 || codexT > 0)) {
+        const agyT = safeNum(d.agy_tokens);
+        if (activeSource === "all" && (dualT > 0 || codexT > 0 || agyT > 0)) {
           const parts = [];
+          if (agyT > 0) parts.push(`Gemini/AGY ${fmtTokensCodex(agyT)}`);
           if (codexT > 0) parts.push(`Codex ${fmtTokensCodex(codexT)}`);
           if (dualT > 0) parts.push(`Dual AI ${fmtTokensCodex(dualT)}`);
           const dIn = safeNum(d.input_tokens);
@@ -4878,8 +4985,8 @@ export function mountDualAIGlassUI(bridge) {
       el("div", {
         class: "usage-scope-note",
         text: L(
-          `统计范围：/dual-ai 协作、本地网关（${gwAddr}）与只读 Codex 会话增量，按本地时区自然日统计；Codex 订阅用量不折算费用，Antigravity 无 Token 接口的日常直连不猜测计入。`,
-          `Scope: /dual-ai, local gateway (${gwAddr}), and read-only Codex sessions in local timezone; Codex subscriptions are not priced in USD, and host chats without token APIs are excluded.`
+          `统计范围：Antigravity (Gemini / Claude) 官方 transcript、Codex 会话日志、/dual-ai 协作与本地网关（${gwAddr}），按本地时区自然日统计并自动幂等去重；订阅用量不折算美元费用。`,
+          `Scope: Antigravity (Gemini / Claude) transcripts, Codex sessions, /dual-ai, and local gateway (${gwAddr}) in local timezone with automatic deduplication; subscriptions are not priced in USD.`
         ),
       })
     );
@@ -5160,6 +5267,45 @@ export function mountDualAIGlassUI(bridge) {
             text: sync.track_tools !== false ? L("已开启", "On") : L("已关闭", "Off"),
             onClick: () => saveRuntimePatch({ sync: { track_tools: !(sync.track_tools !== false) } }),
           }),
+        ]),
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: L("Antigravity Gemini / Claude 真实 Token 同步", "Antigravity Gemini / Claude Token Sync") }),
+            el("div", {
+              class: "pref-sub",
+              text: L(
+                (() => {
+                  const al = state.antigravityLinkage || rt.antigravity_linkage || {};
+                  const fc = safeNum(al.transcript_files_count);
+                  return fc > 0
+                    ? `零侵入只读解析官方 transcript.jsonl 真实 Token（检测到 ${fc} 份对话，自动跳过内部协作防重复）。`
+                    : "零侵入只读解析官方 transcript.jsonl 真实 Token（绝不存储正文，自动跳过内部协作防重复）。";
+                })(),
+                "Read-only parser for official transcript.jsonl real tokens (never stores text, deduplicates worker runs)."
+              ),
+            }),
+          ]),
+          el("div", { class: "gw-token-row" }, [
+            safeNum((state.antigravityLinkage || rt.antigravity_linkage || {}).transcript_files_count) > 0
+              ? el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: busy || state.busyAction === "import-antigravity",
+                  text:
+                    state.busyAction === "import-antigravity"
+                      ? L("导入中…", "Importing…")
+                      : L("导入历史 Gemini 记录", "Import Gemini Logs"),
+                  onClick: triggerImportAntigravityHistory,
+                })
+              : null,
+            el("button", {
+              class: "glass-btn" + (sync.antigravity_usage_sync !== false ? " active" : ""),
+              type: "button",
+              disabled: busy,
+              text: sync.antigravity_usage_sync !== false ? L("已开启", "On") : L("已关闭", "Off"),
+              onClick: () => saveRuntimePatch({ sync: { antigravity_usage_sync: !(sync.antigravity_usage_sync !== false) } }),
+            }),
+          ]),
         ]),
       ])
     );
@@ -5581,6 +5727,10 @@ export function mountDualAIGlassUI(bridge) {
       state.runtime.codex_linkage = rt.codex_linkage;
       state.codexLinkage = rt.codex_linkage;
     }
+    if (rt.antigravity_linkage && typeof rt.antigravity_linkage === "object") {
+      state.runtime.antigravity_linkage = rt.antigravity_linkage;
+      state.antigravityLinkage = rt.antigravity_linkage;
+    }
     renderRouteCard();
     safeRenderSettings();
   }
@@ -5714,6 +5864,19 @@ export function mountDualAIGlassUI(bridge) {
       settingsDirty = true;
     }
     if (metadataOnly) {
+      if (state.viewMode === "live" && state.autoFollow && !state.hoveringSessions && !state.pinnedRunId) {
+        const runningNow = getRunningSessions();
+        const curIsRunning = runningNow.some((r) => r.run_id === state.runId);
+        if (
+          !curIsRunning &&
+          state.focusedRunId &&
+          state.focusedRunId !== state.runId &&
+          runningNow.some((r) => r.run_id === state.focusedRunId)
+        ) {
+          selectSession(state.focusedRunId, { pin: false });
+          return;
+        }
+      }
       if (routeDirty) {
         renderTopbar();
         renderRouteCard();

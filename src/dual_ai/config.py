@@ -235,6 +235,8 @@ def default_sync_config() -> dict[str, Any]:
         "codex_session_watch": True,
         "codex_usage_sync": True,
         "codex_history_dismissed": False,
+        "antigravity_usage_sync": True,
+        "antigravity_history_dismissed": False,
     }
 
 
@@ -294,6 +296,8 @@ def _sanitize_sync_config(raw: Any) -> dict[str, Any]:
             "codex_session_watch",
             "codex_usage_sync",
             "codex_history_dismissed",
+            "antigravity_usage_sync",
+            "antigravity_history_dismissed",
         ):
             if key in raw:
                 sync[key] = bool(raw[key])

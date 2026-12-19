@@ -362,10 +362,7 @@ class CodexCLIAdapter(ProviderAdapter):
         flags: list[str] = []
         extra_env: dict[str, str] | None = None
         if gateway:
-            mcp_flags = list(gateway["mcp_disable_flags"])
-            if "mcp_servers.dual-ai.enabled=false" not in mcp_flags:
-                mcp_flags.extend(["-c", "mcp_servers.dual-ai.enabled=false"])
-            flags.extend(["-c", f'model_provider="{gateway["provider"]}"', "-c", "notify=[]", *mcp_flags])
+            flags.extend(["-c", f'model_provider="{gateway["provider"]}"', "-c", "notify=[]", *gateway["mcp_disable_flags"]])
             if model and model != "codex-default":
                 flags.extend(["-m", model])
         else:

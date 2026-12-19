@@ -1,7 +1,7 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { mountDualAIGlassUI } from "./ui_core.js";
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.2.1";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.2.3";
 const APP_ICON_PNG = typeof __APP_ICON_PNG_URI__ === "string" ? __APP_ICON_PNG_URI__ : "";
 const APP_ICON_SVG = typeof __APP_ICON_SVG_URI__ === "string" ? __APP_ICON_SVG_URI__ : "";
 
@@ -108,6 +108,13 @@ const ui = mountDualAIGlassUI({
   },
   async importCodexHistory() {
     return callTool("dual_ai_app_import_codex_history", {});
+  },
+  async getAntigravityStatus() {
+    if (!connected) return null;
+    return callTool("dual_ai_app_antigravity_status", {});
+  },
+  async importAntigravityHistory() {
+    return callTool("dual_ai_app_import_antigravity_history", {});
   },
 });
 
