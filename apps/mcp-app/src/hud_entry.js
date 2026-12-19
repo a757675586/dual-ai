@@ -106,9 +106,16 @@ async function bootHud() {
   if (typeof EventSource === "undefined" || window.location.protocol === "file:") return;
   try {
     const es = new EventSource(withToken("/events"));
+    es.onopen = () => {
+      if (typeof ui.setConnectionState === "function") ui.setConnectionState(true);
+    };
+    es.onerror = () => {
+      if (typeof ui.setConnectionState === "function") ui.setConnectionState(false);
+    };
     es.addEventListener("snapshot", (msg) => {
       try {
         const snap = JSON.parse(msg.data);
+        if (typeof ui.setConnectionState === "function") ui.setConnectionState(true);
         ui.applySnapshot(snap, { coldStart: false });
       } catch {}
     });
@@ -119,7 +126,18 @@ async function bootHud() {
         if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started") {
           apiGet("/api/snapshot")
             .then((snap) => {
-              if (snap) ui.applySnapshot({ history: snap.history, metrics: snap.metrics }, { metadataOnly: true });
+              if (snap) {
+                ui.applySnapshot(
+                  {
+                    history: snap.history,
+                    metrics: snap.metrics,
+                    active_runs: snap.active_runs,
+                    focused_run_id: snap.focused_run_id,
+                    active_runs_revision: snap.active_runs_revision,
+                  },
+                  { metadataOnly: true }
+                );
+              }
             })
             .catch(() => {});
         }

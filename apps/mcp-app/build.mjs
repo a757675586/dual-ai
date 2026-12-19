@@ -57,6 +57,8 @@ for (const target of targets) {
   });
 
   const jsBundle = result.outputFiles[0].text.replace(/<\/script>/gi, "<\\/script>");
+  const defaultAutoTheme = target.name === "Tauri Desktop" ? "light" : "auto";
+  const antiFlashScript = `<script>(function(){try{var p=localStorage.getItem("dual_ai_theme_pref")||"auto";var t=p==="light"||p==="dark"?p:("${defaultAutoTheme}"==="light"?"light":(window.matchMedia&&window.matchMedia("(prefers-color-scheme:dark)").matches?"dark":"light"));document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>`;
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -64,6 +66,7 @@ for (const target of targets) {
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${target.title}</title>
 ${faviconLinks}
+${antiFlashScript}
 <style>
 ${cssSource}
 </style>

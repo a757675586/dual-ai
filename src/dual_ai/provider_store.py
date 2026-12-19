@@ -20,6 +20,7 @@ from dual_ai.providers.base import safe_http_json
 from dual_ai.providers.gemini_api import GeminiAPIAdapter
 from dual_ai.providers.openai_compat import OpenAICompatAdapter
 from dual_ai.security import (
+    LOCAL_HOSTS,
     SecurityError,
     validate_endpoint,
     validate_env_var_name,
@@ -151,6 +152,7 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
     {
         "preset_id": "zhipu",
         "label": "智谱 GLM",
+        "label_en": "Zhipu GLM",
         "category": "official",
         "kind": "openai_compat",
         "wire_api": "chat_completions",
@@ -166,6 +168,7 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
     {
         "preset_id": "qwen",
         "label": "通义千问 Qwen",
+        "label_en": "Qwen (DashScope)",
         "category": "official",
         "kind": "openai_compat",
         "wire_api": "chat_completions",
@@ -181,6 +184,7 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
     {
         "preset_id": "ollama",
         "label": "Ollama 本地",
+        "label_en": "Ollama Local",
         "category": "local",
         "kind": "openai_compat",
         "wire_api": "chat_completions",
@@ -196,6 +200,7 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
     {
         "preset_id": "lmstudio",
         "label": "LM Studio",
+        "label_en": "LM Studio Local",
         "category": "local",
         "kind": "openai_compat",
         "wire_api": "chat_completions",
@@ -211,6 +216,7 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
     {
         "preset_id": "custom-openai",
         "label": "自定义 OpenAI 中转",
+        "label_en": "Custom OpenAI Relay",
         "category": "relay",
         "kind": "openai_compat",
         "wire_api": "chat_completions",
@@ -226,6 +232,7 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
     {
         "preset_id": "custom-anthropic",
         "label": "自定义 Anthropic 中转",
+        "label_en": "Custom Anthropic Relay",
         "category": "relay",
         "kind": "anthropic_compat",
         "wire_api": "messages",
@@ -241,6 +248,7 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
     {
         "preset_id": "custom-gemini",
         "label": "自定义 Gemini 中转",
+        "label_en": "Custom Gemini Relay",
         "category": "relay",
         "kind": "gemini_api",
         "wire_api": "generate_content",
@@ -470,8 +478,9 @@ def upsert_provider(payload: dict[str, Any]) -> dict[str, Any]:
         family = "custom"
 
     base_url = str(payload.get("base_url") or "").strip().rstrip("/")
+    parsed_ep = None
     if kind in HTTP_KINDS:
-        validate_endpoint(base_url, allow_path=True)
+        parsed_ep = validate_endpoint(base_url, allow_path=True)
 
     api_key_env = validate_env_var_name(str(payload.get("api_key_env") or ""))
     usage_path = _validate_usage_path(str(payload.get("usage_path") or ""))
@@ -512,7 +521,11 @@ def upsert_provider(payload: dict[str, Any]) -> dict[str, Any]:
                 )
 
         secret_ref = existing.secret_ref if existing else ""
-        auth_mode_req = str(payload.get("auth_mode") or "").strip()
+        auth_mode_req = str(payload.get("auth_mode") or "").strip().lower()
+        if kind in HTTP_KINDS and auth_mode_req in ("local_gateway", "none"):
+            host_low = ((parsed_ep.hostname if parsed_ep else "") or "").lower()
+            if host_low not in LOCAL_HOSTS:
+                raise SecurityError("免密本机模式（local_gateway）仅允许绑定回环地址（127.0.0.1 / localhost / ::1）。")
 
         binding_file = get_bindings_dir() / f"{pid}.sha256"
         prev_binding_bytes = binding_file.read_bytes() if binding_file.is_file() else None
@@ -533,12 +546,15 @@ def upsert_provider(payload: dict[str, Any]) -> dict[str, Any]:
 
             if kind not in HTTP_KINDS:
                 auth_mode = existing.auth_mode if existing else "auto"
-            elif auth_mode_req == "local_gateway" or (not secret_ref and not api_key_env):
+            elif auth_mode_req in ("local_gateway", "none"):
                 auth_mode = "local_gateway"
             elif secret_ref:
                 auth_mode = "vault"
-            else:
+            elif api_key_env:
                 auth_mode = "api_key"
+            else:
+                host_low = ((parsed_ep.hostname if parsed_ep else "") or "").lower()
+                auth_mode = "local_gateway" if host_low in LOCAL_HOSTS else "api_key"
 
             prov = ProviderConfig(
                 id=pid,
@@ -690,14 +706,16 @@ def probe_provider(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     base_url = str(payload.get("base_url") or (existing.base_url if existing else "")).strip().rstrip("/")
-    validate_endpoint(base_url, allow_path=True)
+    parsed_ep = validate_endpoint(base_url, allow_path=True)
     wire_api = str(payload.get("wire_api") or (existing.wire_api if existing else "chat_completions")).strip()
     api_key_env = validate_env_var_name(str(payload.get("api_key_env") or (existing.api_key_env if existing else "")))
     usage_path = _validate_usage_path(str(payload.get("usage_path") or (existing.usage_path if existing else "")))
     default_model = str(payload.get("default_model") or (existing.default_model if existing else "")).strip()
     family = str(payload.get("family") or (existing.family if existing else "custom")).strip() or "custom"
     display_name = str(payload.get("display_name") or (existing.display_name if existing else pid)).strip() or pid
-    auth_mode_req = str(payload.get("auth_mode") or "").strip()
+    auth_mode_req = str(payload.get("auth_mode") or "").strip().lower()
+    if auth_mode_req in ("local_gateway", "none") and (parsed_ep.hostname or "").lower() not in LOCAL_HOSTS:
+        raise SecurityError("免密本机模式（local_gateway）仅允许测试回环地址（127.0.0.1 / localhost / ::1）。")
 
     # Check whether this is an unmodified saved provider probe (strict disk binding) or a transient draft probe
     draft_differs = (

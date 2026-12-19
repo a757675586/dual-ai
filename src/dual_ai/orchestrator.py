@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 from dual_ai.config import load_config
-from dual_ai.events import RunEventBus, has_run_history, read_current_run, sanitize_run_id
+from dual_ai.events import RunEventBus, has_run_history, read_active_runs, read_current_run, sanitize_run_id
 from dual_ai.provider_store import describe_provider_credentials
 from dual_ai.providers import ProviderAdapter, ProviderLimitReached, ProviderUnavailable, build_adapters
 from dual_ai.router import (
@@ -29,21 +29,30 @@ def _resolve_orchestrator_run(
     prefix: str,
     dry_run: bool,
 ) -> tuple[str, bool, bool]:
-    """Return (run_id, attached_existing, upgraded_from_chat) so /dual-ai merges cleanly into an active chat turn."""
+    """Return (run_id, attached_existing, upgraded_from_chat) so /dual-ai merges cleanly into a single active chat turn."""
     explicit = sanitize_run_id(run_id)
     if explicit:
         return explicit, (not dry_run and has_run_history(explicit)), False
     if not dry_run:
-        cur = read_current_run()
-        if (
-            cur
-            and str(cur.get("status") or "") == "running"
-            and str(cur.get("source") or "") == "chat"
-            and cur.get("run_id")
-            and (time.time() - float(cur.get("started_at") or 0.0)) < 180.0
-            and has_run_history(str(cur.get("run_id")))
-        ):
-            return sanitize_run_id(str(cur.get("run_id"))), True, True
+        active_chats = [
+            r for r in read_active_runs(running_only=True)
+            if str(r.get("source") or "") == "chat"
+            and (time.time() - float(r.get("started_at") or 0.0)) < 180.0
+            and has_run_history(str(r.get("run_id") or ""))
+        ]
+        if len(active_chats) == 1:
+            return sanitize_run_id(str(active_chats[0]["run_id"])), True, True
+        if not active_chats:
+            cur = read_current_run()
+            if (
+                cur
+                and str(cur.get("status") or "") == "running"
+                and str(cur.get("source") or "") == "chat"
+                and cur.get("run_id")
+                and (time.time() - float(cur.get("started_at") or 0.0)) < 180.0
+                and has_run_history(str(cur.get("run_id")))
+            ):
+                return sanitize_run_id(str(cur.get("run_id"))), True, True
     return f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}", False, False
 
 
@@ -320,6 +329,7 @@ class DualAIOrchestrator:
         bus: RunEventBus,
         files: list[str],
         stage_summary: str = "",
+        timeout_cap_sec: int | None = None,
     ) -> WorkerResult:
         adapter = self.adapters.get(decision.provider_id)
         if adapter is None:
@@ -335,7 +345,7 @@ class DualAIOrchestrator:
             payload={"decision": decision.to_dict()},
         )
         t0 = time.monotonic()
-        actual_model, reply = adapter.invoke(prompt, model=decision.model, effort=decision.effort)
+        actual_model, reply = adapter.invoke(prompt, model=decision.model, effort=decision.effort, timeout_sec=timeout_cap_sec)
         dur_ms = int((time.monotonic() - t0) * 1000)
         safe_reply = redact_secrets(reply)
         snippet = safe_reply.splitlines()[0][:140] if safe_reply else ""
@@ -385,6 +395,7 @@ class DualAIOrchestrator:
         emit_hud: bool = True,
         wake_hud: bool | None = None,
         run_id: str | None = None,
+        timeout_cap_sec: int | None = None,
     ) -> dict[str, Any]:
         """Single smart-routed consultation with full 4-phase HUD telemetry."""
         self._guard_recursion()
@@ -507,7 +518,14 @@ class DualAIOrchestrator:
                     f"{decision.alias}({decision.model}) 不支持思考强度 {requested_effort}，已自动适配为 {decision.effort}。"
                 )
             try:
-                worker_res = self._run_worker(decision, prompt, stage="review", bus=bus, files=file_list)
+                worker_res = self._run_worker(
+                    decision,
+                    prompt,
+                    stage="review",
+                    bus=bus,
+                    files=file_list,
+                    timeout_cap_sec=timeout_cap_sec,
+                )
                 bus.emit(
                     "phase.changed" if attached else "run.completed",
                     phase="verify",
@@ -562,6 +580,7 @@ class DualAIOrchestrator:
         emit_hud: bool = True,
         wake_hud: bool | None = None,
         run_id: str | None = None,
+        timeout_cap_sec: int | None = None,
     ) -> dict[str, Any]:
         """Blind parallel multi-family debate: workers answer independently without seeing each other."""
         self._guard_recursion()
@@ -708,6 +727,7 @@ class DualAIOrchestrator:
         emit_hud: bool = True,
         wake_hud: bool | None = None,
         run_id: str | None = None,
+        timeout_cap_sec: int | None = None,
     ) -> dict[str, Any]:
         """Multi-stage Swarm pipeline: 01 PLAN -> 02 IMPLEMENT/ANALYZE -> 03 INDEPENDENT REVIEW -> 04 VERIFY."""
         self._guard_recursion()

@@ -92,6 +92,14 @@ const I18N = {
     updateApplyEngine: "一键升级引擎与插件",
     updateDownloadDesktop: "下载新版桌面端安装包",
     updateOpenRelease: "查看发布页",
+    openInstallerBtn: "打开安装包",
+    revealFolderBtn: "打开所在文件夹",
+    multiLive: "并发运行",
+    autoFollow: "自动跟随",
+    parallelHub: "路并行调度",
+    activeSessionsSuffix: "个并行对话",
+    focusedTag: "当前视角",
+    connReconnecting: "重连中…",
     statRequests: "请求",
     statReroutes: "改道",
     statErrors: "Agent 收到的错误",
@@ -210,6 +218,14 @@ const I18N = {
     updateApplyEngine: "Upgrade Engine & Plugins",
     updateDownloadDesktop: "Download Desktop Installer",
     updateOpenRelease: "Release Notes",
+    openInstallerBtn: "Open Installer",
+    revealFolderBtn: "Show in Folder",
+    multiLive: "Live",
+    autoFollow: "Auto-Follow",
+    parallelHub: "Parallel",
+    activeSessionsSuffix: "active sessions",
+    focusedTag: "Focused",
+    connReconnecting: "Reconnecting…",
     statRequests: "requests",
     statReroutes: "reroutes",
     statErrors: "errors your agent saw",
@@ -520,6 +536,15 @@ export function mountDualAIGlassUI(bridge) {
     runGeneration: 0,
     didInit: false,
     lastSeq: 0,
+    liveSeqByRun: new Map(),
+    runEventsCache: new Map(),
+    activeRuns: [],
+    activeRunsRev: 0,
+    focusedRunId: "",
+    pinnedRunId: "",
+    autoFollow: true,
+    lastFocusSwitchMs: 0,
+    connectionOk: true,
     running: false,
     phase: "plan",
     mode: "consult",
@@ -561,11 +586,19 @@ export function mountDualAIGlassUI(bridge) {
     },
     runtimeBanner: null,
     runtimePortDraft: "17420",
+    runtimePortDirty: false,
+    pendingSettingsRender: false,
+    downloadedInstaller: null,
     copiedKey: "",
     updateInfo: null,
     updateBanner: null,
     history: [],
     metrics: { requests: 0, reroutes: 0, errors: 0, last_error_run_id: "" },
+    _sigHistory: "",
+    _sigMetrics: "",
+    _sigStatus: "",
+    _sigRuntime: "",
+    _sigActiveRuns: "",
 
     // Settings / Magpie Provider editor state
     presets: [],
@@ -684,8 +717,102 @@ export function mountDualAIGlassUI(bridge) {
         const detail = String(i18nObj.detail || "");
         return detail ? L(`执行中断：${detail}`, `Interrupted: ${detail}`) : L("执行异常结束", "Execution failed");
       }
+      if (k === "gw.started") {
+        const cli = String(i18nObj.client || "Client");
+        const proto = String(i18nObj.protocol || "HTTP");
+        return L(`${cli} 经本地网关请求 ${model || "auto"}（${proto}）`, `${cli} requested ${model || "auto"} via gateway (${proto})`);
+      }
+      if (k === "gw.route") {
+        const prov = String(i18nObj.provider || "");
+        const fb = Number(i18nObj.fallbacks || 0);
+        return fb > 0
+          ? L(`首位路由：${prov} · ${model}，备选 ${fb} 个渠道`, `Primary route: ${prov} · ${model} (+${fb} fallback)`)
+          : L(`首位路由：${prov} · ${model}`, `Primary route: ${prov} · ${model}`);
+      }
+      if (k === "gw.forward") {
+        return L(`正在转发：${i18nObj.provider || ""} · ${model}`, `Forwarding to ${i18nObj.provider || ""} · ${model}`);
+      }
+      if (k === "gw.reroute") {
+        return L(`改道重试：${i18nObj.provider || ""} · ${model}`, `Rerouting (#${i18nObj.attempt || 2}): ${i18nObj.provider || ""} · ${model}`);
+      }
+      if (k === "gw.worker_done") {
+        const ms = Number(i18nObj.ms || 0);
+        return L(`${i18nObj.provider || ""} · ${model} 已响应（${ms}ms）`, `${i18nObj.provider || ""} · ${model} responded (${ms}ms)`);
+      }
+      if (k === "gw.stream_done") {
+        const ms = Number(i18nObj.ms || 0);
+        const bytes = Number(i18nObj.bytes || 0);
+        return L(`${i18nObj.provider || ""} 流式透传完成（${ms}ms · ${bytes}B）`, `${i18nObj.provider || ""} stream complete (${ms}ms · ${bytes}B)`);
+      }
+      if (k === "gw.done") {
+        return L(`网关转发完成：${i18nObj.provider || ""} · ${model}`, `Gateway complete: ${i18nObj.provider || ""} · ${model}`);
+      }
+      if (k === "gw.http_fail") {
+        return L(`${i18nObj.provider || ""} 失败（HTTP ${i18nObj.status || ""}）`, `${i18nObj.provider || ""} failed (HTTP ${i18nObj.status || ""})`);
+      }
+      if (k === "gw.cli_fail") {
+        return L(`${i18nObj.provider || ""} 桥接失败：${i18nObj.detail || ""}`, `${i18nObj.provider || ""} bridge failed: ${i18nObj.detail || ""}`);
+      }
+      if (k === "gw.net_err") {
+        return L(`${i18nObj.provider || ""} 连接异常：${i18nObj.detail || ""}`, `${i18nObj.provider || ""} connection error: ${i18nObj.detail || ""}`);
+      }
+      if (k === "gw.no_cand") {
+        return L(`未找到可承接 ${model} 的已启用渠道`, `No enabled provider available for ${model}`);
+      }
+      if (k === "gw.all_failed") {
+        return L(`所有上游渠道均未能成功响应：${i18nObj.detail || ""}`, `All upstream providers failed: ${i18nObj.detail || ""}`);
+      }
+      if (k === "gw.client_closed") {
+        return L("客户端已断开连接", "Client disconnected");
+      }
+      if (k === "gw.reason") {
+        const codes = Array.isArray(i18nObj.codes) ? i18nObj.codes : [];
+        const parts = codes.map((c) => {
+          if (c === "explicit") return L(`显式指定 ${i18nObj.provider_id || ""}`, `Explicit ${i18nObj.provider_id || ""}`);
+          if (c === "native") return L(`原生 ${i18nObj.protocol || ""} 协议直通`, `Native ${i18nObj.protocol || ""} passthrough`);
+          if (c === "translate") return L(`HTTP 协议转换`, `HTTP protocol translation`);
+          if (c === "cli_bridge") return L("本机 CLI 订阅桥接", "Local CLI bridge");
+          if (c === "exact_model") return L("精确匹配默认模型", "Exact default model");
+          if (c === "agy_exclusive") return L("Antigravity 专属模型", "Antigravity exclusive");
+          if (c === "family_match") return L(`匹配 ${i18nObj.family || ""} 家族`, `Matches ${i18nObj.family || ""} family`);
+          if (c === "relay_compat") return L("多模型中转/兼容渠道", "Multi-model relay");
+          return String(c);
+        });
+        return parts.join(" · ") || L("优先级排序", "Priority order");
+      }
+      if (k === "gw.reroute_reason") {
+        const baseStr = i18nObj.base ? localizeI18nObj(i18nObj.base, "") : "";
+        return L(
+          `自动改道第 ${i18nObj.attempt || 2} 顺位${baseStr ? ` · ${baseStr}` : ""}`,
+          `Auto-reroute #${i18nObj.attempt || 2}${baseStr ? ` · ${baseStr}` : ""}`
+        );
+      }
     }
     return localizeLegacyText(fallbackText, { stripModel });
+  }
+
+  function localizeCredDesc(p) {
+    const src = String(p.key_source || "");
+    const rawHint = String(p.key_hint || "");
+    if (["codex_cli", "antigravity_cli", "claude_cli", "gemini_cli"].includes(p.kind)) {
+      return L("本机 CLI / 订阅态", "Local CLI / OAuth");
+    }
+    if (src === "vault") {
+      if (p.has_key) {
+        const tail = rawHint.replace(/^密钥库\s*/, "").trim() || "••••";
+        return L(`密钥库 ${tail}`, `OS Vault ${tail}`);
+      }
+      return L("密钥库记录缺失", "Vault secret missing");
+    }
+    if (src === "env" || p.api_key_env) {
+      return p.has_key
+        ? L(`ENV:${p.api_key_env} (已设置)`, `ENV:${p.api_key_env} (set)`)
+        : L(`ENV:${p.api_key_env} (未设置)`, `ENV:${p.api_key_env} (unset)`);
+    }
+    if (src === "local_gateway" || p.auth_mode === "local_gateway") {
+      return L("本机免密", "Local keyless");
+    }
+    return L("未配置凭据", "No credential");
   }
 
   // Theme resolution: auto follows host IDE (for MCP) or crisp Apple Light (for Desktop)
@@ -756,6 +883,7 @@ export function mountDualAIGlassUI(bridge) {
   });
   const liveDot = el("span", { class: "rt-livedot" });
   const topSub = el("span", { class: "topbar-sub", ...(isDesktop ? { "data-tauri-drag-region": "" } : {}) });
+  const connPill = el("span", { class: "conn-pill" });
   const returnLiveBtn = el("button", {
     class: "live-return-pill",
     type: "button",
@@ -825,6 +953,7 @@ export function mountDualAIGlassUI(bridge) {
       topTitle,
       liveDot,
       el("div", { class: "topbar-drag", ...(isDesktop ? { "data-tauri-drag-region": "" } : {}) }, [topSub]),
+      connPill,
       returnLiveBtn,
     ]),
     el("div", { class: "topbar-right" }, [themeBtn, settingsBtn, winCtrls]),
@@ -925,6 +1054,7 @@ export function mountDualAIGlassUI(bridge) {
     onClick: () => {
       state.idleForced = true;
       state.viewMode = "live";
+      renderTopbar();
       renderRouteCard();
     },
   });
@@ -1033,6 +1163,28 @@ export function mountDualAIGlassUI(bridge) {
     ]),
   ]);
 
+  const sessionsBadge = el("span", { class: "rt-sessions-badge tabular" });
+  const sessionsList = el("div", { class: "rt-sessions-list" });
+  const sessionsAutoBtn = el("button", {
+    class: "session-auto-btn on",
+    type: "button",
+    onClick: () => {
+      state.autoFollow = true;
+      state.pinnedRunId = "";
+      const running = getRunningSessions();
+      const target =
+        (state.focusedRunId && running.some((r) => r.run_id === state.focusedRunId) && state.focusedRunId) ||
+        (running[0] && running[0].run_id) ||
+        "";
+      if (target && target !== state.runId) {
+        selectSession(target, { pin: false });
+      } else {
+        renderRouteCard();
+      }
+    },
+  });
+  const sessionsBar = el("div", { class: "rt-sessions" }, [sessionsBadge, sessionsList, sessionsAutoBtn]);
+
   const rtCard = el("section", { class: "rt-card" }, [
     el("div", { class: "rt-head" }, [
       el("div", { class: "rt-head-left" }, [
@@ -1041,6 +1193,7 @@ export function mountDualAIGlassUI(bridge) {
       ]),
       el("div", { class: "rt-head-right" }, [rtTimer, clearBtn, expandBtn]),
     ]),
+    sessionsBar,
     stageEl,
     emptySlot,
     logWrap,
@@ -1086,8 +1239,32 @@ export function mountDualAIGlassUI(bridge) {
 
   // Settings View (Full Apple Liquid Glass Panel)
   const settingsView = el("section", { class: "settings-view" });
+  settingsView.addEventListener("focusout", () => {
+    setTimeout(() => {
+      if (state.pendingSettingsRender && !isSettingsInputFocused() && !state.providerForm && state.view === "settings") {
+        state.pendingSettingsRender = false;
+        renderSettings();
+      }
+    }, 80);
+  });
   refs.settingsView = settingsView;
   root.appendChild(settingsView);
+
+  function isSettingsInputFocused() {
+    const ae = document.activeElement;
+    if (!ae || !settingsView.contains(ae)) return false;
+    return ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT";
+  }
+
+  function safeRenderSettings() {
+    if (state.view !== "settings") return;
+    if (state.providerForm || isSettingsInputFocused()) {
+      state.pendingSettingsRender = true;
+      return;
+    }
+    state.pendingSettingsRender = false;
+    renderSettings();
+  }
 
   // ---- Luminous Orb Flight Engine (4th SVG Layer) ----
   const activeOrbs = [];
@@ -1141,17 +1318,19 @@ export function mountDualAIGlassUI(bridge) {
     const a2hPts = makeCurvePoints(ax, ay, hxL, hyC, false);
     wireGeometry.agentToHub = a2hPts;
     const a2hD = curvePathD(a2hPts);
-    const a2hClass = state.running ? "wire-base lit" : (!isIdleView() && state.events.length ? "wire-base done" : "wire-base");
+    const anyRunningNow = state.running || (state.viewMode === "live" && getRunningSessions().length > 0);
+    const a2hClass = anyRunningNow ? "wire-base lit" : (!isIdleView() && state.events.length ? "wire-base done" : "wire-base");
     svgWires.appendChild(svgEl("path", { d: a2hD, class: a2hClass }));
-    if (state.running) {
+    if (anyRunningNow) {
       svgFlows.appendChild(svgEl("path", { d: a2hD, class: "wire-flow" }));
     }
 
     wireGeometry.hubToAccts.clear();
     if (isIdleView()) return;
 
-    const stacked = sr.width <= 580;
     const cards = acctsList.querySelectorAll(".rt-acct");
+    // Use actual rendered geometry instead of brittle width threshold (fixes 621-644px wire routing!)
+    const stacked = cards.length > 0 && cards[0].getBoundingClientRect().top >= hr.bottom - 6;
     if (stacked && cards.length) {
       // Clean left-gutter trunk line branching smoothly into each card's left edge (zero card overlap!)
       const busX = 10;
@@ -1164,8 +1343,9 @@ export function mountDualAIGlassUI(bridge) {
         { x: busX, y: trunkStartY + 10 },
       ];
       const hubDropD = curvePathD(hubDropPts);
-      const anyActive = state.accts.some((a) => a.state === "active");
-      const anyDone = state.accts.some((a) => a.state === "done");
+      const cardArr = Array.from(cards);
+      const anyActive = cardArr.some((c) => c.dataset.state === "active") || state.accts.some((a) => a.state === "active");
+      const anyDone = cardArr.some((c) => c.dataset.state === "done") || state.accts.some((a) => a.state === "done");
       svgWires.appendChild(svgEl("path", { d: hubDropD, class: anyActive ? "wire-base lit" : anyDone ? "wire-base done" : "wire-base" }));
       if (anyActive) svgFlows.appendChild(svgEl("path", { d: hubDropD, class: "wire-flow" }));
 
@@ -1266,10 +1446,178 @@ export function mountDualAIGlassUI(bridge) {
     stageRo.observe(acctsList);
   }
 
+  // ---- Multi-Session Concurrent Helpers ----
+  function getRunningSessions() {
+    const nowSec = Date.now() / 1000;
+    return (state.activeRuns || [])
+      .filter((r) => {
+        if (!r || !r.run_id || r.status !== "running") return false;
+        const staleLimit = r.source === "dual" ? 600 : 300;
+        const lastTs = Number(r.last_event_at || r.started_at || 0);
+        return !lastTs || nowSec - lastTs <= staleLimit;
+      })
+      .sort((a, b) => Number(b.last_event_at || b.started_at || 0) - Number(a.last_event_at || a.started_at || 0));
+  }
+
+  function sessionShortLabel(r) {
+    if (!r) return "";
+    const ws = String(r.workspace || "").trim();
+    const brief = String(r.brief || "").replace(/\s+/g, " ").trim();
+    if (ws) return ws;
+    if (brief) return brief.length > 18 ? brief.slice(0, 18) + "…" : brief;
+    return r.model || r.leader || r.run_id.slice(0, 12);
+  }
+
+  function cacheRunEvent(ev) {
+    if (!ev || !ev.run_id) return;
+    const rid = String(ev.run_id);
+    const seq = Number(ev.seq || 0);
+    let arr = state.runEventsCache.get(rid);
+    if (!arr) {
+      arr = [];
+      state.runEventsCache.set(rid, arr);
+      if (state.runEventsCache.size > 16) {
+        const oldest = state.runEventsCache.keys().next().value;
+        if (oldest && oldest !== state.runId) state.runEventsCache.delete(oldest);
+      }
+    }
+    if (seq > 0 && arr.some((x) => Number(x.seq || 0) === seq)) return;
+    arr.push(ev);
+    if (arr.length > 500) arr.splice(1, arr.length - 500);
+  }
+
+  function upsertLocalActiveRunFromEvent(ev) {
+    if (!ev || !ev.run_id) return;
+    const rid = String(ev.run_id);
+    const p = ev.payload || {};
+    const now = Number(ev.ts || Date.now() / 1000);
+    const seq = Number(ev.seq || 0);
+    let entry = state.activeRuns.find((r) => r.run_id === rid);
+    if (!entry) {
+      const modeVal = String(p.mode || p.workflow || "consult");
+      const srcVal = String(p.source || (modeVal === "chat" ? "chat" : modeVal === "gateway" ? "gateway" : "dual"));
+      entry = {
+        run_id: rid,
+        status: "running",
+        mode: modeVal,
+        source: srcVal,
+        protocol: String(p.protocol || ""),
+        leader: String(p.leader || "Agent"),
+        workspace: String(p.workspace || ""),
+        node: String(ev.node || "hub"),
+        model: String(ev.model || p.requested_model || ""),
+        effort: String(ev.effort || ""),
+        phase: String(ev.phase || "plan"),
+        brief: String(p.brief || ev.summary || "").slice(0, 160),
+        reason: String(p.reason || ""),
+        reason_i18n: p.reason_i18n || null,
+        last_summary: String(ev.summary || ""),
+        last_i18n: p.i18n || null,
+        started_at: now,
+        last_event_at: now,
+        last_seq: seq,
+      };
+      state.activeRuns = [entry, ...state.activeRuns].slice(0, 12);
+    } else {
+      entry.last_event_at = now;
+      entry.last_seq = Math.max(Number(entry.last_seq || 0), seq);
+      if (ev.phase) entry.phase = String(ev.phase);
+      if (ev.summary) entry.last_summary = String(ev.summary);
+      if (p.i18n) entry.last_i18n = p.i18n;
+      if (ev.node && ev.node !== "hub") entry.node = String(ev.node);
+      if (ev.model) entry.model = String(ev.model);
+      if (ev.effort) entry.effort = String(ev.effort);
+      if (p.reason) entry.reason = String(p.reason);
+      if (p.reason_i18n) entry.reason_i18n = p.reason_i18n;
+      if (p.workspace && !entry.workspace) entry.workspace = String(p.workspace);
+      if (p.brief && !entry.brief) entry.brief = String(p.brief).slice(0, 160);
+      if (p.upgrade_source) entry.source = String(p.upgrade_source);
+      if (p.upgrade_mode) entry.mode = String(p.upgrade_mode);
+    }
+    if (ev.type === "run.started") {
+      entry.status = "running";
+      entry.started_at = now;
+    } else if (ev.type === "run.completed" || ev.type === "run.error") {
+      entry.status = ev.type === "run.error" ? "error" : "completed";
+      entry.ended_at = now;
+    }
+  }
+
+  function hydrateDisplayedRunFromEvents(runId, evs, { allowLiveEffects = false } = {}) {
+    state.runId = runId;
+    state.lastSeq = 0;
+    state.events = [];
+    state.accts = [];
+    state.steps = [];
+    state.candidates = [];
+    state.openSteps.clear();
+    state.running = false;
+    state.idleForced = false;
+    evs.forEach((ev) => applyEvent(ev, { live: allowLiveEffects, updateLiveCursor: false }));
+    const maxSeq = evs.reduce((m, e) => Math.max(m, Number(e.seq || 0)), 0);
+    state.lastSeq = maxSeq;
+    const ar = state.activeRuns.find((r) => r.run_id === runId);
+    if (ar && ar.status === "running") {
+      state.running = true;
+      if (ar.started_at) state.startedLocalMs = Number(ar.started_at) * 1000;
+    }
+  }
+
+  async function selectSession(runId, { pin = true } = {}) {
+    const rid = String(runId || "").trim();
+    if (!rid) return;
+    state.viewMode = "live";
+    state.idleForced = false;
+    if (pin) {
+      state.autoFollow = false;
+      state.pinnedRunId = rid;
+    }
+    state.lastFocusSwitchMs = Date.now();
+    const cached = state.runEventsCache.get(rid);
+    if (cached && cached.length && cached[0].type === "run.started") {
+      hydrateDisplayedRunFromEvents(rid, cached, { allowLiveEffects: false });
+      renderTopbar();
+      renderRouteCard();
+    } else {
+      // Show summary immediately while fetching full history asynchronously
+      const ar = state.activeRuns.find((r) => r.run_id === rid);
+      if (ar) {
+        state.runId = rid;
+        state.running = ar.status === "running";
+        state.source = ar.source || "chat";
+        state.mode = ar.mode || "chat";
+        state.protocol = ar.protocol || "";
+        state.leader = ar.leader || "Antigravity";
+        state.brief = ar.brief || "";
+        state.phase = ar.phase || "plan";
+        state.startedLocalMs = ar.started_at ? Number(ar.started_at) * 1000 : Date.now();
+        state.elapsedSec = Math.max(0, (Date.now() - state.startedLocalMs) / 1000);
+        renderTopbar();
+        renderRouteCard();
+      }
+    }
+    if (bridge.loadRunHistory) {
+      try {
+        const res = await bridge.loadRunHistory(rid);
+        const evs = (res && res.events) || [];
+        if (evs.length) {
+          state.runEventsCache.set(rid, evs.slice(-500));
+          const maxSeq = evs.reduce((m, e) => Math.max(m, Number(e.seq || 0)), 0);
+          state.liveSeqByRun.set(rid, Math.max(state.liveSeqByRun.get(rid) || 0, maxSeq));
+          if (state.viewMode === "live" && state.runId === rid) {
+            hydrateDisplayedRunFromEvents(rid, evs, { allowLiveEffects: false });
+            renderTopbar();
+            renderRouteCard();
+          }
+        }
+      } catch {}
+    }
+  }
+
   // ---- Event Ingestion & State Derivation ----
   function isIdleView() {
     if (state.viewMode === "replay") return false;
-    if (state.running) return false;
+    if (state.running || getRunningSessions().length > 0) return false;
     if (state.idleForced) return true;
     return state.events.length === 0;
   }
@@ -1324,8 +1672,13 @@ export function mountDualAIGlassUI(bridge) {
     return item;
   }
 
-  function applyEvent(ev, { live = true } = {}) {
+  function applyEvent(ev, { live = true, updateLiveCursor = true } = {}) {
     if (!ev || !ev.type) return;
+    const seq = Number(ev.seq || 0);
+    const runId = String(ev.run_id || "");
+    if (live && updateLiveCursor && runId && seq > 0) {
+      state.liveSeqByRun.set(runId, Math.max(state.liveSeqByRun.get(runId) || 0, seq));
+    }
     if (live && state.viewMode !== "live") {
       if (ev.type === "run.started") {
         state.pendingLiveNotice = true;
@@ -1333,8 +1686,6 @@ export function mountDualAIGlassUI(bridge) {
       }
       return;
     }
-    const seq = Number(ev.seq || 0);
-    const runId = String(ev.run_id || "");
     if (live && ev.type !== "run.started" && state.runId && runId === state.runId && seq > 0 && seq <= state.lastSeq) {
       return;
     }
@@ -1610,12 +1961,14 @@ export function mountDualAIGlassUI(bridge) {
     );
     if (!state.cliCopied) cliGuideCopyBtn.textContent = L("复制安装命令", "Copy Install Command");
     if (!cliGuideRetryBtn.disabled) cliGuideRetryBtn.textContent = L("重新检测", "Re-check");
-    const isErr = !state.running && state.events.some((e) => e.type === "run.error");
+    const runningSessions = getRunningSessions();
+    const anyRunning = state.running || (state.viewMode === "live" && runningSessions.length > 0);
+    const isErr = !anyRunning && state.events.some((e) => e.type === "run.error");
     liveDot.className =
       "rt-livedot" +
       (state.viewMode === "replay"
         ? " replay"
-        : state.running
+        : anyRunning
           ? " pulsing"
           : isErr && !isIdleView()
             ? " error"
@@ -1623,9 +1976,13 @@ export function mountDualAIGlassUI(bridge) {
     topSub.textContent =
       state.viewMode === "replay"
         ? t("replaySub")
-        : state.running
-          ? t("liveRunningSub")
-          : t("liveSub");
+        : runningSessions.length >= 2 && state.viewMode === "live"
+          ? L(`实时 · ${runningSessions.length} 个会话并发运行中`, `live · ${runningSessions.length} concurrent sessions active`)
+          : anyRunning
+            ? t("liveRunningSub")
+            : t("liveSub");
+    connPill.textContent = t("connReconnecting");
+    connPill.classList.toggle("show", !state.connectionOk);
     returnLiveBtn.textContent = state.pendingLiveNotice
       ? `● ${t("backToLive")} (${L("新请求", "New")})`
       : `‹ ${t("backToLive")}`;
@@ -1635,20 +1992,62 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   function renderCapsule() {
-    capsuleDot.className = "rt-livedot" + (state.running ? " pulsing" : "");
+    const runningSessions = getRunningSessions();
+    const anyRunning = state.running || runningSessions.length > 0;
+    capsuleDot.className = "rt-livedot" + (anyRunning ? " pulsing" : "");
     const activeAcct = state.accts.find((a) => a.state === "active") || state.accts[0];
-    capsuleTitle.textContent = state.running
-      ? `Dual AI · ${activeAcct ? activeAcct.displayName : t("hubWorking")}`
-      : `Dual AI · ${t("waitingTitle")}`;
-    capsuleMeta.textContent = state.running
+    capsuleTitle.textContent =
+      runningSessions.length >= 2
+        ? `Dual AI · ${runningSessions.length} ${t("multiLive")}`
+        : anyRunning
+          ? `Dual AI · ${activeAcct ? activeAcct.displayName : t("hubWorking")}`
+          : `Dual AI · ${t("waitingTitle")}`;
+    capsuleMeta.textContent = anyRunning
       ? fmtDuration(state.elapsedSec)
       : `${state.metrics.requests || 0} ${t("statRequests")}`;
   }
 
   function renderRouteCard() {
+    const runningSessions = getRunningSessions();
+    const multiLive = state.viewMode === "live" && runningSessions.length >= 2;
+    const anyRunning = state.running || (state.viewMode === "live" && runningSessions.length > 0);
     const idle = isIdleView();
-    const isErr = !state.running && state.events.some((e) => e.type === "run.error");
-    const isDone = !state.running && !idle && !isErr;
+    const isErr = !anyRunning && state.events.some((e) => e.type === "run.error");
+    const isDone = !anyRunning && !idle && !isErr;
+
+    // Multi-Session Concurrent Strip (appears automatically when >= 2 sessions run simultaneously)
+    sessionsBar.classList.toggle("show", multiLive);
+    rtCard.classList.toggle("has-multi", multiLive);
+    acctsList.classList.toggle("is-multi", multiLive);
+    if (multiLive) {
+      sessionsBadge.textContent = `${runningSessions.length} ${t("multiLive")}`;
+      sessionsList.textContent = "";
+      const nowSec = Date.now() / 1000;
+      runningSessions.slice(0, 6).forEach((r) => {
+        const isCurrent = r.run_id === state.runId;
+        const secElapsed = r.started_at ? Math.max(0, nowSec - Number(r.started_at)) : 0;
+        const pill = el(
+          "button",
+          {
+            class: "session-pill" + (isCurrent ? " active" : ""),
+            type: "button",
+            title: `${r.model || r.leader || ""} · ${r.brief || r.run_id}`,
+            onClick: () => selectSession(r.run_id, { pin: true }),
+          },
+          [
+            el("span", { class: "session-pill-dot" }),
+            el("span", { class: "session-pill-label", text: sessionShortLabel(r) }),
+            el("span", { class: "session-pill-time tabular", text: fmtDuration(secElapsed) }),
+          ]
+        );
+        sessionsList.appendChild(pill);
+      });
+      sessionsAutoBtn.className = "session-auto-btn" + (state.autoFollow ? " on" : "");
+      sessionsAutoBtn.textContent = state.autoFollow ? `⚡ ${t("autoFollow")}` : `⚡ ${t("autoFollow")}`;
+      sessionsAutoBtn.title = state.autoFollow
+        ? L("实时自动切换最新活跃对话", "Auto-following active sessions")
+        : L("当前已锁定单对话视角，点击恢复自动跟随", "Session locked — click to resume auto-follow");
+    }
 
     // Card Heading
     if (idle) {
@@ -1663,7 +2062,7 @@ export function mountDualAIGlassUI(bridge) {
     } else {
       const isChat = state.source === "chat";
       const isGw = state.source === "gateway";
-      rtTitle.textContent = state.running
+      rtTitle.textContent = anyRunning
         ? isChat
           ? t("titleChatRun")
           : isGw
@@ -1700,7 +2099,7 @@ export function mountDualAIGlassUI(bridge) {
       rtSubToggle.className = "rt-sub-toggle" + (isLongBrief ? "" : " hidden");
       rtSubToggle.textContent = state.briefExpanded ? `⌃ ${t("collapseBrief")}` : `${t("expandBrief")} ›`;
       rtPhaseBadge.className = "rt-phase-badge show" + (isDone ? " done" : isErr ? " error" : "");
-      rtPhaseBadge.textContent = state.running
+      rtPhaseBadge.textContent = anyRunning
         ? String(state.phase || "live").toUpperCase()
         : isErr
           ? "ERROR"
@@ -1708,7 +2107,7 @@ export function mountDualAIGlassUI(bridge) {
       rtTimer.textContent = fmtDuration(state.elapsedSec);
       rtTimer.classList.add("show");
       clearBtn.textContent = t("clearToIdle");
-      clearBtn.style.display = state.running ? "none" : "inline-flex";
+      clearBtn.style.display = anyRunning ? "none" : "inline-flex";
     }
 
     expandBtn.textContent = state.expanded ? `⌃ ${t("collapse")}` : `↕ ${t("expand")}`;
@@ -1718,11 +2117,13 @@ export function mountDualAIGlassUI(bridge) {
     agentNameEl.textContent = idle ? t("yourAgent") : state.leader || t("yourAgent");
     agentMetaEl.textContent = idle
       ? ""
-      : state.source === "gateway" && state.protocol
-        ? `/${state.protocol}`
-        : state.mode
-          ? `/${state.mode}`
-          : "";
+      : multiLive
+        ? `${runningSessions.length} ${t("activeSessionsSuffix")}`
+        : state.source === "gateway" && state.protocol
+          ? `/${state.protocol}`
+          : state.mode
+            ? `/${state.mode}`
+            : "";
     hubNameEl.textContent = t("hubName");
     const pCnt = state.status.provider_count || (state.status.providers || []).filter((p) => p.available).length || 0;
     const mCnt = state.status.model_count || 0;
@@ -1737,32 +2138,77 @@ export function mountDualAIGlassUI(bridge) {
     } else {
       hubAddrEl.className = "rt-hub-addr tabular";
       hubAddrEl.title = "";
+      const fallbackSub = isDesktop
+        ? L("桌面中枢 · 本机监听", "Desktop Hub · Local Watch")
+        : bridge.platform === "mcp"
+          ? L("MCP · 实时调度", "MCP · Live Router")
+          : bridge.hubSubtitle || L("MCP · 本机调度", "MCP · Local Router");
       hubAddrEl.textContent =
         pCnt > 0 || mCnt > 0
           ? L(`${pCnt} 渠道 · ${mCnt} 模型`, `${pCnt} providers · ${mCnt} models`)
-          : bridge.hubSubtitle || L("MCP · 本机调度", "MCP · Local Router");
+          : fallbackSub;
     }
-    hubNode.classList.toggle("running", state.running);
+    hubNode.classList.toggle("running", anyRunning);
     if (idle) {
       hubPillEl.className = "rt-hub-pill";
     } else {
       hubPillEl.className = "rt-hub-pill show";
-      hubPillEl.textContent = state.running
-        ? state.source === "chat"
-          ? L("对话同步中", "Syncing")
-          : state.source === "gateway"
-            ? L("网关代理中", "Proxying")
-            : state.phase === "route"
-              ? t("hubRouting")
-              : t("hubWorking")
-        : isErr
-          ? t("hubError")
-          : t("hubDone");
+      hubPillEl.textContent = multiLive
+        ? `${runningSessions.length} ${t("parallelHub")}`
+        : anyRunning
+          ? state.source === "chat"
+            ? L("对话同步中", "Syncing")
+            : state.source === "gateway"
+              ? L("网关代理中", "Proxying")
+              : state.phase === "route"
+                ? t("hubRouting")
+                : t("hubWorking")
+          : isErr
+            ? t("hubError")
+            : t("hubDone");
     }
 
-    // Right Column: Target Model Cards
+    // Right Column: Parallel Concurrent Session Cards (when >=2 live) OR Single-Run Target Model Cards
     acctsList.textContent = "";
-    if (!idle) {
+    if (!idle && multiLive) {
+      const nowSec = Date.now() / 1000;
+      runningSessions.slice(0, 5).forEach((r) => {
+        const isCurrent = r.run_id === state.runId;
+        const secElapsed = r.started_at ? Math.max(0, nowSec - Number(r.started_at)) : 0;
+        const dispModel = r.model || lookupRosterDisplay(r.node || "", "").displayName || r.leader || "Agent";
+        const subText = localizeI18nObj(r.last_i18n || r.reason_i18n, r.last_summary || r.reason || r.brief || "", {
+          stripModel: dispModel,
+        });
+        const wsLabel = sessionShortLabel(r);
+        const li = el(
+          "li",
+          {
+            class: "rt-acct now" + (isCurrent ? " is-focused" : ""),
+            dataset: { key: `session:${r.run_id}`, state: "active" },
+            onClick: () => selectSession(r.run_id, { pin: true }),
+          },
+          [
+            el("div", { class: "rt-acct-top" }, [
+              el("span", { class: "acct-dot" }),
+              el("span", { class: "acct-name", text: dispModel }),
+              r.effort ? el("span", { class: "acct-mdl", text: String(r.effort).toUpperCase() }) : null,
+              wsLabel && wsLabel !== dispModel ? el("span", { class: "acct-ws-tag", text: wsLabel }) : null,
+              el("span", {
+                class: "acct-status tabular",
+                text: `${isCurrent ? "● " : ""}${fmtDuration(secElapsed)}`,
+              }),
+            ]),
+            subText
+              ? el("div", {
+                  class: "acct-why",
+                  text: [isCurrent ? t("focusedTag") : "", subText].filter(Boolean).join(" · "),
+                })
+              : null,
+          ]
+        );
+        acctsList.appendChild(li);
+      });
+    } else if (!idle) {
       const list = state.accts.length
         ? state.accts
         : [
@@ -1874,6 +2320,8 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   function renderSteps() {
+    const prevScroll = stepsList.scrollTop;
+    const atBottom = stepsList.scrollHeight - stepsList.scrollTop - stepsList.clientHeight < 20;
     stepsList.textContent = "";
     // Show concise ordered decision log (limit last 8 steps to stay airy & crisp)
     const visible = state.steps.slice(-8);
@@ -1927,14 +2375,18 @@ export function mountDualAIGlassUI(bridge) {
       ]);
       stepsList.appendChild(li);
     });
-    if (!state.openSteps.size) {
-      requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (!state.openSteps.size && atBottom) {
         stepsList.scrollTop = stepsList.scrollHeight;
-      });
-    }
+      } else {
+        stepsList.scrollTop = prevScroll;
+      }
+    });
   }
 
   function renderExpandPane() {
+    const prevHistList = expandBody.querySelector(".history-list");
+    const prevHistScroll = prevHistList ? prevHistList.scrollTop : 0;
     expandBtn.textContent = state.expanded ? `⌃ ${t("collapse")}` : `↕ ${t("expand")}`;
     rtCard.classList.toggle("is-expanded", state.expanded);
     expandPane.classList.toggle("open", state.expanded);
@@ -2070,6 +2522,11 @@ export function mountDualAIGlassUI(bridge) {
         list.appendChild(item);
       });
       expandBody.appendChild(list);
+      if (prevHistScroll > 0) {
+        requestAnimationFrame(() => {
+          list.scrollTop = prevHistScroll;
+        });
+      }
     }
   }
 
@@ -2137,9 +2594,11 @@ export function mountDualAIGlassUI(bridge) {
     state.providerBanner = null;
     if (existing) {
       const matchedProto =
-        PROTO_OPTIONS.find((o) => o.kind === existing.kind && o.wire_api === existing.wire_api) ||
-        PROTO_OPTIONS.find((o) => o.kind === existing.kind) ||
-        PROTO_OPTIONS[0];
+        existing.auth_mode === "local_gateway"
+          ? PROTO_OPTIONS.find((o) => o.key === "ollama") || PROTO_OPTIONS[0]
+          : PROTO_OPTIONS.find((o) => o.kind === existing.kind && o.wire_api === existing.wire_api) ||
+            PROTO_OPTIONS.find((o) => o.kind === existing.kind) ||
+            PROTO_OPTIONS[0];
       state.providerForm = {
         isEdit: true,
         enabled: existing.enabled !== false,
@@ -2151,7 +2610,12 @@ export function mountDualAIGlassUI(bridge) {
         family: existing.family || "custom",
         base_url: existing.base_url || "",
         orig_base_url: existing.base_url || "",
-        auth_mode: existing.key_source === "env" ? "env" : "vault",
+        auth_mode:
+          existing.auth_mode === "local_gateway" || existing.key_source === "local_gateway"
+            ? "local_gateway"
+            : existing.key_source === "env"
+              ? "env"
+              : "vault",
         api_key: "",
         api_key_env: existing.api_key_env || "",
         default_model: existing.default_model || "",
@@ -2163,20 +2627,21 @@ export function mountDualAIGlassUI(bridge) {
       };
     } else {
       const p = preset || state.presets[0] || {};
+      const isLocalPreset = p.auth_mode === "local_gateway" || p.preset_id === "ollama" || p.preset_id === "lmstudio";
       const matchedProto =
         PROTO_OPTIONS.find((o) => o.kind === p.kind && o.wire_api === p.wire_api) || PROTO_OPTIONS[0];
       state.providerForm = {
         isEdit: false,
         enabled: true,
         id: p.preset_id || "",
-        display_name: p.label || "",
-        protoKey: p.preset_id === "ollama" ? "ollama" : matchedProto.key,
+        display_name: (state.lang === "en-US" ? p.label_en || p.label : p.label) || "",
+        protoKey: isLocalPreset ? "ollama" : matchedProto.key,
         kind: p.kind || "openai_compat",
         wire_api: p.wire_api || "chat_completions",
         family: p.family || "custom",
         base_url: p.base_url || "https://",
         orig_base_url: "",
-        auth_mode: state.vaultSupported ? "vault" : "env",
+        auth_mode: isLocalPreset ? "local_gateway" : state.vaultSupported ? "vault" : "env",
         api_key: "",
         api_key_env: p.api_key_env || "",
         default_model: p.default_model || "",
@@ -2398,13 +2863,7 @@ export function mountDualAIGlassUI(bridge) {
       const pid = p.provider_id;
       const isEnabled = p.enabled !== false;
       const quotas = extractQuotas(p);
-      const credDesc =
-        p.key_hint ||
-        (p.key_source === "vault"
-          ? L("系统密钥库加密", "OS Vault Encrypted")
-          : p.key_source === "env"
-            ? `Env: ${p.api_key_env}`
-            : L("本机 CLI / 订阅", "Local CLI / OAuth"));
+      const credDesc = localizeCredDesc(p);
       const confirming = state.confirmDeleteId === pid;
       const testingThis = state.busyAction === `test:${pid}`;
       const card = el("div", { class: "prov-card" + (isEnabled ? "" : " disabled") }, [
@@ -2588,7 +3047,8 @@ export function mountDualAIGlassUI(bridge) {
           el("button", {
             class: "preset-tile" + (f.id === p.preset_id ? " active" : ""),
             type: "button",
-            text: p.label,
+            text: state.lang === "en-US" ? p.label_en || p.label : p.label,
+            title: state.lang === "en-US" ? p.desc_en || "" : p.desc_zh || "",
             onClick: () => startProviderForm(null, p),
           })
         );
@@ -2652,8 +3112,13 @@ export function mountDualAIGlassUI(bridge) {
               f.protoKey = opt.key;
               f.kind = opt.kind;
               f.wire_api = opt.wire_api;
-              if (opt.isLocal && (!f.base_url || f.base_url === "https://")) {
-                f.base_url = "http://127.0.0.1:11434/v1";
+              if (opt.isLocal) {
+                f.auth_mode = "local_gateway";
+                if (!f.base_url || f.base_url === "https://") {
+                  f.base_url = "http://127.0.0.1:11434/v1";
+                }
+              } else if (f.auth_mode === "local_gateway") {
+                f.auth_mode = state.vaultSupported ? "vault" : "env";
               }
               renderSettings();
             },
@@ -2734,7 +3199,7 @@ export function mountDualAIGlassUI(bridge) {
 
       container.appendChild(el("div", { class: "form-section-title", text: L("3. 凭据管理模式（屏蔽明文回显）", "3. Credential Storage (No Plaintext Echo)") }));
       container.appendChild(
-        el("div", { class: "seg-bar" }, [
+        el("div", { class: "seg-bar", style: "flex-wrap:wrap;" }, [
           el("button", {
             class: "seg-btn" + (f.auth_mode === "vault" ? " active" : ""),
             type: "button",
@@ -2753,10 +3218,29 @@ export function mountDualAIGlassUI(bridge) {
               renderSettings();
             },
           }),
+          el("button", {
+            class: "seg-btn" + (f.auth_mode === "local_gateway" ? " active" : ""),
+            type: "button",
+            text: L("🏠 本机免密 (Local)", "🏠 Local Keyless"),
+            onClick: () => {
+              f.auth_mode = "local_gateway";
+              renderSettings();
+            },
+          }),
         ])
       );
 
-      if (f.auth_mode === "vault") {
+      if (f.auth_mode === "local_gateway") {
+        container.appendChild(
+          el("div", {
+            class: "notice-banner",
+            text: L(
+              "本机免密模式仅允许连接 127.0.0.1 / localhost（如 Ollama / LM Studio），无需填写 API Key。",
+              "Local keyless mode is restricted to loopback hosts (127.0.0.1 / localhost) such as Ollama or LM Studio; no API key required."
+            ),
+          })
+        );
+      } else if (f.auth_mode === "vault") {
         container.appendChild(
           el("div", { class: "field" }, [
             el("label", {
@@ -2877,11 +3361,13 @@ export function mountDualAIGlassUI(bridge) {
                   id: f.id || "probe-temp",
                   kind: f.kind,
                   wire_api: f.wire_api,
+                  auth_mode: isCliKind ? "auto" : f.auth_mode,
                   base_url: f.base_url,
                   api_key: f.auth_mode === "vault" ? f.api_key : "",
                   api_key_env: f.auth_mode === "env" ? f.api_key_env : "",
                   default_model: f.default_model,
                   usage_path: f.usage_path,
+                  confirm_endpoint_change: Boolean(f.confirm_endpoint_change),
                 };
                 const res = await bridge.testProvider(payload);
                 state.probeResult = res;
@@ -2932,6 +3418,7 @@ export function mountDualAIGlassUI(bridge) {
                 kind: f.kind,
                 wire_api: f.wire_api,
                 family: f.family,
+                auth_mode: isCliKind ? "auto" : f.auth_mode,
                 base_url: isCliKind ? "" : f.base_url,
                 api_key_env: !isCliKind && f.auth_mode === "env" ? f.api_key_env : "",
                 default_model: f.default_model,
@@ -2969,32 +3456,39 @@ export function mountDualAIGlassUI(bridge) {
 
   function copyTextFeedback(key, text) {
     if (!text) return;
-    const finish = () => {
+    const finish = (ok) => {
+      if (!ok) {
+        state.runtimeBanner = { ok: false, text: L("自动复制受限，请手动选中上方文本复制。", "Clipboard access blocked; please copy manually.") };
+        if (state.view === "settings") renderSettings();
+        return;
+      }
       state.copiedKey = key;
       if (state.view === "settings") renderSettings();
       setTimeout(() => {
         if (state.copiedKey === key) {
           state.copiedKey = "";
-          if (state.view === "settings") renderSettings();
+          if (state.view === "settings") safeRenderSettings();
         }
       }, 1600);
     };
+    const fallbackCopy = () => {
+      let ok = false;
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {}
+      finish(ok);
+    };
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(finish).catch(() => {
-        try {
-          const ta = document.createElement("textarea");
-          ta.value = text;
-          ta.style.position = "fixed";
-          ta.style.opacity = "0";
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand("copy");
-          document.body.removeChild(ta);
-        } catch {}
-        finish();
-      });
+      navigator.clipboard.writeText(text).then(() => finish(true)).catch(fallbackCopy);
     } else {
-      finish();
+      fallbackCopy();
     }
   }
 
@@ -3187,6 +3681,7 @@ export function mountDualAIGlassUI(bridge) {
       value: state.runtimePortDraft || String(gw.configured_port || gw.port || 17420),
       onInput: (e) => {
         state.runtimePortDraft = e.target.value;
+        state.runtimePortDirty = true;
       },
     });
 
@@ -3210,6 +3705,7 @@ export function mountDualAIGlassUI(bridge) {
                   renderSettings();
                   return;
                 }
+                state.runtimePortDirty = false;
                 saveRuntimePatch({ gateway: { port: p } });
               },
             }),
@@ -3333,6 +3829,9 @@ export function mountDualAIGlassUI(bridge) {
       if (res && res.check) state.updateInfo = res.check;
       if (res && res.ok) {
         if (target === "desktop") {
+          state.downloadedInstaller = res.path
+            ? { path: String(res.path), filename: String(res.filename || ""), sha256: String(res.sha256 || "") }
+            : null;
           state.updateBanner = {
             ok: true,
             text: L(
@@ -3431,10 +3930,70 @@ export function mountDualAIGlassUI(bridge) {
                   onClick: () => handleRunUpgrade("desktop"),
                 })
               : null,
+            el("button", {
+              class: "glass-btn",
+              type: "button",
+              text: t("updateOpenRelease"),
+              onClick: async () => {
+                const url = info.release_url || "https://github.com/a757675586/dual-ai/releases/latest";
+                if (bridge.openReleaseUrl) {
+                  try {
+                    await bridge.openReleaseUrl(url);
+                  } catch (err) {
+                    state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+                    renderSettings();
+                  }
+                } else if (bridge.platform === "hud") {
+                  window.open(url, "_blank", "noopener,noreferrer");
+                } else {
+                  copyTextFeedback("release-url", url);
+                  state.updateBanner = { ok: true, text: L(`已复制发布页链接：${url}`, `Copied release URL: ${url}`) };
+                  renderSettings();
+                }
+              },
+            }),
           ]),
         ]),
       ])
     );
+
+    if (state.downloadedInstaller && state.downloadedInstaller.path && isDesktop) {
+      const dl = state.downloadedInstaller;
+      container.appendChild(
+        el("div", { class: "update-actions-row" }, [
+          bridge.openDownloadedInstaller && dl.sha256
+            ? el("button", {
+                class: "glass-btn primary",
+                type: "button",
+                text: `▶ ${t("openInstallerBtn")}`,
+                onClick: async () => {
+                  try {
+                    await bridge.openDownloadedInstaller(dl.path, dl.sha256);
+                  } catch (err) {
+                    state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+                    renderSettings();
+                  }
+                },
+              })
+            : null,
+          bridge.revealInFolder
+            ? el("button", {
+                class: "glass-btn",
+                type: "button",
+                text: t("revealFolderBtn"),
+                onClick: async () => {
+                  try {
+                    await bridge.revealInFolder(dl.path);
+                  } catch (err) {
+                    state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+                    renderSettings();
+                  }
+                },
+              })
+            : null,
+        ])
+      );
+    }
 
     if (info.release_notes) {
       container.appendChild(
@@ -3447,11 +4006,14 @@ export function mountDualAIGlassUI(bridge) {
     }
   }
 
-  function applyRuntime(rt) {
+  function applyRuntime(rt, { fromSnapshot = false } = {}) {
     if (!rt || typeof rt !== "object") return;
+    const nextSig = JSON.stringify(rt);
+    if (fromSnapshot && nextSig === state._sigRuntime) return;
+    state._sigRuntime = nextSig;
     if (rt.gateway && typeof rt.gateway === "object") {
       state.runtime.gateway = { ...state.runtime.gateway, ...rt.gateway };
-      if (!state.busyAction && (rt.gateway.configured_port || rt.gateway.port)) {
+      if (!state.busyAction && !state.runtimePortDirty && (rt.gateway.configured_port || rt.gateway.port)) {
         state.runtimePortDraft = String(rt.gateway.configured_port || rt.gateway.port);
       }
     }
@@ -3462,7 +4024,41 @@ export function mountDualAIGlassUI(bridge) {
       state.runtime.hooks_installed = rt.hooks_installed;
     }
     renderRouteCard();
-    if (state.view === "settings" && !state.providerForm) renderSettings();
+    safeRenderSettings();
+  }
+
+  function applyActiveRuns(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const rev = Number(payload.revision || 0);
+    if (rev > 0 && rev < state.activeRunsRev) return;
+    if (rev > 0) state.activeRunsRev = rev;
+    if (Array.isArray(payload.runs)) {
+      state.activeRuns = payload.runs;
+    }
+    const nextFocused = String(payload.focused_run_id || "");
+    if (nextFocused) state.focusedRunId = nextFocused;
+    const running = getRunningSessions();
+    if (state.pinnedRunId && !running.some((r) => r.run_id === state.pinnedRunId)) {
+      state.pinnedRunId = "";
+      state.autoFollow = true;
+    }
+    if (
+      state.viewMode === "live" &&
+      state.autoFollow &&
+      !state.pinnedRunId &&
+      nextFocused &&
+      nextFocused !== state.runId &&
+      running.some((r) => r.run_id === nextFocused)
+    ) {
+      const nowMs = Date.now();
+      const currentStillRunning = running.some((r) => r.run_id === state.runId);
+      if (!currentStillRunning || nowMs - state.lastFocusSwitchMs >= 1600) {
+        selectSession(nextFocused, { pin: false });
+        return;
+      }
+    }
+    renderTopbar();
+    renderRouteCard();
   }
 
   // ---- Data Application Helpers ----
@@ -3473,38 +4069,102 @@ export function mountDualAIGlassUI(bridge) {
     if (typeof st.provider_count === "number") state.status.provider_count = st.provider_count;
     if (typeof st.model_count === "number") state.status.model_count = st.model_count;
     if (Array.isArray(st.notices)) state.status.notices = st.notices;
+    state._sigStatus = JSON.stringify({
+      pc: state.status.provider_count,
+      mc: state.status.model_count,
+      p: (state.status.providers || []).map((x) => `${x.provider_id}:${x.available}:${x.enabled}:${x.flagship}:${x.balance_usd}`),
+    });
     renderRouteCard();
     if (state.expanded) renderExpandPane();
-    if (state.view === "settings" && !state.providerForm) renderSettings();
+    safeRenderSettings();
   }
 
   function applySnapshot(snap, { coldStart = false, metadataOnly = false } = {}) {
     if (!snap || typeof snap !== "object") return;
-    if (Array.isArray(snap.history)) state.history = snap.history;
-    if (snap.metrics && typeof snap.metrics === "object") state.metrics = snap.metrics;
+    let routeDirty = false;
+    let expandDirty = false;
+    let settingsDirty = false;
+
+    if (Array.isArray(snap.history)) {
+      const hSig = snap.history.map((h) => `${h.run_id}:${h.status}:${h.event_count}:${h.reroutes}`).join("|");
+      if (hSig !== state._sigHistory) {
+        state._sigHistory = hSig;
+        state.history = snap.history;
+        expandDirty = true;
+      }
+    }
+    if (snap.metrics && typeof snap.metrics === "object") {
+      const mSig = `${snap.metrics.requests}:${snap.metrics.reroutes}:${snap.metrics.errors}:${snap.metrics.last_error_run_id || ""}`;
+      if (mSig !== state._sigMetrics) {
+        state._sigMetrics = mSig;
+        state.metrics = snap.metrics;
+        routeDirty = true;
+      }
+    }
+    if (Array.isArray(snap.active_runs)) {
+      const arSig = `${snap.active_runs_revision || 0}|${snap.focused_run_id || ""}|${snap.active_runs
+        .map((r) => `${r.run_id}:${r.status}:${r.last_seq}:${r.phase}:${r.model}`)
+        .join(",")}`;
+      if (arSig !== state._sigActiveRuns) {
+        state._sigActiveRuns = arSig;
+        state.activeRuns = snap.active_runs;
+        if (typeof snap.active_runs_revision === "number") state.activeRunsRev = snap.active_runs_revision;
+        if (snap.focused_run_id) state.focusedRunId = String(snap.focused_run_id);
+        routeDirty = true;
+      }
+    }
     if (snap.status && typeof snap.status === "object") {
-      if (Array.isArray(snap.status.providers) && snap.status.providers.length) state.status.providers = snap.status.providers;
-      if (Array.isArray(snap.status.roster) && snap.status.roster.length) state.status.roster = snap.status.roster;
-      if (typeof snap.status.provider_count === "number" && snap.status.provider_count > 0) state.status.provider_count = snap.status.provider_count;
-      if (typeof snap.status.model_count === "number" && snap.status.model_count > 0) state.status.model_count = snap.status.model_count;
+      const sSig = JSON.stringify({
+        pc: snap.status.provider_count || 0,
+        mc: snap.status.model_count || 0,
+        p: (snap.status.providers || []).map((x) => `${x.provider_id}:${x.available}:${x.enabled}:${x.flagship}:${x.balance_usd}`),
+      });
+      if (sSig !== state._sigStatus) {
+        state._sigStatus = sSig;
+        if (Array.isArray(snap.status.providers) && snap.status.providers.length) state.status.providers = snap.status.providers;
+        if (Array.isArray(snap.status.roster) && snap.status.roster.length) state.status.roster = snap.status.roster;
+        if (typeof snap.status.provider_count === "number" && snap.status.provider_count > 0) state.status.provider_count = snap.status.provider_count;
+        if (typeof snap.status.model_count === "number" && snap.status.model_count > 0) state.status.model_count = snap.status.model_count;
+        routeDirty = true;
+        expandDirty = true;
+        settingsDirty = true;
+      }
     }
     if (snap.runtime && typeof snap.runtime === "object") {
-      applyRuntime(snap.runtime);
+      applyRuntime(snap.runtime, { fromSnapshot: true });
     }
-    if (typeof snap.autostart === "boolean") state.autostart = snap.autostart;
+    if (typeof snap.pinned === "boolean" && snap.pinned !== state.pinned) {
+      state.pinned = snap.pinned;
+      pinBtn.classList.toggle("active", state.pinned);
+      settingsDirty = true;
+    }
+    if (typeof snap.autostart === "boolean" && snap.autostart !== state.autostart) {
+      state.autostart = snap.autostart;
+      settingsDirty = true;
+    }
     if (metadataOnly) {
-      renderAll();
+      if (routeDirty) {
+        renderTopbar();
+        renderRouteCard();
+      }
+      if (expandDirty && state.expanded) renderExpandPane();
+      if (settingsDirty) safeRenderSettings();
       return;
     }
 
     const evs = Array.isArray(snap.events) ? snap.events : [];
     const activeRun = snap.active_run || {};
     const incomingGen = Number(activeRun.generation || 0);
-    const incomingRunId = String(activeRun.run_id || (evs[0] && evs[0].run_id) || "");
+    const incomingRunId = String(snap.run_id || (evs[0] && evs[0].run_id) || activeRun.run_id || "");
 
-    // Reject stale out-of-order snapshots whose generation trails already-ingested live events
-    if (incomingGen > 0 && state.runGeneration > 0 && incomingGen < state.runGeneration) {
-      renderAll();
+    // Reject stale out-of-order snapshots whose generation trails already-ingested live events (single-run mode)
+    if (incomingGen > 0 && state.runGeneration > 0 && incomingGen < state.runGeneration && getRunningSessions().length < 2) {
+      if (routeDirty) {
+        renderTopbar();
+        renderRouteCard();
+      }
+      if (expandDirty && state.expanded) renderExpandPane();
+      if (settingsDirty) safeRenderSettings();
       return;
     }
     if (incomingGen > state.runGeneration) state.runGeneration = incomingGen;
@@ -3513,7 +4173,8 @@ export function mountDualAIGlassUI(bridge) {
     state.didInit = true;
 
     if (state.viewMode === "live") {
-      if (firstInit && evs.length) {
+      evs.forEach((ev) => cacheRunEvent(ev));
+      if (firstInit && evs.length && getRunningSessions().length === 0) {
         const lastEv = evs[evs.length - 1];
         const isStillRunning = lastEv.type !== "run.completed" && lastEv.type !== "run.error";
         const ageSec = lastEv.ts ? Date.now() / 1000 - Number(lastEv.ts) : 9999;
@@ -3521,21 +4182,51 @@ export function mountDualAIGlassUI(bridge) {
         if (!isStillRunning && ageSec > 180) {
           state.runId = incomingRunId;
           state.lastSeq = Number(lastEv.seq || 0);
+          if (incomingRunId) state.liveSeqByRun.set(incomingRunId, state.lastSeq);
           state.idleForced = true;
-          renderAll();
+          renderTopbar();
+          renderRouteCard();
+          if (state.expanded) renderExpandPane();
           return;
         }
       }
+      const running = getRunningSessions();
+      const shouldSwitchToFocused =
+        state.autoFollow &&
+        !state.pinnedRunId &&
+        state.focusedRunId &&
+        state.focusedRunId !== state.runId &&
+        running.some((r) => r.run_id === state.focusedRunId) &&
+        (!running.some((r) => r.run_id === state.runId) || Date.now() - state.lastFocusSwitchMs >= 1600);
+
+      if (shouldSwitchToFocused) {
+        selectSession(state.focusedRunId, { pin: false });
+        return;
+      }
+
       if (incomingRunId && incomingRunId !== state.runId && evs.length) {
-        state.runId = incomingRunId;
-        state.lastSeq = 0;
-        state.idleForced = false;
-        evs.forEach((ev) => applyEvent(ev, { live: !firstInit }));
+        if (!state.pinnedRunId || incomingRunId === state.pinnedRunId) {
+          state.runId = incomingRunId;
+          state.lastSeq = 0;
+          state.idleForced = false;
+          state.lastFocusSwitchMs = Date.now();
+          evs.forEach((ev) => applyEvent(ev, { live: !firstInit }));
+          routeDirty = true;
+        }
       } else if (evs.length) {
+        const prevLen = state.events.length;
+        const prevSeq = state.lastSeq;
         evs.forEach((ev) => applyEvent(ev, { live: !firstInit }));
+        if (state.events.length !== prevLen || state.lastSeq !== prevSeq) routeDirty = true;
       }
     }
-    renderAll();
+
+    if (routeDirty || firstInit) {
+      renderTopbar();
+      renderRouteCard();
+    }
+    if (expandDirty && state.expanded) renderExpandPane();
+    if (settingsDirty) safeRenderSettings();
   }
 
   async function replayRun(runId) {
@@ -3552,7 +4243,12 @@ export function mountDualAIGlassUI(bridge) {
       state.steps = [];
       state.openSteps.clear();
       state.running = false;
-      evs.forEach((ev) => applyEvent(ev, { live: false }));
+      evs.forEach((ev) => applyEvent(ev, { live: false, updateLiveCursor: false }));
+      // Explicitly lock running=false AFTER applying replay events so unclosed history never spins forever
+      state.running = false;
+      state.accts.forEach((a) => {
+        if (a.state === "active") a.state = "done";
+      });
       renderAll();
     } catch {}
   }
@@ -3561,30 +4257,57 @@ export function mountDualAIGlassUI(bridge) {
     state.viewMode = "live";
     state.pendingLiveNotice = false;
     state.idleForced = false;
+    state.pinnedRunId = "";
+    state.autoFollow = true;
     state.runId = "";
     state.lastSeq = 0;
+    state.events = [];
+    state.accts = [];
+    state.steps = [];
+    state.running = false;
     if (bridge.getSnapshot) {
       const snap = await bridge.getSnapshot();
-      if (snap) applySnapshot(snap, { coldStart: false });
-    } else {
-      renderAll();
+      if (snap) {
+        applySnapshot(snap, { coldStart: true });
+        return;
+      }
     }
+    renderAll();
   }
 
   function renderAll() {
     renderTopbar();
     renderRouteCard();
     if (state.expanded) renderExpandPane();
-    if (state.view === "settings") renderSettings();
+    safeRenderSettings();
   }
 
-  // Live 1s elapsed ticker while running (paused when hidden)
+  // Live 500ms elapsed ticker while any session is running (paused when hidden)
   setInterval(() => {
-    if (!state.running || document.hidden || state.viewMode !== "live") return;
-    if (state.startedLocalMs > 0) {
+    if (document.hidden || state.viewMode !== "live") return;
+    const runningSessions = getRunningSessions();
+    if (!state.running && runningSessions.length === 0) return;
+    if (state.startedLocalMs > 0 && state.running) {
       state.elapsedSec = Math.max(state.elapsedSec, (Date.now() - state.startedLocalMs) / 1000);
       rtTimer.textContent = fmtDuration(state.elapsedSec);
       capsuleMeta.textContent = fmtDuration(state.elapsedSec);
+    }
+    if (runningSessions.length >= 2) {
+      const nowSec = Date.now() / 1000;
+      const pills = sessionsList.querySelectorAll(".session-pill-time");
+      runningSessions.slice(0, 6).forEach((r, idx) => {
+        if (pills[idx] && r.started_at) {
+          pills[idx].textContent = fmtDuration(Math.max(0, nowSec - Number(r.started_at)));
+        }
+      });
+      const cards = acctsList.querySelectorAll(".rt-acct");
+      runningSessions.slice(0, 5).forEach((r, idx) => {
+        const stEl = cards[idx] && cards[idx].querySelector(".acct-status");
+        if (stEl && r.started_at) {
+          const isCur = r.run_id === state.runId;
+          stEl.textContent = `${isCur ? "● " : ""}${fmtDuration(Math.max(0, nowSec - Number(r.started_at)))}`;
+        }
+      });
     }
   }, 500);
 
@@ -3600,7 +4323,10 @@ export function mountDualAIGlassUI(bridge) {
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (state.view === "settings") {
+    if (state.confirmDeleteId) {
+      state.confirmDeleteId = "";
+      renderSettings();
+    } else if (state.view === "settings") {
       if (state.providerForm) {
         state.providerForm = null;
         state.probeResult = null;
@@ -3611,6 +4337,9 @@ export function mountDualAIGlassUI(bridge) {
     } else if (state.expanded) {
       state.expanded = false;
       renderExpandPane();
+    } else if (state.briefExpanded) {
+      state.briefExpanded = false;
+      renderRouteCard();
     }
   });
 
@@ -3621,12 +4350,76 @@ export function mountDualAIGlassUI(bridge) {
   return {
     state,
     applySnapshot,
+    applyActiveRuns,
     applyStatusReport,
     applyRuntime,
     ingestLiveEvent(ev) {
-      applyEvent(ev, { live: true });
+      if (!ev || !ev.type) return;
+      cacheRunEvent(ev);
+      upsertLocalActiveRunFromEvent(ev);
+      const evRunId = String(ev.run_id || "");
+      const seq = Number(ev.seq || 0);
+      if (evRunId && seq > 0) {
+        state.liveSeqByRun.set(evRunId, Math.max(state.liveSeqByRun.get(evRunId) || 0, seq));
+      }
+      if (state.viewMode !== "live") {
+        if (ev.type === "run.started") {
+          state.pendingLiveNotice = true;
+          renderTopbar();
+        }
+        return;
+      }
+
+      const running = getRunningSessions();
+      const multiLive = running.length >= 2;
+      const isFocusedRun = !state.runId || evRunId === state.runId;
+
+      if (isFocusedRun) {
+        applyEvent(ev, { live: true });
+        if ((ev.type === "run.completed" || ev.type === "run.error") && state.autoFollow && !state.pinnedRunId) {
+          const nextLive = running.find((r) => r.run_id !== evRunId);
+          if (nextLive) {
+            selectSession(nextLive.run_id, { pin: false });
+            return;
+          }
+        }
+      } else {
+        // Another concurrent session emitted an event!
+        const nowMs = Date.now();
+        const shouldAutoSwitch =
+          state.autoFollow &&
+          !state.pinnedRunId &&
+          (ev.type === "run.started" ||
+            !state.running ||
+            (["worker.started", "phase.changed", "phase.route"].includes(ev.type) && nowMs - state.lastFocusSwitchMs >= 1600));
+        if (shouldAutoSwitch) {
+          state.lastFocusSwitchMs = nowMs;
+          const cached = state.runEventsCache.get(evRunId) || [ev];
+          hydrateDisplayedRunFromEvents(evRunId, cached, { allowLiveEffects: false });
+          if (cached[0] && cached[0].type !== "run.started" && bridge.loadRunHistory) {
+            selectSession(evRunId, { pin: false });
+          }
+        }
+      }
+
       renderTopbar();
       renderRouteCard();
+      if (multiLive && evRunId) {
+        requestAnimationFrame(() => {
+          redrawWires();
+          const pts = wireGeometry.hubToAccts.get(`session:${evRunId}`);
+          if (pts) {
+            pulseNode(hubNode);
+            if (ev.type === "run.completed" || ev.type === "worker.completed") {
+              spawnOrb(pts, { durationMs: 760, variant: "back", reverse: true });
+            } else if (ev.type === "run.error" || ev.type === "worker.failed") {
+              spawnOrb(pts, { durationMs: 680, variant: "error", reverse: true });
+            } else {
+              spawnOrb(pts, { durationMs: 820, variant: "forward" });
+            }
+          }
+        });
+      }
       if (state.expanded) renderExpandPane();
     },
     setHostTheme(theme) {
@@ -3641,12 +4434,35 @@ export function mountDualAIGlassUI(bridge) {
       renderCapsule();
       if (!state.collapsed) requestAnimationFrame(() => redrawWires());
     },
+    setPinnedState(pinned) {
+      state.pinned = Boolean(pinned);
+      pinBtn.classList.toggle("active", state.pinned);
+      safeRenderSettings();
+    },
+    setAutostartState(enabled) {
+      state.autostart = Boolean(enabled);
+      safeRenderSettings();
+    },
+    setConnectionState(ok) {
+      const next = Boolean(ok);
+      if (state.connectionOk !== next) {
+        state.connectionOk = next;
+        renderTopbar();
+      }
+    },
+    openSettingsView({ checkUpdate = false } = {}) {
+      toggleSettings(true).then(() => {
+        if (checkUpdate) handleCheckUpdate();
+      });
+    },
     setCliMissing(missing) {
       state.cliMissing = Boolean(missing);
       cliGuideCard.classList.toggle("show", state.cliMissing);
     },
     getPollCursor() {
-      return { target_run_id: state.runId || "", since_seq: state.lastSeq || 0 };
+      const targetId = state.viewMode === "live" ? state.pinnedRunId || state.runId || state.focusedRunId || "" : state.focusedRunId || "";
+      const seq = targetId ? state.liveSeqByRun.get(targetId) || 0 : 0;
+      return { target_run_id: targetId, since_seq: seq };
     },
   };
 }

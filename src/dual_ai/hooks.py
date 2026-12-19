@@ -24,10 +24,11 @@ import uuid
 from dual_ai.config import cross_process_lock, get_hook_sessions_path, load_config
 from dual_ai.events import (
     RunEventBus,
+    _atomic_write_text,
     get_events_dir,
     has_run_history,
     load_run_events,
-    read_current_run,
+    post_hud_event,
     sanitize_run_id,
 )
 from dual_ai.security import redact_secrets
@@ -157,7 +158,7 @@ def resolve_hook_model(raw_model: str, *, host: str = "antigravity") -> dict[str
 
 def _hook_noop_response(event_name: str) -> dict[str, Any]:
     low = str(event_name or "").strip().lower()
-    if low in ("pretooluse", "stop"):
+    if low in ("pretooluse", "stop", "beforetool", "afteragent"):
         return {"decision": "allow"}
     return {}
 
@@ -179,10 +180,7 @@ def _save_sessions_unlocked(path: Path, data: dict[str, Any]) -> None:
         for k, v in data.items()
         if isinstance(v, dict) and (now - float(v.get("updated_ts") or v.get("started_ts") or 0.0)) < 21600.0
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(pruned, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    _atomic_write_text(path, json.dumps(pruned, ensure_ascii=False, indent=2) + "\n")
 
 
 def _is_run_closed_on_disk(run_id: str) -> bool:
@@ -257,6 +255,8 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
     sessions_path = get_hook_sessions_path()
     lock_path = get_events_dir() / "hooks.lock"
     hud_cfg = cfg.get("hud") or {}
+    hud_enabled = bool(hud_cfg.get("enabled", True))
+    pending_hud_events: list[dict[str, Any]] = []
 
     if event_name == "PreInvocation":
         inv_num = int(payload.get("invocationNum") or 0)
@@ -321,7 +321,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     run_id,
                     hud_config=hud_cfg,
                     persist_history=True,
-                    emit_hud=True,
+                    emit_hud=False,
                     wake_hud=False,
                     attach_existing=False,
                 )
@@ -333,54 +333,58 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 elif payload.get("cwd"):
                     ws_name = Path(str(payload["cwd"])).name
 
-                bus.emit(
-                    "run.started",
-                    phase="plan",
-                    node="hub",
-                    model=model_info["display_model"],
-                    effort=model_info["effort"],
-                    summary=(
-                        f"已启动多模型协作 · {model_info['display_model']}"
-                        if is_dual
-                        else f"已接入日常对话 · {model_info['display_model']}"
-                    ),
-                    payload={
-                        "mode": mode_val,
-                        "source": source_val,
-                        "protocol": "",
-                        "leader": leader_label,
-                        "brief": brief,
-                        "requested_model": model_info["raw_model"],
-                        "conversation_id": conv_id[:48],
-                        "workspace": ws_name,
-                        "workflow": "antigravity_hook" if host == "antigravity" else "gemini_cli_hook",
-                        "i18n": {
-                            "key": "chat.started_dual" if is_dual else "chat.started",
-                            "model": model_info["display_model"],
-                        },
-                    },
-                )
-                bus.emit(
-                    "worker.started",
-                    phase="plan",
-                    node=model_info["node"],
-                    model=model_info["display_model"],
-                    effort=model_info["effort"],
-                    summary="正在思考与组织回复…",
-                    payload={
-                        "provider_id": host,
-                        "provider_label": model_info["provider_label"],
-                        "reason": (
-                            f"{model_info['provider_label']} · 主控模型"
+                pending_hud_events.append(
+                    bus.emit(
+                        "run.started",
+                        phase="plan",
+                        node="hub",
+                        model=model_info["display_model"],
+                        effort=model_info["effort"],
+                        summary=(
+                            f"已启动多模型协作 · {model_info['display_model']}"
                             if is_dual
-                            else f"{model_info['provider_label']} · 日常对话同步"
+                            else f"已接入日常对话 · {model_info['display_model']}"
                         ),
-                        "i18n": {"key": "chat.thinking"},
-                        "reason_i18n": {
-                            "key": "chat.reason_dual" if is_dual else "chat.reason_live",
-                            "host": model_info["provider_label"],
+                        payload={
+                            "mode": mode_val,
+                            "source": source_val,
+                            "protocol": "",
+                            "leader": leader_label,
+                            "brief": brief,
+                            "requested_model": model_info["raw_model"],
+                            "conversation_id": conv_id[:48],
+                            "workspace": ws_name,
+                            "workflow": "antigravity_hook" if host == "antigravity" else "gemini_cli_hook",
+                            "i18n": {
+                                "key": "chat.started_dual" if is_dual else "chat.started",
+                                "model": model_info["display_model"],
+                            },
                         },
-                    },
+                    )
+                )
+                pending_hud_events.append(
+                    bus.emit(
+                        "worker.started",
+                        phase="plan",
+                        node=model_info["node"],
+                        model=model_info["display_model"],
+                        effort=model_info["effort"],
+                        summary="正在思考与组织回复…",
+                        payload={
+                            "provider_id": host,
+                            "provider_label": model_info["provider_label"],
+                            "reason": (
+                                f"{model_info['provider_label']} · 主控模型"
+                                if is_dual
+                                else f"{model_info['provider_label']} · 日常对话同步"
+                            ),
+                            "i18n": {"key": "chat.thinking"},
+                            "reason_i18n": {
+                                "key": "chat.reason_dual" if is_dual else "chat.reason_live",
+                                "host": model_info["provider_label"],
+                            },
+                        },
+                    )
                 )
                 sessions[conv_id] = {
                     "run_id": run_id,
@@ -413,27 +417,32 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                         str(existing["run_id"]),
                         hud_config=hud_cfg,
                         persist_history=True,
-                        emit_hud=True,
+                        emit_hud=False,
                         wake_hud=False,
                         attach_existing=True,
                     )
-                    bus.emit(
-                        "worker.started",
-                        phase="route",
-                        node=model_info["node"],
-                        model=model_info["display_model"],
-                        effort=model_info["effort"],
-                        summary=f"模型已解析为 {model_info['display_model']}",
-                        payload={
-                            "provider_id": host,
-                            "provider_label": model_info["provider_label"],
-                            "reason": f"{model_info['provider_label']} · 日常对话同步",
-                            "i18n": {"key": "chat.resolved", "model": model_info["display_model"]},
-                            "reason_i18n": {"key": "chat.reason_live", "host": model_info["provider_label"]},
-                        },
+                    pending_hud_events.append(
+                        bus.emit(
+                            "worker.started",
+                            phase="route",
+                            node=model_info["node"],
+                            model=model_info["display_model"],
+                            effort=model_info["effort"],
+                            summary=f"模型已解析为 {model_info['display_model']}",
+                            payload={
+                                "provider_id": host,
+                                "provider_label": model_info["provider_label"],
+                                "reason": f"{model_info['provider_label']} · 日常对话同步",
+                                "i18n": {"key": "chat.resolved", "model": model_info["display_model"]},
+                                "reason_i18n": {"key": "chat.reason_live", "host": model_info["provider_label"]},
+                            },
+                        )
                     )
                 sessions[conv_id] = existing
                 _save_sessions_unlocked(sessions_path, sessions)
+        if hud_enabled:
+            for ev in pending_hud_events:
+                post_hud_event(ev)
         return response
 
     if event_name == "PreToolUse":
@@ -477,25 +486,30 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                     run_id,
                     hud_config=hud_cfg,
                     persist_history=True,
-                    emit_hud=True,
+                    emit_hud=False,
                     wake_hud=False,
                     attach_existing=True,
                 )
-                bus.emit(
-                    "phase.changed",
-                    phase=phase_name,
-                    node=str(existing.get("node") or model_info["node"]),
-                    model=str(existing.get("model") or model_info["display_model"]),
-                    effort=str(existing.get("effort") or model_info["effort"]),
-                    summary=f"{stage_label} · 第 {tool_count} 步",
-                    payload={
-                        "stage_key": stage_key,
-                        "step_num": tool_count,
-                        "i18n": {"key": "chat.tool", "stage": stage_key, "count": tool_count},
-                    },
+                pending_hud_events.append(
+                    bus.emit(
+                        "phase.changed",
+                        phase=phase_name,
+                        node=str(existing.get("node") or model_info["node"]),
+                        model=str(existing.get("model") or model_info["display_model"]),
+                        effort=str(existing.get("effort") or model_info["effort"]),
+                        summary=f"{stage_label} · 第 {tool_count} 步",
+                        payload={
+                            "stage_key": stage_key,
+                            "step_num": tool_count,
+                            "i18n": {"key": "chat.tool", "stage": stage_key, "count": tool_count},
+                        },
+                    )
                 )
             sessions[conv_id] = existing
             _save_sessions_unlocked(sessions_path, sessions)
+        if hud_enabled:
+            for ev in pending_hud_events:
+                post_hud_event(ev)
         return response
 
     if event_name == "Stop":
@@ -528,29 +542,33 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 run_id,
                 hud_config=hud_cfg,
                 persist_history=True,
-                emit_hud=True,
+                emit_hud=False,
                 wake_hud=False,
                 attach_existing=True,
             )
             if err_text or term_reason == "ERROR":
                 msg = f"执行中断：{err_text[:140]}" if err_text else "执行异常结束"
                 err_i18n = {"key": "chat.error", "detail": err_text[:140]}
-                bus.emit(
-                    "worker.failed",
-                    phase="verify",
-                    node=node_id,
-                    model=disp_model,
-                    effort=effort,
-                    summary=msg,
-                    payload={"duration_ms": duration_ms, "error_tag": term_reason or "ERROR", "i18n": err_i18n},
+                pending_hud_events.append(
+                    bus.emit(
+                        "worker.failed",
+                        phase="verify",
+                        node=node_id,
+                        model=disp_model,
+                        effort=effort,
+                        summary=msg,
+                        payload={"duration_ms": duration_ms, "error_tag": term_reason or "ERROR", "i18n": err_i18n},
+                    )
                 )
-                bus.emit(
-                    "run.error",
-                    phase="verify",
-                    node="hub",
-                    model=disp_model,
-                    summary=msg,
-                    payload={"i18n": err_i18n},
+                pending_hud_events.append(
+                    bus.emit(
+                        "run.error",
+                        phase="verify",
+                        node="hub",
+                        model=disp_model,
+                        summary=msg,
+                        payload={"i18n": err_i18n},
+                    )
                 )
             else:
                 if term_reason == "USER_CANCELED":
@@ -562,23 +580,30 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 else:
                     done_msg = "已完成回复"
                     done_i18n = {"key": "chat.done", "model": disp_model}
-                bus.emit(
-                    "worker.completed",
-                    phase="verify",
-                    node=node_id,
-                    model=disp_model,
-                    effort=effort,
-                    summary=done_msg,
-                    payload={"duration_ms": duration_ms, "response": done_msg, "i18n": done_i18n},
+                pending_hud_events.append(
+                    bus.emit(
+                        "worker.completed",
+                        phase="verify",
+                        node=node_id,
+                        model=disp_model,
+                        effort=effort,
+                        summary=done_msg,
+                        payload={"duration_ms": duration_ms, "response": done_msg, "i18n": done_i18n},
+                    )
                 )
-                bus.emit(
-                    "run.completed",
-                    phase="verify",
-                    node="hub",
-                    model=disp_model,
-                    summary=done_msg,
-                    payload={"i18n": done_i18n},
+                pending_hud_events.append(
+                    bus.emit(
+                        "run.completed",
+                        phase="verify",
+                        node="hub",
+                        model=disp_model,
+                        summary=done_msg,
+                        payload={"i18n": done_i18n},
+                    )
                 )
+        if hud_enabled:
+            for ev in pending_hud_events:
+                post_hud_event(ev)
         return response
 
     return response
@@ -594,10 +619,15 @@ def run_hook_cli(*, host: str = "antigravity") -> int:
     """Entry point invoked by Antigravity / Gemini CLI hooks via stdin/stdout."""
     event_name = ""
     try:
-        raw_text = sys.stdin.read()
+        raw_text = sys.stdin.read(256 * 1024)
         payload = json.loads(raw_text) if raw_text.strip() else {}
         if isinstance(payload, dict):
-            event_name = str(payload.get("hookEventName") or payload.get("hook_event_name") or "")
+            event_name = str(
+                payload.get("hookEventName")
+                or payload.get("hook_event_name")
+                or payload.get("event")
+                or ""
+            )
         out = process_hook_payload(payload if isinstance(payload, dict) else {}, host=host)
     except Exception:
         out = _hook_noop_response(event_name)

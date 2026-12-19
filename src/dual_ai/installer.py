@@ -15,7 +15,8 @@ import time
 from typing import Any
 import uuid
 
-from dual_ai.config import get_dual_ai_home
+from dual_ai import __version__
+from dual_ai.config import cross_process_lock, get_dual_ai_home
 
 
 ALL_TARGETS = ("antigravity", "antigravity-plugin", "codex", "claude", "gemini", "mcp")
@@ -120,7 +121,7 @@ def _render_antigravity_plugin_json() -> str:
             "name": "dual-ai-swarm",
             "displayName": "Dual AI Swarm",
             "description": "多模型智能协作编排器、Antigravity 日常对话实时上屏与三协议本地代理网关插件（支持 Codex / Claude / Gemini / 中转站 / Ollama 动态选型与液态玻璃观测台）。",
-            "version": "1.1.0",
+            "version": __version__,
             "homepage": "https://github.com/a757675586/dual-ai",
             "repository": "https://github.com/a757675586/dual-ai",
             "logo": "assets/logo.png",
@@ -360,25 +361,51 @@ def install_hosts(
 
     mpath = _manifest_path()
     mpath.parent.mkdir(parents=True, exist_ok=True)
-    # Merge with prior manifest records for non-overlapping paths so incremental target installs don't lose history
-    merged_records: list[dict[str, Any]] = []
-    new_paths = {rec["path"] for rec in records}
+    # Preserve original pre-Dual-AI baseline (existed + original backup) across repeat installs / upgrades
+    # so `dual-ai uninstall` always cleanly removes files originally created by Dual AI.
+    prev_by_path: dict[str, dict[str, Any]] = {}
+    prev_targets: list[str] = []
     if mpath.is_file():
         try:
             prev = json.loads(mpath.read_text(encoding="utf-8"))
+            if isinstance(prev.get("targets"), list):
+                prev_targets = [str(t) for t in prev["targets"] if str(t) in ALL_TARGETS]
             for prev_rec in prev.get("records") or ():
-                if isinstance(prev_rec, dict) and prev_rec.get("path") not in new_paths:
-                    merged_records.append(prev_rec)
+                if isinstance(prev_rec, dict) and prev_rec.get("path"):
+                    prev_by_path[str(prev_rec["path"])] = prev_rec
         except Exception:
             pass
-    merged_records.extend(records)
+
+    merged_records: list[dict[str, Any]] = []
+    new_paths = {rec["path"] for rec in records}
+    for pkey, prev_rec in prev_by_path.items():
+        if pkey not in new_paths:
+            merged_records.append(prev_rec)
+    for rec in records:
+        orig = prev_by_path.get(rec["path"])
+        if orig is not None:
+            merged_records.append(
+                {
+                    "target": rec["target"],
+                    "path": rec["path"],
+                    "existed": bool(orig.get("existed", False)),
+                    "backup": orig.get("backup"),
+                }
+            )
+        else:
+            merged_records.append(rec)
+
+    all_installed_targets = list(dict.fromkeys([*prev_targets, *valid]))
     manifest = {
         "installed_at": stamp,
         "status": "in_progress",
-        "targets": valid,
+        "targets": all_installed_targets,
         "records": merged_records,
     }
-    mpath.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with cross_process_lock(mpath.parent / "install.lock"):
+        tmp_m = mpath.with_name(f".{mpath.name}.{os.getpid()}.tmp")
+        tmp_m.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp_m.replace(mpath)
 
     # Phase 2: Atomic writes with automatic reverse-order rollback on ANY partial failure.
     applied: list[dict[str, Any]] = []

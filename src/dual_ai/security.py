@@ -38,6 +38,7 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"-----BEGIN [\w ]*PRIVATE KEY-----"),
     re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{32,}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{30,})"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE),
+    re.compile(r"(?<=[?&]key=)[^&\s\"']{8,}", re.IGNORECASE),
     re.compile(
         r"\b(?:api[_-]?key|password|passwd|access_token|refresh_token|cookie|client_secret|authorization)"
         r"[\"']?\s*[:=]\s*[\"']?[^\s\"',;]{8,}",
@@ -118,9 +119,13 @@ def redact_obj(obj: Any) -> Any:
                 "key_hint",
                 "key_source",
                 "has_key",
+                "has_auth_token",
                 "token_count",
                 "input_tokens",
                 "output_tokens",
+                "prompt_tokens",
+                "completion_tokens",
+                "total_tokens",
                 "max_tokens",
             ):
                 out[k] = "[REDACTED]"
@@ -329,25 +334,50 @@ def generate_session_token() -> str:
     return secrets.token_urlsafe(24)
 
 
-def is_safe_local_host(host_header: str) -> bool:
+def is_safe_local_host(host_header: str, *, expected_port: int | None = None) -> bool:
     raw = str(host_header or "").strip().lower()
-    if not raw:
+    if not raw or any(ch.isspace() for ch in raw):
         return False
-    # Strip optional :port (handle [::1]:4299 too)
+    port_str = ""
     if raw.startswith("["):
-        host = raw.split("]", 1)[0].lstrip("[")
+        if "]" not in raw:
+            return False
+        head, _, tail = raw.partition("]")
+        host = head.lstrip("[")
+        if tail:
+            if not tail.startswith(":"):
+                return False
+            port_str = tail[1:]
     else:
-        host = raw.split(":", 1)[0]
-    return host in LOCAL_HOSTS
+        if ":" in raw:
+            host, _, port_str = raw.partition(":")
+        else:
+            host = raw
+    if host not in LOCAL_HOSTS:
+        return False
+    if port_str:
+        if not port_str.isdigit():
+            return False
+        if expected_port is not None and int(port_str) != int(expected_port):
+            return False
+    elif expected_port is not None and int(expected_port) not in (80, 443):
+        return False
+    return True
 
 
-def is_safe_local_origin(origin_header: str) -> bool:
+def is_safe_local_origin(origin_header: str, *, allow_tauri: bool = False) -> bool:
     raw = str(origin_header or "").strip()
     if not raw:
         return True  # Non-browser native clients (Python/CLI) do not send Origin
-    if raw == "null":
+    if raw.lower() == "null":
         return False
     parsed = urlsplit(raw)
+    host = (parsed.hostname or "").lower()
+    if allow_tauri and (
+        (parsed.scheme == "tauri" and host == "localhost")
+        or (parsed.scheme in ("http", "https") and host == "tauri.localhost")
+    ):
+        return True
     if parsed.scheme not in ("http", "https"):
         return False
-    return (parsed.hostname or "").lower() in LOCAL_HOSTS
+    return host in LOCAL_HOSTS

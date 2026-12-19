@@ -2,18 +2,20 @@ mod autostart;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
+    WindowEvent,
 };
 
 #[cfg(target_os = "windows")]
@@ -31,6 +33,7 @@ const MARGIN_LOGICAL: f64 = 20.0;
 struct AppState {
     collapsed: AtomicBool,
     pinned: AtomicBool,
+    autostart_menu: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
 
 fn dual_ai_home() -> PathBuf {
@@ -53,13 +56,42 @@ fn current_run_file() -> PathBuf {
     dual_ai_home().join("events").join("current_run.json")
 }
 
+fn active_runs_file() -> PathBuf {
+    dual_ai_home().join("events").join("active_runs.json")
+}
+
 fn history_dir() -> PathBuf {
     dual_ai_home().join("history")
+}
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn read_json_with_retry(path: &Path) -> Option<Value> {
+    if !path.is_file() {
+        return None;
+    }
+    for attempt in 0..4 {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                return Some(val);
+            }
+        }
+        if attempt < 3 {
+            thread::sleep(Duration::from_millis(15 * (attempt as u64 + 1)));
+        }
+    }
+    None
 }
 
 fn safe_run_id(raw: &str) -> String {
     raw.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(80)
         .collect()
 }
 
@@ -99,8 +131,7 @@ fn read_jsonl_file(path: &PathBuf, limit: Option<usize>) -> Vec<Value> {
 }
 
 fn read_current_pointer() -> Option<(u64, String)> {
-    let text = fs::read_to_string(current_run_file()).ok()?;
-    let v = serde_json::from_str::<Value>(&text).ok()?;
+    let v = read_json_with_retry(&current_run_file())?;
     let run_id = v.get("run_id").and_then(|x| x.as_str())?.trim().to_string();
     if run_id.is_empty() {
         return None;
@@ -109,7 +140,103 @@ fn read_current_pointer() -> Option<(u64, String)> {
     Some((gen, run_id))
 }
 
+struct ActiveRunsState {
+    revision: u64,
+    focused_run_id: String,
+    runs: Vec<Value>,
+}
+
+fn read_active_runs_state() -> Option<ActiveRunsState> {
+    let path = active_runs_file();
+    if !path.is_file() {
+        return None;
+    }
+    let v = read_json_with_retry(&path)?;
+    let rev = v.get("revision").and_then(|x| x.as_u64()).unwrap_or(0);
+    let raw_focused = v
+        .get("focused_run_id")
+        .and_then(|x| x.as_str())
+        .map(safe_run_id)
+        .unwrap_or_default();
+    let now = now_unix_secs();
+    let mut runs: Vec<Value> = Vec::new();
+    let mut running_ids: Vec<String> = Vec::new();
+
+    if let Some(arr) = v.get("runs").and_then(|x| x.as_array()) {
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let rid = obj
+                .get("run_id")
+                .and_then(|x| x.as_str())
+                .map(safe_run_id)
+                .unwrap_or_default();
+            if rid.is_empty() {
+                continue;
+            }
+            let mut entry = obj.clone();
+            entry.insert("run_id".into(), Value::String(rid.clone()));
+            let mut status = entry
+                .get("status")
+                .and_then(|x| x.as_str())
+                .unwrap_or("running")
+                .to_string();
+            let src = entry.get("source").and_then(|x| x.as_str()).unwrap_or("");
+            let stale_sec = if src == "dual" { 600.0 } else { 300.0 };
+            let last_ev_ts = entry
+                .get("last_event_at")
+                .and_then(|x| x.as_f64())
+                .or_else(|| entry.get("started_at").and_then(|x| x.as_f64()))
+                .unwrap_or(0.0);
+            let ended_ts = entry
+                .get("ended_at")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(last_ev_ts);
+            if status == "running" && last_ev_ts > 0.0 && (now - last_ev_ts) > stale_sec {
+                status = "completed".to_string();
+                entry.insert("status".into(), Value::String(status.clone()));
+                entry.insert("ended_at".into(), json!(last_ev_ts));
+            }
+            if status != "running" && ended_ts > 0.0 && (now - ended_ts) > 120.0 {
+                continue;
+            }
+            if status == "running" {
+                running_ids.push(rid);
+            }
+            runs.push(Value::Object(entry));
+        }
+    }
+
+    let focused_run_id = if !running_ids.is_empty() && !running_ids.contains(&raw_focused) {
+        running_ids[0].clone()
+    } else if raw_focused.is_empty() {
+        runs.first()
+            .and_then(|r| r.get("run_id").and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .to_string()
+    } else {
+        raw_focused
+    };
+
+    Some(ActiveRunsState {
+        revision: rev,
+        focused_run_id,
+        runs,
+    })
+}
+
 fn read_active_run_events() -> (u64, String, Vec<Value>) {
+    if let Some(ar) = read_active_runs_state() {
+        let safe_id = safe_run_id(&ar.focused_run_id);
+        if !safe_id.is_empty() {
+            let hist = history_dir().join(format!("{safe_id}.jsonl"));
+            if hist.is_file() {
+                let evs = read_jsonl_file(&hist, None);
+                return (ar.revision, safe_id, evs);
+            }
+        }
+    }
     if let Some((gen, run_id)) = read_current_pointer() {
         let safe_id = safe_run_id(&run_id);
         if !safe_id.is_empty() {
@@ -144,19 +271,33 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
         .map(|p| {
             let mtime = fs::metadata(&p)
                 .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
+                .unwrap_or(UNIX_EPOCH);
             (mtime, p)
         })
         .collect();
     files.sort_by(|a, b| b.0.cmp(&a.0));
     files.truncate(limit);
+
+    // Hoist current pointer & concurrent active runs ONCE outside loop
+    let cur_ptr_id = read_current_pointer().map(|(_, id)| id).unwrap_or_default();
+    let mut active_running_ids: HashSet<String> = HashSet::new();
+    if let Some(ar) = read_active_runs_state() {
+        for r in &ar.runs {
+            if r.get("status").and_then(|v| v.as_str()) == Some("running") {
+                if let Some(id) = r.get("run_id").and_then(|v| v.as_str()) {
+                    active_running_ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    let now_sec = now_unix_secs();
 
     let mut out = Vec::new();
     for (_, path) in files {
@@ -211,20 +352,17 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
                     .to_string()
             });
         let last_type = last.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let active_run_id = read_current_pointer().map(|(_, id)| id).unwrap_or_default();
         let last_ts = last
             .get("ts")
             .and_then(|v| v.as_f64())
             .or_else(|| first.get("ts").and_then(|v| v.as_f64()))
             .unwrap_or(0.0);
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
+        let is_known_running = active_running_ids.contains(&run_id);
         let is_stale_orphan = last_type != "run.completed"
             && last_type != "run.error"
-            && ((!active_run_id.is_empty() && run_id != active_run_id)
-                || (last_ts > 0.0 && (now_sec - last_ts) > 300.0));
+            && ((!active_running_ids.is_empty() && !is_known_running)
+                || (active_running_ids.is_empty() && !cur_ptr_id.is_empty() && run_id != cur_ptr_id)
+                || (last_ts > 0.0 && (now_sec - last_ts) > 600.0));
         let status = match last_type {
             "run.error" => "error",
             "run.completed" => "completed",
@@ -246,6 +384,7 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
             raw_source
         };
         let protocol_str = payload.and_then(|p| p.get("protocol")).and_then(|v| v.as_str()).unwrap_or("");
+        let workspace_str = payload.and_then(|p| p.get("workspace")).and_then(|v| v.as_str()).unwrap_or("");
         let model_str = first
             .get("model")
             .and_then(|v| v.as_str())
@@ -261,6 +400,7 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
             "protocol": protocol_str,
             "model": model_str,
             "leader": payload.and_then(|p| p.get("leader")).and_then(|v| v.as_str()).unwrap_or("cli"),
+            "workspace": workspace_str,
             "brief": payload.and_then(|p| p.get("brief")).and_then(|v| v.as_str()).unwrap_or("").chars().take(120).collect::<String>(),
             "status": status,
             "event_count": count,
@@ -303,25 +443,34 @@ fn current_or_primary_monitor(window: &WebviewWindow) -> Option<tauri::Monitor> 
         .or_else(|| window.primary_monitor().ok().flatten())
 }
 
-fn apply_expand(app: &AppHandle, focus: bool) {
+fn apply_expand(app: &AppHandle, focus: bool, force_reposition: bool) {
     if let Some(win) = app.get_webview_window("main") {
         let state = app.state::<Arc<AppState>>();
-        if let Some(mon) = current_or_primary_monitor(&win) {
-            position_on_monitor(&win, &mon, false);
+        let was_collapsed = state.collapsed.load(Ordering::SeqCst);
+        let was_visible = win.is_visible().unwrap_or(false);
+        let pinned = state.pinned.load(Ordering::SeqCst);
+        let _ = win.set_min_size(Some(LogicalSize::new(420.0, 380.0)));
+        let _ = win.set_resizable(true);
+        if force_reposition || was_collapsed || !was_visible {
+            if let Some(mon) = current_or_primary_monitor(&win) {
+                position_on_monitor(&win, &mon, false);
+            }
         }
         let _ = win.show();
-        let _ = win.set_always_on_top(true);
+        let _ = win.set_always_on_top(pinned);
         if focus {
             let _ = win.set_focus();
         }
         state.collapsed.store(false, Ordering::SeqCst);
-        let _ = app.emit("dual-ai-ui-state", json!({ "collapsed": false }));
+        let _ = app.emit("dual-ai-ui-state", json!({ "collapsed": false, "pinned": pinned }));
     }
 }
 
 fn apply_collapse(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let state = app.state::<Arc<AppState>>();
+        let _ = win.set_min_size(Some(LogicalSize::new(200.0, 48.0)));
+        let _ = win.set_resizable(false);
         if let Some(mon) = current_or_primary_monitor(&win) {
             position_on_monitor(&win, &mon, true);
         }
@@ -414,59 +563,127 @@ fn run_dual_ai_cli_json(args: &[&str], stdin_payload: Option<&str>, allow_code_2
 
 fn spawn_live_event_watcher(app: AppHandle) {
     thread::spawn(move || {
-        let (mut last_gen, mut last_run_id, init_evs) = read_active_run_events();
-        let mut last_seq: u64 = init_evs
-            .iter()
-            .filter_map(|e| e.get("seq").and_then(|v| v.as_u64()))
-            .max()
-            .unwrap_or(0);
+        let mut last_seq_by_run: HashMap<String, u64> = HashMap::new();
+        let mut last_ar_rev: u64 = 0;
+
+        // Seed initial state so opening desktop doesn't re-emit historical events as live alerts
+        if let Some(ar) = read_active_runs_state() {
+            last_ar_rev = ar.revision;
+            for r in &ar.runs {
+                if let Some(rid) = r.get("run_id").and_then(|v| v.as_str()) {
+                    let safe_id = safe_run_id(rid);
+                    if !safe_id.is_empty() {
+                        let evs = read_jsonl_file(&history_dir().join(format!("{safe_id}.jsonl")), None);
+                        let max_seq = evs.iter().filter_map(|e| e.get("seq").and_then(|v| v.as_u64())).max().unwrap_or(0);
+                        last_seq_by_run.insert(safe_id, max_seq);
+                    }
+                }
+            }
+        } else {
+            let (_, init_id, init_evs) = read_active_run_events();
+            if !init_id.is_empty() {
+                let max_seq = init_evs.iter().filter_map(|e| e.get("seq").and_then(|v| v.as_u64())).max().unwrap_or(0);
+                last_seq_by_run.insert(safe_run_id(&init_id), max_seq);
+            }
+        }
 
         loop {
             thread::sleep(Duration::from_millis(120));
-            let (cur_gen, cur_run_id, evs) = read_active_run_events();
-            if evs.is_empty() {
-                continue;
-            }
-            let new_run = cur_gen != last_gen || cur_run_id != last_run_id;
-            if new_run {
-                last_gen = cur_gen;
-                last_run_id = cur_run_id;
-                last_seq = 0;
-            }
 
-            let mut max_seen = last_seq;
-            for ev in &evs {
-                let seq = ev.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
-                if !new_run && seq <= last_seq {
-                    continue;
+            let mut watch_ids: Vec<String> = Vec::new();
+            if let Some(ar) = read_active_runs_state() {
+                if ar.revision != last_ar_rev {
+                    last_ar_rev = ar.revision;
+                    let _ = app.emit(
+                        "dual-ai-active-runs",
+                        json!({
+                            "revision": ar.revision,
+                            "focused_run_id": ar.focused_run_id,
+                            "runs": ar.runs,
+                        }),
+                    );
                 }
-                if ev.get("type").and_then(|v| v.as_str()) == Some("run.started") {
-                    let ev_source = ev
-                        .get("payload")
-                        .and_then(|p| p.get("source"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("dual");
-                    // Everyday Antigravity chats silently update a collapsed pill instead of forcibly popping the window open
-                    if ev_source != "chat" {
-                        apply_expand(&app, false);
+                for r in ar.runs.iter().take(10) {
+                    if let Some(rid) = r.get("run_id").and_then(|v| v.as_str()) {
+                        let sid = safe_run_id(rid);
+                        if !sid.is_empty() && !watch_ids.contains(&sid) {
+                            watch_ids.push(sid);
+                        }
                     }
                 }
-                let _ = app.emit("dual-ai-event", ev);
-                if seq > max_seen {
-                    max_seen = seq;
+            } else if let Some((_, ptr_id)) = read_current_pointer() {
+                let sid = safe_run_id(&ptr_id);
+                if !sid.is_empty() {
+                    watch_ids.push(sid);
                 }
+            } else {
+                // Transient lock or no runs yet; preserve previous cursors (never reset to gen=0!)
+                continue;
             }
-            if max_seen > last_seq {
-                last_seq = max_seen;
+
+            // Prune stale run cursors to avoid unbounded HashMap growth
+            let watch_set: HashSet<&String> = watch_ids.iter().collect();
+            last_seq_by_run.retain(|k, _| watch_set.contains(k));
+
+            for rid in &watch_ids {
+                let hist = history_dir().join(format!("{rid}.jsonl"));
+                if !hist.is_file() {
+                    continue;
+                }
+                let evs = read_jsonl_file(&hist, None);
+                if evs.is_empty() {
+                    continue;
+                }
+                let prev_seq = *last_seq_by_run.get(rid).unwrap_or(&0);
+                let mut max_seen = prev_seq;
+                for ev in &evs {
+                    let seq = ev.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if seq <= prev_seq {
+                        continue;
+                    }
+                    if ev.get("type").and_then(|v| v.as_str()) == Some("run.started") {
+                        let ev_source = ev
+                            .get("payload")
+                            .and_then(|p| p.get("source"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("dual");
+                        // Only auto-expand if currently visible & collapsed in mini-capsule (never steal hidden tray or custom-positioned window!)
+                        if ev_source != "chat" {
+                            let state = app.state::<Arc<AppState>>();
+                            let is_collapsed = state.collapsed.load(Ordering::SeqCst);
+                            let is_visible = app
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false);
+                            if is_visible && is_collapsed {
+                                apply_expand(&app, false, false);
+                            }
+                        }
+                    }
+                    let _ = app.emit("dual-ai-event", ev);
+                    if seq > max_seen {
+                        max_seen = seq;
+                    }
+                }
+                if max_seen > prev_seq || !last_seq_by_run.contains_key(rid) {
+                    last_seq_by_run.insert(rid.clone(), max_seen);
+                }
             }
         }
     });
 }
 
 #[tauri::command]
-fn get_snapshot() -> Value {
+fn get_snapshot(app: AppHandle) -> Value {
     let (gen, run_id, events) = read_active_run_events();
-    let history_all = list_history_summaries(80);
+    let ar = read_active_runs_state();
+    let active_runs = ar.as_ref().map(|x| x.runs.clone()).unwrap_or_default();
+    let focused_run_id = ar
+        .as_ref()
+        .map(|x| x.focused_run_id.clone())
+        .unwrap_or_else(|| run_id.clone());
+    let active_runs_revision = ar.as_ref().map(|x| x.revision).unwrap_or(gen);
+    let history_all = list_history_summaries(50);
     let requests = history_all.len();
     let reroutes: u64 = history_all
         .iter()
@@ -485,8 +702,12 @@ fn get_snapshot() -> Value {
         }
     }
     let history: Vec<Value> = history_all.into_iter().take(30).collect();
+    let state = app.state::<Arc<AppState>>();
     json!({
         "active_run": { "generation": gen, "run_id": run_id },
+        "active_runs": active_runs,
+        "focused_run_id": focused_run_id,
+        "active_runs_revision": active_runs_revision,
         "events": events,
         "history": history,
         "metrics": {
@@ -495,6 +716,7 @@ fn get_snapshot() -> Value {
             "errors": errors,
             "last_error_run_id": last_error_run_id,
         },
+        "pinned": state.pinned.load(Ordering::SeqCst),
         "autostart": autostart::is_enabled(),
     })
 }
@@ -681,6 +903,247 @@ async fn run_upgrade(target: String) -> Result<Value, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Minimal zero-dependency FIPS 180-4 SHA-256 implementation for pre-launch installer verification.
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let compress = |state: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    };
+
+    let mut file = fs::File::open(path).map_err(|e| format!("无法读取安装包进行校验：{e}"))?;
+    let mut buf = [0u8; 65536];
+    let mut tail = [0u8; 64];
+    let mut tail_len: usize = 0;
+    let mut total_len: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读取安装包失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        total_len = total_len.wrapping_add(n as u64);
+        let mut off = 0usize;
+        if tail_len > 0 {
+            let need = (64 - tail_len).min(n);
+            tail[tail_len..tail_len + need].copy_from_slice(&buf[..need]);
+            tail_len += need;
+            off += need;
+            if tail_len == 64 {
+                compress(&mut h, &tail);
+                tail_len = 0;
+            }
+        }
+        while off + 64 <= n {
+            let mut blk = [0u8; 64];
+            blk.copy_from_slice(&buf[off..off + 64]);
+            compress(&mut h, &blk);
+            off += 64;
+        }
+        if off < n {
+            let rem = n - off;
+            tail[..rem].copy_from_slice(&buf[off..n]);
+            tail_len = rem;
+        }
+    }
+    let mut pad = [0u8; 128];
+    pad[..tail_len].copy_from_slice(&tail[..tail_len]);
+    pad[tail_len] = 0x80;
+    let pad_blocks = if tail_len < 56 { 1 } else { 2 };
+    let bit_len = total_len.wrapping_mul(8);
+    let end = pad_blocks * 64;
+    pad[end - 8..end].copy_from_slice(&bit_len.to_be_bytes());
+    for blk_idx in 0..pad_blocks {
+        let mut blk = [0u8; 64];
+        blk.copy_from_slice(&pad[blk_idx * 64..(blk_idx + 1) * 64]);
+        compress(&mut h, &blk);
+    }
+    Ok(h.iter().map(|w| format!("{w:08x}")).collect::<String>())
+}
+
+fn validate_downloads_file(raw_path: &str) -> Result<(PathBuf, PathBuf), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("缺少安装包文件路径".into());
+    }
+    let dl_dir = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .ok_or_else(|| "无法定位系统 Downloads 目录".to_string())?;
+    let canon_dl = fs::canonicalize(&dl_dir).map_err(|_| "Downloads 目录不存在或不可访问".to_string())?;
+    let candidate = PathBuf::from(trimmed);
+    let meta = fs::symlink_metadata(&candidate).map_err(|_| "安装包文件不存在".to_string())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("安全策略已拒绝非普通文件或符号链接".into());
+    }
+    let canon_target = fs::canonicalize(&candidate).map_err(|_| "无法解析安装包规范路径".to_string())?;
+    if !canon_target.starts_with(&canon_dl) {
+        return Err("安全策略仅允许打开 Downloads 目录内已校验的安装包".into());
+    }
+    Ok((canon_dl, canon_target))
+}
+
+#[tauri::command]
+fn open_downloaded_installer(path: String, expected_sha256: String) -> Result<Value, String> {
+    let exp = expected_sha256.trim().to_ascii_lowercase();
+    if exp.len() != 64 || !exp.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("缺少有效的 64 位 SHA-256 校验值，已拒绝启动安装包".into());
+    }
+    let (_, canon_target) = validate_downloads_file(&path)?;
+    let ext = canon_target
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "exe" | "msi" | "dmg" | "appimage" | "deb" | "pkg") {
+        return Err(format!("不支持的安装包扩展名：.{ext}"));
+    }
+    let actual = sha256_file_hex(&canon_target)?;
+    if actual != exp {
+        return Err("启动前 SHA-256 复验失败（文件可能已被修改），已安全拦截启动".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if ext == "msi" {
+            Command::new("msiexec")
+                .arg("/i")
+                .arg(&canon_target)
+                .spawn()
+                .map_err(|e| format!("启动 MSI 安装程序失败：{e}"))?;
+        } else {
+            Command::new(&canon_target)
+                .spawn()
+                .map_err(|e| format!("启动安装程序失败：{e}"))?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&canon_target)
+            .spawn()
+            .map_err(|e| format!("打开安装包失败：{e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&canon_target)
+            .spawn()
+            .map_err(|e| format!("打开安装包失败：{e}"))?;
+    }
+    Ok(json!({ "ok": true, "launched": true }))
+}
+
+#[tauri::command]
+fn reveal_in_folder(path: String) -> Result<Value, String> {
+    let (_canon_dl, canon_target) = validate_downloads_file(&path)?;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg("/select,")
+            .arg(&canon_target)
+            .spawn()
+            .map_err(|e| format!("打开文件管理器失败：{e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(&canon_target)
+            .spawn()
+            .map_err(|e| format!("打开 Finder 失败：{e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let parent = canon_target.parent().unwrap_or(&_canon_dl);
+        Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+    }
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
+fn open_release_url(url: String) -> Result<Value, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '\\' | '"' | '\''))
+        || trimmed.contains("..")
+    {
+        return Err("非法的发布页链接".into());
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err("仅允许打开 HTTPS GitHub 发布页".into());
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority != "github.com"
+        || !(path == "a757675586/dual-ai" || path.starts_with("a757675586/dual-ai/"))
+    {
+        return Err("安全策略仅允许打开 Dual AI Swarm 官方 GitHub 仓库页面".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+    }
+    Ok(json!({ "ok": true }))
+}
+
 #[tauri::command]
 fn collapse_to_pill(app: AppHandle) -> Value {
     apply_collapse(&app);
@@ -689,7 +1152,7 @@ fn collapse_to_pill(app: AppHandle) -> Value {
 
 #[tauri::command]
 fn expand_full(app: AppHandle) -> Value {
-    apply_expand(&app, true);
+    apply_expand(&app, true, false);
     json!({ "collapsed": false })
 }
 
@@ -737,8 +1200,15 @@ fn get_autostart() -> Value {
 }
 
 #[tauri::command]
-fn set_autostart(enabled: bool) -> Result<Value, String> {
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<Value, String> {
     let actual = autostart::set_enabled(enabled)?;
+    let state = app.state::<Arc<AppState>>();
+    if let Ok(guard) = state.autostart_menu.lock() {
+        if let Some(ref item) = *guard {
+            let _ = item.set_checked(actual);
+        }
+    }
+    let _ = app.emit("dual-ai-autostart", json!({ "enabled": actual }));
     Ok(json!({ "enabled": actual }))
 }
 
@@ -747,6 +1217,7 @@ pub fn run() {
     let shared_state = Arc::new(AppState {
         collapsed: AtomicBool::new(false),
         pinned: AtomicBool::new(true),
+        autostart_menu: Mutex::new(None),
     });
 
     tauri::Builder::default()
@@ -754,8 +1225,10 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
 
-            let show_i = MenuItem::with_id(app, "show", "打开星图悬浮窗 (Show Swarm)", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "打开路由面板 (Show Routing)", true, None::<&str>)?;
             let pill_i = MenuItem::with_id(app, "pill", "折叠为角落胶囊 (Mini Capsule)", true, None::<&str>)?;
+            let settings_i = MenuItem::with_id(app, "settings", "打开设置与渠道 (Settings)", true, None::<&str>)?;
+            let update_i = MenuItem::with_id(app, "check_update", "检查软件更新 (Check Updates)", true, None::<&str>)?;
             let next_screen_i = MenuItem::with_id(app, "next_screen", "切换到下一显示器 (Next Screen)", true, None::<&str>)?;
             let autostart_i = CheckMenuItem::with_id(
                 app,
@@ -768,16 +1241,33 @@ pub fn run() {
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出 Dual AI Swarm (Quit)", true, None::<&str>)?;
 
-            let menu = Menu::with_items(app, &[&show_i, &pill_i, &next_screen_i, &autostart_i, &sep, &quit_i])?;
+            let menu = Menu::with_items(
+                app,
+                &[&show_i, &pill_i, &settings_i, &update_i, &next_screen_i, &autostart_i, &sep, &quit_i],
+            )?;
             let autostart_menu_handle = autostart_i.clone();
+            {
+                let st = app.state::<Arc<AppState>>();
+                if let Ok(mut guard) = st.autostart_menu.lock() {
+                    *guard = Some(autostart_i.clone());
+                };
+            }
 
             let mut tray_builder = TrayIconBuilder::with_id("dual-ai-tray")
                 .menu(&menu)
                 .tooltip("Dual AI · SWARM — Click to open")
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "show" => apply_expand(app, true),
+                    "show" => apply_expand(app, true, false),
                     "pill" => apply_collapse(app),
+                    "settings" => {
+                        apply_expand(app, true, false);
+                        let _ = app.emit("dual-ai-open-view", json!({ "view": "settings" }));
+                    }
+                    "check_update" => {
+                        apply_expand(app, true, false);
+                        let _ = app.emit("dual-ai-open-view", json!({ "view": "settings", "action": "check_update" }));
+                    }
                     "next_screen" => {
                         let _ = move_to_next_monitor(app.clone());
                     }
@@ -785,6 +1275,7 @@ pub fn run() {
                         let target = !autostart::is_enabled();
                         if let Ok(actual) = autostart::set_enabled(target) {
                             let _ = autostart_menu_handle.set_checked(actual);
+                            let _ = app.emit("dual-ai-autostart", json!({ "enabled": actual }));
                         }
                     }
                     "quit" => app.exit(0),
@@ -797,7 +1288,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        apply_expand(tray.app_handle(), true);
+                        apply_expand(tray.app_handle(), true, false);
                     }
                 });
 
@@ -847,6 +1338,9 @@ pub fn run() {
             gateway_action,
             check_for_update,
             run_upgrade,
+            open_downloaded_installer,
+            reveal_in_folder,
+            open_release_url,
             collapse_to_pill,
             expand_full,
             hide_to_tray,

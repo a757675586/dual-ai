@@ -25,6 +25,7 @@ from dual_ai.events import (
     emit_session_event,
     list_run_history,
     load_run_events,
+    read_active_runs_state,
     read_current_run,
     read_live_events,
 )
@@ -446,15 +447,13 @@ _FAST_APP_TOOLS = frozenset(
         "dual_ai_app_history",
         "dual_ai_app_presets",
         "dual_ai_app_dispatch",
-        "dual_ai_app_save_runtime",
-        "dual_ai_app_gateway_action",
     }
 )
 
 _STATUS_CACHE_LOCK = threading.Lock()
 _STATUS_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "revision": -1, "refreshing": False}
 _HISTORY_CACHE_LOCK = threading.Lock()
-_HISTORY_CACHE: dict[str, Any] = {"mtime": -1.0, "runs": []}
+_HISTORY_CACHE: dict[str, Any] = {"mtime": -1.0, "ts": 0.0, "runs": []}
 _RUNTIME_CACHE_LOCK = threading.Lock()
 _RUNTIME_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "bootstrapped": False}
 
@@ -580,19 +579,21 @@ def _get_cached_status(
     return data
 
 
-def _get_cached_history(limit: int = 30, active_sig: tuple[str, str, int] = ("", "", 0)) -> list[dict[str, Any]]:
+def _get_cached_history(limit: int = 50, active_sig: tuple[Any, ...] = ("", "", 0, 0)) -> list[dict[str, Any]]:
     hist_dir = get_history_dir()
     try:
         mtime = hist_dir.stat().st_mtime if hist_dir.is_dir() else 0.0
     except OSError:
         mtime = 0.0
-    cache_key = (mtime, active_sig[0], active_sig[1], active_sig[2])
+    now = time.monotonic()
+    cache_key = (mtime, *active_sig)
     with _HISTORY_CACHE_LOCK:
-        if _HISTORY_CACHE.get("key") == cache_key and _HISTORY_CACHE["runs"]:
+        if _HISTORY_CACHE.get("key") == cache_key and _HISTORY_CACHE["runs"] and (now - float(_HISTORY_CACHE.get("ts") or 0.0)) < 1.5:
             return list(_HISTORY_CACHE["runs"][:limit])
     runs = list_run_history(limit=max(limit, 50))
     with _HISTORY_CACHE_LOCK:
         _HISTORY_CACHE["mtime"] = mtime
+        _HISTORY_CACHE["ts"] = time.monotonic()
         _HISTORY_CACHE["key"] = cache_key
         _HISTORY_CACHE["runs"] = runs
     return runs[:limit]
@@ -608,17 +609,29 @@ def _build_snapshot_payload(
     non_blocking: bool = True,
 ) -> dict[str, Any]:
     active_run = read_current_run()
+    active_runs_state = read_active_runs_state(prune_stale=True)
+    active_runs = active_runs_state["runs"]
+    focused_id = str(active_runs_state.get("focused_run_id") or "")
+    running_ids = {r["run_id"] for r in active_runs if str(r.get("status") or "") == "running"}
+
     effective_run = target_run_id
     effective_since = since_seq
-    if active_run and target_run_id and str(active_run.get("run_id") or "") != target_run_id:
-        effective_run = str(active_run.get("run_id") or "")
-        effective_since = 0
-    live_events = read_live_events(limit=None, run_id=effective_run, since_seq=effective_since)
-    last_live_seq = max((int(e.get("seq") or 0) for e in live_events), default=since_seq)
+    if not effective_run:
+        effective_run = focused_id or (str(active_run.get("run_id") or "") if active_run else "")
+    elif effective_run not in running_ids and active_run and str(active_run.get("run_id") or "") != effective_run:
+        # Only auto-switch away from target_run_id if target_run_id is NOT itself actively running
+        next_target = focused_id or str(active_run.get("run_id") or "")
+        if next_target and next_target != effective_run:
+            effective_run = next_target
+            effective_since = 0
+
+    live_events = read_live_events(limit=None, run_id=effective_run or None, since_seq=effective_since)
+    last_live_seq = max((int(e.get("seq") or 0) for e in live_events), default=effective_since)
     active_sig = (
-        str((active_run or {}).get("run_id") or ""),
+        str(effective_run or ""),
         str((active_run or {}).get("status") or ""),
         last_live_seq,
+        int(active_runs_state.get("revision") or 0),
     )
     history = _get_cached_history(limit=50, active_sig=active_sig)
     metrics = compute_run_metrics(history)
@@ -629,8 +642,12 @@ def _build_snapshot_payload(
     return {
         "kind": "snapshot",
         "initial_mode": initial_mode,
+        "run_id": effective_run or "",
         "active_run": active_run,
-        "since_seq": since_seq,
+        "active_runs": active_runs,
+        "focused_run_id": focused_id,
+        "active_runs_revision": int(active_runs_state.get("revision") or 0),
+        "since_seq": effective_since,
         "events": live_events,
         "history": history[:30],
         "metrics": metrics,
@@ -642,12 +659,17 @@ def _build_snapshot_payload(
 def _attach_run_events(result: dict[str, Any]) -> dict[str, Any]:
     run_id = str(result.get("run_id") or "")
     events = load_run_events(run_id) if run_id else read_live_events(limit=None)
+    active_runs_state = read_active_runs_state(prune_stale=True)
+    history = _get_cached_history(limit=50, active_sig=(run_id, "done", len(events), int(active_runs_state.get("revision") or 0)))
     return {
         "kind": "run_result",
         "result": result,
         "active_run": read_current_run(),
+        "active_runs": active_runs_state["runs"],
+        "focused_run_id": active_runs_state.get("focused_run_id") or "",
         "events": events,
-        "history": _get_cached_history(limit=15),
+        "history": history[:30],
+        "metrics": compute_run_metrics(history),
     }
 
 
@@ -818,6 +840,7 @@ def handle_mcp_request(
                         emit_hud=True,
                         wake_hud=False,
                         run_id=args_copy.get("run_id"),
+                        timeout_cap_sec=140,
                     )
                 )
                 return ok(
@@ -1060,12 +1083,26 @@ def handle_mcp_request(
                 act = str(args_copy.get("action") or "status")
                 res = run_gateway_action(act)
                 _invalidate_runtime_cache()
-                # Preserve freshly generated/retrieved local gateway token on explicit user click
-                safe_res = res if act in ("generate_token", "get_token") else redact_obj(res)
+                # App-only visibility=["app"] tool (hidden from LLM): preserve explicitly requested local gateway token
+                # while still redacting all other fields!
+                if act in ("generate_token", "get_token"):
+                    raw_tok = str(res.get("token") or "")
+                    safe_res = redact_obj({k: v for k, v in res.items() if k != "token"})
+                    if raw_tok:
+                        safe_res["token"] = raw_tok
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": f"gateway {act}: {'ok' if res.get('ok') else 'error'}"}],
+                            "structuredContent": safe_res,
+                            "isError": False,
+                        },
+                    }
                 return ok(
                     {
                         "content": [{"type": "text", "text": f"gateway {act}: {'ok' if res.get('ok') else 'error'}"}],
-                        "structuredContent": safe_res,
+                        "structuredContent": redact_obj(res),
                         "isError": False,
                     }
                 )

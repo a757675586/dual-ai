@@ -70,6 +70,15 @@ const ui = mountDualAIGlassUI({
   async runUpgrade(target = "engine") {
     return invoke("run_upgrade", { target });
   },
+  async openDownloadedInstaller(path, expectedSha256) {
+    return invoke("open_downloaded_installer", { path, expectedSha256 });
+  },
+  async revealInFolder(path) {
+    return invoke("reveal_in_folder", { path });
+  },
+  async openReleaseUrl(url) {
+    return invoke("open_release_url", { url });
+  },
   async setPinned(pinned) {
     return invoke("set_pinned", { pinned: Boolean(pinned) });
   },
@@ -124,6 +133,13 @@ async function bootDesktop() {
 
   const evApi = getTauriEvent();
   if (evApi && typeof evApi.listen === "function") {
+    await evApi.listen("dual-ai-active-runs", (event) => {
+      const payload = event && event.payload;
+      if (payload && typeof ui.applyActiveRuns === "function") {
+        ui.applyActiveRuns(payload);
+      }
+    });
+
     await evApi.listen("dual-ai-event", (event) => {
       const ev = event && event.payload;
       if (!ev) return;
@@ -132,7 +148,16 @@ async function bootDesktop() {
         invoke("get_snapshot")
           .then((snap) => {
             if (snap) {
-              ui.applySnapshot({ history: snap.history, metrics: snap.metrics }, { metadataOnly: true });
+              ui.applySnapshot(
+                {
+                  history: snap.history,
+                  metrics: snap.metrics,
+                  active_runs: snap.active_runs,
+                  focused_run_id: snap.focused_run_id,
+                  active_runs_revision: snap.active_runs_revision,
+                },
+                { metadataOnly: true }
+              );
             }
           })
           .catch(() => {});
@@ -143,6 +168,23 @@ async function bootDesktop() {
       const p = event && event.payload;
       if (p && typeof p.collapsed === "boolean") {
         ui.setCollapsed(p.collapsed);
+      }
+      if (p && typeof p.pinned === "boolean" && typeof ui.setPinnedState === "function") {
+        ui.setPinnedState(p.pinned);
+      }
+    });
+
+    await evApi.listen("dual-ai-autostart", (event) => {
+      const p = event && event.payload;
+      if (p && typeof p.enabled === "boolean" && typeof ui.setAutostartState === "function") {
+        ui.setAutostartState(p.enabled);
+      }
+    });
+
+    await evApi.listen("dual-ai-open-view", (event) => {
+      const p = event && event.payload;
+      if (p && p.view === "settings" && typeof ui.openSettingsView === "function") {
+        ui.openSettingsView({ checkUpdate: p.action === "check_update" });
       }
     });
 

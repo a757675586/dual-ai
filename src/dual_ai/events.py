@@ -31,6 +31,11 @@ def get_current_run_path() -> Path:
     return get_events_dir() / "current_run.json"
 
 
+def get_active_runs_path() -> Path:
+    """Atomic cross-process registry of all concurrently active (and recently completed) runs."""
+    return get_events_dir() / "active_runs.json"
+
+
 def _events_lock_path() -> Path:
     return get_events_dir() / "events.lock"
 
@@ -38,19 +43,266 @@ def _events_lock_path() -> Path:
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        # Windows readers/antivirus can briefly hold a handle during os.replace; retry with backoff (~605ms total).
+        delays = (0.015, 0.03, 0.06, 0.12, 0.18, 0.20)
+        for idx in range(len(delays) + 1):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if idx >= len(delays):
+                    raise
+                time.sleep(delays[idx])
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json_with_retry(path: Path, attempts: int = 4) -> Any:
+    if not path.is_file():
+        return None
+    for idx in range(attempts):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (PermissionError, OSError, ValueError):
+            if idx + 1 >= attempts:
+                return None
+            time.sleep(0.015 * (idx + 1))
+    return None
 
 
 def read_current_run() -> dict[str, Any] | None:
     path = get_dual_ai_home() / "events" / "current_run.json"
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) and data.get("run_id") else None
-    except Exception:
-        return None
+    data = _read_json_with_retry(path)
+    return data if isinstance(data, dict) and data.get("run_id") else None
+
+
+def _run_stale_timeout_sec(entry: dict[str, Any]) -> float:
+    src = str(entry.get("source") or "").lower()
+    return 600.0 if src == "dual" else 300.0
+
+
+def _normalize_active_runs_list(raw_runs: Any, *, now: float | None = None, prune_stale: bool = True) -> list[dict[str, Any]]:
+    if not isinstance(raw_runs, list):
+        return []
+    ts_now = now if now is not None else time.time()
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_runs:
+        if not isinstance(item, dict):
+            continue
+        rid = sanitize_run_id(str(item.get("run_id") or ""))
+        if not rid or rid in seen:
+            continue
+        seen.add(rid)
+        entry = dict(item)
+        entry["run_id"] = rid
+        status = str(entry.get("status") or "running")
+        last_ev_ts = float(entry.get("last_event_at") or entry.get("started_at") or 0.0)
+        ended_ts = float(entry.get("ended_at") or last_ev_ts)
+        if status == "running" and prune_stale and last_ev_ts > 0 and (ts_now - last_ev_ts) > _run_stale_timeout_sec(entry):
+            entry["status"] = "completed"
+            entry["ended_at"] = last_ev_ts
+            status = "completed"
+            ended_ts = last_ev_ts
+        if status != "running" and prune_stale and ended_ts > 0 and (ts_now - ended_ts) > 120.0:
+            continue
+        out.append(entry)
+    out.sort(
+        key=lambda r: (
+            0 if str(r.get("status") or "") == "running" else 1,
+            -float(r.get("last_event_at") or r.get("started_at") or 0.0),
+        )
+    )
+    # Keep all running entries + up to 4 recently completed entries (max 12 total)
+    running = [r for r in out if str(r.get("status") or "") == "running"][:10]
+    recent_done = [r for r in out if str(r.get("status") or "") != "running"][:max(0, 6 - len(running))]
+    return [*running, *recent_done]
+
+
+def read_active_runs_state(*, prune_stale: bool = True) -> dict[str, Any]:
+    path = get_dual_ai_home() / "events" / "active_runs.json"
+    data = _read_json_with_retry(path)
+    now = time.time()
+    if isinstance(data, dict):
+        runs = _normalize_active_runs_list(data.get("runs"), now=now, prune_stale=prune_stale)
+        focused = sanitize_run_id(str(data.get("focused_run_id") or ""))
+        running_ids = [r["run_id"] for r in runs if str(r.get("status") or "") == "running"]
+        if running_ids and focused not in running_ids:
+            focused = running_ids[0]
+        elif not focused and runs:
+            focused = runs[0]["run_id"]
+        return {
+            "revision": int(data.get("revision") or 0),
+            "updated_at": float(data.get("updated_at") or 0.0),
+            "focused_run_id": focused,
+            "runs": runs,
+            "running_count": len(running_ids),
+        }
+    # Graceful fallback to legacy current_run.json
+    cur = read_current_run()
+    if cur and cur.get("run_id"):
+        rid = sanitize_run_id(str(cur["run_id"]))
+        entry = {
+            "run_id": rid,
+            "status": str(cur.get("status") or "completed"),
+            "mode": str(cur.get("mode") or ""),
+            "source": str(cur.get("source") or "dual"),
+            "protocol": str(cur.get("protocol") or ""),
+            "leader": str(cur.get("leader") or ""),
+            "started_at": float(cur.get("started_at") or 0.0),
+            "last_event_at": float(cur.get("ended_at") or cur.get("started_at") or 0.0),
+            "last_seq": 0,
+        }
+        runs = _normalize_active_runs_list([entry], now=now, prune_stale=prune_stale)
+        running_count = sum(1 for r in runs if str(r.get("status") or "") == "running")
+        return {
+            "revision": int(cur.get("generation") or 0),
+            "updated_at": float(cur.get("ended_at") or cur.get("started_at") or 0.0),
+            "focused_run_id": rid if runs else "",
+            "runs": runs,
+            "running_count": running_count,
+        }
+    return {"revision": 0, "updated_at": 0.0, "focused_run_id": "", "runs": [], "running_count": 0}
+
+
+def read_active_runs(*, running_only: bool = False, prune_stale: bool = True) -> list[dict[str, Any]]:
+    st = read_active_runs_state(prune_stale=prune_stale)
+    runs = st["runs"]
+    if running_only:
+        return [r for r in runs if str(r.get("status") or "") == "running"]
+    return runs
+
+
+_ACTIVE_RUNS_LAST_FLUSH: dict[str, tuple[float, str, str, str, str]] = {}
+
+
+def _update_active_runs_unlocked(ev_dict: dict[str, Any]) -> None:
+    """Update ~/.dual-ai/events/active_runs.json atomically (caller holds events.lock)."""
+    run_id = sanitize_run_id(str(ev_dict.get("run_id") or ""))
+    if not run_id:
+        return
+    ev_type = str(ev_dict.get("type") or "")
+    now_mono = time.monotonic()
+    # Throttle rapid identical intermediate events for the same run_id (avoids 1000+ NTFS renames in tight loops)
+    sig = (ev_type, str(ev_dict.get("node") or ""), str(ev_dict.get("model") or ""), str(ev_dict.get("phase") or ""))
+    if ev_type not in ("run.started", "run.completed", "run.error", "phase.route", "worker.failed"):
+        prev = _ACTIVE_RUNS_LAST_FLUSH.get(run_id)
+        if prev is not None and (now_mono - prev[0]) < 0.15 and prev[1:] == sig:
+            return
+    _ACTIVE_RUNS_LAST_FLUSH[run_id] = (now_mono, *sig)
+    if len(_ACTIVE_RUNS_LAST_FLUSH) > 64:
+        _ACTIVE_RUNS_LAST_FLUSH.clear()
+
+    path = get_active_runs_path()
+    raw = _read_json_with_retry(path, attempts=2)
+    now = float(ev_dict.get("ts") or time.time())
+    prev_rev = int(raw.get("revision") or 0) if isinstance(raw, dict) else 0
+    prev_focused = sanitize_run_id(str(raw.get("focused_run_id") or "")) if isinstance(raw, dict) else ""
+    runs_list = _normalize_active_runs_list(raw.get("runs") if isinstance(raw, dict) else [], now=now, prune_stale=True)
+
+    payload = ev_dict.get("payload") if isinstance(ev_dict.get("payload"), dict) else {}
+    seq = int(ev_dict.get("seq") or 0)
+
+    by_id = {r["run_id"]: r for r in runs_list}
+    entry = by_id.get(run_id)
+    if entry is None:
+        mode_str = str(payload.get("mode") or "")
+        src_str = str(payload.get("source") or (
+            "chat" if mode_str == "chat" else ("gateway" if mode_str == "gateway" else "dual")
+        ))
+        entry = {
+            "run_id": run_id,
+            "status": "running",
+            "mode": mode_str,
+            "source": src_str,
+            "protocol": str(payload.get("protocol") or ""),
+            "leader": str(payload.get("leader") or ""),
+            "workspace": str(payload.get("workspace") or ""),
+            "conversation_id": str(payload.get("conversation_id") or ""),
+            "node": str(ev_dict.get("node") or "hub"),
+            "model": str(ev_dict.get("model") or payload.get("requested_model") or ""),
+            "effort": str(ev_dict.get("effort") or ""),
+            "phase": str(ev_dict.get("phase") or "plan"),
+            "brief": str(payload.get("brief") or "")[:160],
+            "provider_label": str(payload.get("provider_label") or ""),
+            "reason": str(payload.get("reason") or ""),
+            "reason_i18n": payload.get("reason_i18n") if isinstance(payload.get("reason_i18n"), dict) else None,
+            "last_summary": str(ev_dict.get("summary") or "")[:180],
+            "last_i18n": payload.get("i18n") if isinstance(payload.get("i18n"), dict) else None,
+            "started_at": now,
+            "last_event_at": now,
+            "last_seq": seq,
+        }
+        runs_list.insert(0, entry)
+    else:
+        entry["last_event_at"] = now
+        entry["last_seq"] = max(int(entry.get("last_seq") or 0), seq)
+        if ev_dict.get("phase"):
+            entry["phase"] = str(ev_dict["phase"])
+        if ev_dict.get("summary"):
+            entry["last_summary"] = str(ev_dict["summary"])[:180]
+        if isinstance(payload.get("i18n"), dict):
+            entry["last_i18n"] = payload["i18n"]
+        if ev_dict.get("node") and str(ev_dict.get("node")) != "hub":
+            entry["node"] = str(ev_dict["node"])
+        if ev_dict.get("model"):
+            entry["model"] = str(ev_dict["model"])
+        if ev_dict.get("effort"):
+            entry["effort"] = str(ev_dict["effort"])
+        if payload.get("provider_label"):
+            entry["provider_label"] = str(payload["provider_label"])
+        if payload.get("reason"):
+            entry["reason"] = str(payload["reason"])
+        if isinstance(payload.get("reason_i18n"), dict):
+            entry["reason_i18n"] = payload["reason_i18n"]
+        if payload.get("brief") and not entry.get("brief"):
+            entry["brief"] = str(payload["brief"])[:160]
+        if payload.get("workspace") and not entry.get("workspace"):
+            entry["workspace"] = str(payload["workspace"])
+        if payload.get("conversation_id") and not entry.get("conversation_id"):
+            entry["conversation_id"] = str(payload["conversation_id"])
+        if payload.get("upgrade_source"):
+            entry["source"] = str(payload["upgrade_source"])
+        if payload.get("upgrade_mode"):
+            entry["mode"] = str(payload["upgrade_mode"])
+
+    if ev_type == "run.started":
+        entry["status"] = "running"
+        entry["started_at"] = now
+        entry.pop("ended_at", None)
+    elif ev_type in ("run.completed", "run.error"):
+        entry["status"] = "error" if ev_type == "run.error" else "completed"
+        entry["ended_at"] = now
+
+    normalized = _normalize_active_runs_list(runs_list, now=now, prune_stale=True)
+    running = [r for r in normalized if str(r.get("status") or "") == "running"]
+    running_ids = {r["run_id"] for r in running}
+
+    # Anti-flicker focus rule: switch focus on run.started, or when focused run ends (hand off to another still-running run).
+    focused = prev_focused
+    if ev_type == "run.started":
+        focused = run_id
+    elif ev_type in ("run.completed", "run.error"):
+        if focused == run_id and running:
+            focused = running[0]["run_id"]
+        elif not focused:
+            focused = run_id
+    elif not focused or (running_ids and focused not in running_ids):
+        focused = running[0]["run_id"] if running else run_id
+
+    state_obj = {
+        "revision": prev_rev + 1,
+        "updated_at": now,
+        "focused_run_id": focused,
+        "runs": normalized,
+    }
+    _atomic_write_text(path, json.dumps(state_obj, ensure_ascii=False) + "\n")
 
 
 def _parse_jsonl_events(path: Path, *, limit: int | None = None, since_seq: int = 0) -> list[dict[str, Any]]:
@@ -105,10 +357,11 @@ def read_live_events(
         if cur and cur.get("run_id"):
             target_id = str(cur["run_id"])
     if target_id:
-        safe_id = "".join(ch for ch in target_id if ch.isalnum() or ch in ("-", "_"))
-        hist_path = get_history_dir() / f"{safe_id}.jsonl"
-        if hist_path.is_file():
-            return _parse_jsonl_events(hist_path, limit=limit, since_seq=since_seq)
+        safe_id = sanitize_run_id(target_id)
+        if safe_id:
+            hist_path = get_history_dir() / f"{safe_id}.jsonl"
+            if hist_path.is_file():
+                return _parse_jsonl_events(hist_path, limit=limit, since_seq=since_seq)
 
     # Compatibility fallback: read live.jsonl and isolate only the latest run_id
     live_path = get_dual_ai_home() / "events" / "live.jsonl"
@@ -226,7 +479,7 @@ class RunEventBus:
         wake_hud: bool | None = None,
         attach_existing: bool = False,
     ) -> None:
-        self.run_id = run_id
+        self.run_id = sanitize_run_id(run_id) or f"run_{int(time.time())}"
         self.start_mono = time.monotonic()
         self._lock = threading.Lock()
         self._seq = 0
@@ -240,9 +493,9 @@ class RunEventBus:
         if persist_history:
             hist_dir = get_history_dir()
             hist_dir.mkdir(parents=True, exist_ok=True)
-            self._history_path = hist_dir / f"{run_id}.jsonl"
+            self._history_path = hist_dir / f"{self.run_id}.jsonl"
             if attach_existing and self._history_path.is_file():
-                existing = load_run_events(run_id)
+                existing = load_run_events(self.run_id)
                 if existing:
                     self._seq = max(int(e.get("seq") or 0) for e in existing)
                     first_ts = float(existing[0].get("ts") or 0.0)
@@ -347,6 +600,8 @@ class RunEventBus:
                             cur["status"] = "error" if event_type == "run.error" else "completed"
                             cur["ended_at"] = ev.ts
                             _atomic_write_text(cur_path, json.dumps(cur, ensure_ascii=False) + "\n")
+
+                    _update_active_runs_unlocked(ev_dict)
             except Exception:
                 pass
 
@@ -355,12 +610,19 @@ class RunEventBus:
         return ev_dict
 
 
-def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
-    """Return recent saved runs (newest first) for HUD replay selector."""
+def list_run_history(limit: int = 50) -> list[dict[str, Any]]:
+    """Return recent saved runs (newest first) in a single pass for HUD replay & KPIs."""
     hist_dir = get_history_dir()
     if not hist_dir.is_dir():
         return []
     files = sorted(hist_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+    cur_ptr = read_current_run() or {}
+    cur_run_id = str(cur_ptr.get("run_id") or "")
+    active_running_ids = {r["run_id"] for r in read_active_runs(running_only=True)}
+    if cur_run_id and str(cur_ptr.get("status") or "") == "running":
+        active_running_ids.add(cur_run_id)
+    now_ts = time.time()
+
     summaries: list[dict[str, Any]] = []
     for path in files:
         try:
@@ -369,6 +631,7 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
             count = 0
             reroutes = 0
             saw_fail = False
+            upgraded_dual = False
             with path.open("r", encoding="utf-8", errors="replace") as fh:
                 for raw in fh:
                     s = raw.strip()
@@ -381,6 +644,8 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
                     elif saw_fail and '"worker.started"' in s:
                         reroutes += 1
                         saw_fail = False
+                    if not upgraded_dual and ('"upgrade_source": "dual"' in s or '"upgrade_source":"dual"' in s):
+                        upgraded_dual = True
                     last_line = s
                     count += 1
             if not first_line:
@@ -388,12 +653,13 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
             first = json.loads(first_line)
             last = json.loads(last_line)
             last_type = last.get("type")
-            cur_ptr = read_current_run() or {}
-            cur_run_id = str(cur_ptr.get("run_id") or "")
             item_run_id = str(first.get("run_id") or path.stem)
             last_ts = float(last.get("ts") or first.get("ts") or 0.0)
+            is_known_running = item_run_id in active_running_ids
             is_stale_orphan = last_type not in ("run.completed", "run.error") and (
-                (cur_run_id and item_run_id != cur_run_id) or (last_ts > 0 and (time.time() - last_ts) > 300.0)
+                (bool(active_running_ids) and not is_known_running)
+                or (not active_running_ids and bool(cur_run_id) and item_run_id != cur_run_id)
+                or (last_ts > 0 and (now_ts - last_ts) > 600.0)
             )
             status = (
                 "error"
@@ -405,17 +671,11 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
             source_val = str(first_payload.get("source") or (
                 "chat" if mode_val == "chat" else ("gateway" if mode_val == "gateway" else "dual")
             ))
-            # Check if a chat run later upgraded to dual during the same turn
-            if source_val == "chat" and count > 1:
-                try:
-                    raw_text = path.read_text(encoding="utf-8", errors="replace")
-                    if '"upgrade_source": "dual"' in raw_text or '"upgrade_source":"dual"' in raw_text:
-                        source_val = "dual"
-                except OSError:
-                    pass
+            if source_val == "chat" and upgraded_dual:
+                source_val = "dual"
             summaries.append(
                 {
-                    "run_id": first.get("run_id") or path.stem,
+                    "run_id": item_run_id,
                     "ts": first.get("ts"),
                     "elapsed_sec": last.get("elapsed_sec", 0.0),
                     "mode": mode_val,
@@ -423,6 +683,7 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
                     "protocol": str(first_payload.get("protocol") or ""),
                     "model": str(first.get("model") or first_payload.get("requested_model") or ""),
                     "leader": first_payload.get("leader", "cli"),
+                    "workspace": str(first_payload.get("workspace") or ""),
                     "brief": str(first_payload.get("brief") or "")[:120],
                     "status": status,
                     "event_count": count,
@@ -436,7 +697,7 @@ def list_run_history(limit: int = 30) -> list[dict[str, Any]]:
 
 def compute_run_metrics(history: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Compute aggregate routing KPIs (requests, reroutes, errors, last_error_run_id)."""
-    runs = history if history is not None else list_run_history(limit=200)
+    runs = history if history is not None else list_run_history(limit=50)
     requests = len(runs)
     reroutes = sum(int(r.get("reroutes") or 0) for r in runs)
     errors = 0
@@ -454,7 +715,7 @@ def compute_run_metrics(history: list[dict[str, Any]] | None = None) -> dict[str
     }
 
 
-_SAFE_RUN_ID_RE = __import__("re").compile(r"[^A-Za-z0-9._-]+")
+_SAFE_RUN_ID_RE = __import__("re").compile(r"[^A-Za-z0-9_-]+")
 _VALID_PHASES = frozenset({"plan", "route", "review", "verify"})
 
 
@@ -504,20 +765,31 @@ def emit_session_event(
 
     if act == "start":
         resolved_run_id = sanitize_run_id(run_id)
-        # Seamlessly merge with an active everyday Antigravity chat run so a single turn never splits into two runs!
+        # Seamlessly merge with an active everyday chat run ONLY when exactly 1 chat run is active
+        # (prevents cross-conversation hijacking when multiple chats run concurrently!).
         attach_chat = False
         if not resolved_run_id:
-            cur = read_current_run()
-            if (
-                cur
-                and str(cur.get("status") or "") == "running"
-                and str(cur.get("source") or "") == "chat"
-                and cur.get("run_id")
-                and (time.time() - float(cur.get("started_at") or 0.0)) < 180.0
-                and has_run_history(str(cur.get("run_id")))
-            ):
-                resolved_run_id = sanitize_run_id(str(cur.get("run_id")))
+            active_chats = [
+                r for r in read_active_runs(running_only=True)
+                if str(r.get("source") or "") == "chat"
+                and (time.time() - float(r.get("started_at") or 0.0)) < 180.0
+                and has_run_history(str(r.get("run_id") or ""))
+            ]
+            if len(active_chats) == 1:
+                resolved_run_id = sanitize_run_id(str(active_chats[0]["run_id"]))
                 attach_chat = True
+            elif not active_chats:
+                cur = read_current_run()
+                if (
+                    cur
+                    and str(cur.get("status") or "") == "running"
+                    and str(cur.get("source") or "") == "chat"
+                    and cur.get("run_id")
+                    and (time.time() - float(cur.get("started_at") or 0.0)) < 180.0
+                    and has_run_history(str(cur.get("run_id")))
+                ):
+                    resolved_run_id = sanitize_run_id(str(cur.get("run_id")))
+                    attach_chat = True
         if not resolved_run_id:
             resolved_run_id = f"session_{time.strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
         bus = RunEventBus(
@@ -709,7 +981,7 @@ def emit_session_event(
 
 
 def load_run_events(run_id: str, *, limit: int | None = None, since_seq: int = 0) -> list[dict[str, Any]]:
-    safe_id = "".join(ch for ch in str(run_id) if ch.isalnum() or ch in ("-", "_"))
+    safe_id = sanitize_run_id(run_id)
     if not safe_id:
         return []
     return _parse_jsonl_events(get_history_dir() / f"{safe_id}.jsonl", limit=limit, since_seq=since_seq)

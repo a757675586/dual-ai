@@ -534,3 +534,219 @@ def test_mcp_exposes_runtime_and_update_tools(isolated_home: Path) -> None:
     rt = get_gateway_runtime_status()
     assert rt["gateway"]["host"] == "127.0.0.1"
     assert rt["sync"]["antigravity_hooks"] is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Multi-Session Concurrency, Security Hardening & Regression Suite
+# ---------------------------------------------------------------------------
+
+def test_multi_session_concurrent_active_runs_and_no_hijack(isolated_home: Path) -> None:
+    from dual_ai.events import emit_session_event, list_run_history, read_active_runs, read_active_runs_state, sanitize_run_id
+
+    assert sanitize_run_id("../evil.run/id") == "evilrunid"
+
+    # Launch 3 simultaneous Antigravity conversations across different workspaces
+    for idx, ws in enumerate(("Sub2api", "dailyOperate", "QuantDinger"), start=1):
+        r = process_hook_payload(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": f"conv-multi-{idx}",
+                "invocationNum": 0,
+                "modelName": "Gemini 4 Neon (Extra High)",
+                "lastUserInput": f"concurrent task {idx}",
+                "workspacePaths": [f"E:/work/{ws}"],
+            },
+            host="antigravity",
+        )
+        assert r == {}
+
+    running = read_active_runs(running_only=True)
+    assert len(running) == 3
+    workspaces = {r.get("workspace") for r in running}
+    assert workspaces == {"Sub2api", "dailyOperate", "QuantDinger"}
+
+    # History must mark ALL 3 concurrent sessions as running (not falsely orphaned!)
+    hist = list_run_history(limit=20)
+    running_hist = [h for h in hist if h.get("status") == "running"]
+    assert len(running_hist) == 3
+
+    # emit_session_event("start") must NOT hijack any single chat when >1 chats run concurrently
+    dual_res = emit_session_event("start", brief="standalone dual task", emit_hud=False)
+    assert dual_res["ok"] is True
+    assert dual_res["run_id"].startswith("session_")
+    assert len(read_active_runs(running_only=True)) == 4
+
+    # Stopping the focused conversation hands focus cleanly to a remaining still-running session
+    st_before = read_active_runs_state()
+    focused_before = st_before["focused_run_id"]
+    emit_session_event("complete", run_id=focused_before, emit_hud=False)
+    st_after = read_active_runs_state()
+    assert st_after["focused_run_id"] != focused_before
+    assert st_after["running_count"] == 3
+
+
+def test_gateway_cli_unpack_order_and_security_guards(isolated_home: Path, monkeypatch) -> None:
+    import dual_ai.gateway as gw_mod
+    from dual_ai.providers.base import ProviderAdapter
+    from dual_ai.types import ProviderStatus
+
+    class _FakeCliAdapter(ProviderAdapter):
+        def check_status(self) -> ProviderStatus:
+            return ProviderStatus(provider_id=self.provider_id, kind="codex_cli", available=True)
+
+        def invoke(self, prompt: str, *, model: str, effort: str | None = None, timeout_sec: int | None = None) -> tuple[str, str]:
+            return ("gpt-6.3-astra", "HELLO_FROM_CLI_BRIDGE")
+
+    monkeypatch.setattr(gw_mod, "create_adapter", lambda cfg: _FakeCliAdapter(cfg))
+
+    gw = DualAIGatewayServer(host="127.0.0.1", port=0)
+    try:
+        cfg = load_config()
+        cfg["providers"] = [
+            ProviderConfig(
+                id="codex",
+                kind="codex_cli",
+                display_name="Codex CLI",
+                family="codex",
+                auth_mode="oauth",
+                default_model="gpt-6.3-astra",
+                priority=5,
+            )
+        ]
+        cfg["gateway"]["allow_cli_bridge"] = True
+        cfg["gateway"]["require_auth"] = False
+        save_config(cfg)
+        gw.start(background=True)
+
+        # 1. Verify CLI adapter (actual_model, reply_text) tuple unpack order!
+        st, raw = _gw_req(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "gpt-6.3-astra", "messages": [{"role": "user", "content": "ping"}]},
+        )
+        assert st == 200
+        body = json.loads(raw)
+        assert body["model"] == "gpt-6.3-astra"
+        assert body["choices"][0]["message"]["content"] == "HELLO_FROM_CLI_BRIDGE"
+
+        # 2. Host & Origin DNS-rebinding / CSRF guards
+        st_bad_host, _ = _gw_req(gw.port, "GET", "/health", headers={"Host": f"evil.com:{gw.port}"})
+        assert st_bad_host == 403
+        st_bad_origin, _ = _gw_req(gw.port, "GET", "/health", headers={"Origin": "http://localhost.evil.com"})
+        assert st_bad_origin == 403
+        st_null_origin, _ = _gw_req(gw.port, "GET", "/health", headers={"Origin": "null"})
+        assert st_null_origin == 403
+        st_csrf_ct, _ = _gw_req(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "gpt-6.3-astra", "messages": []},
+            headers={"Origin": "http://localhost:3000", "Content-Type": "text/plain"},
+        )
+        assert st_csrf_ct == 415
+
+        # 3. Fail-closed when require_auth=True and no token exists!
+        monkeypatch.setattr(gw_mod, "get_gateway_auth_token", lambda: "")
+        update_runtime_config(gateway_patch={"require_auth": True})
+        st_fail_closed, _ = _gw_req(gw.port, "GET", "/v1/models")
+        assert st_fail_closed == 401
+    finally:
+        gw.stop()
+
+
+def test_provider_store_loopback_guard_and_gemini_thought_filter(isolated_home: Path) -> None:
+    from dual_ai.gateway import _extract_text_from_upstream_json
+    from dual_ai.provider_store import probe_provider, upsert_provider
+    from dual_ai.security import redact_secrets
+
+    # Keyless local_gateway MUST be rejected on non-loopback remote hosts
+    with pytest.raises(SecurityError):
+        upsert_provider(
+            {
+                "id": "bad-remote-local",
+                "kind": "openai_compat",
+                "auth_mode": "local_gateway",
+                "base_url": "https://remote.example.com/v1",
+            }
+        )
+    with pytest.raises(SecurityError):
+        probe_provider(
+            {
+                "id": "bad-remote-local",
+                "kind": "openai_compat",
+                "auth_mode": "local_gateway",
+                "base_url": "https://remote.example.com/v1",
+            }
+        )
+
+    # Gemini thought parts filtered in cross-protocol text extraction
+    gem_json = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"text": "secret internal reasoning", "thought": True},
+                        {"text": "Final clean answer"},
+                    ]
+                }
+            }
+        ]
+    }
+    assert _extract_text_from_upstream_json("gemini_api", gem_json) == "Final clean answer"
+
+    # Query-string API key redaction
+    assert "AIza" not in redact_secrets("https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyDummyKey123456789012345678901234")
+
+
+def test_updater_mandatory_sha256_and_repeat_install_baseline(isolated_home: Path, tmp_path: Path) -> None:
+    from dual_ai.updater import download_desktop_update
+
+    # Missing SHA256SUMS.txt MUST raise SecurityError (fail-closed)
+    fake_release = {
+        "ok": True,
+        "latest_version": "9.9.9",
+        "assets": {
+            "desktop": {"name": "dual-ai-swarm_9.9.9_x64-setup.exe", "url": "https://github.com/a757675586/dual-ai/releases/download/v9.9.9/dual-ai-swarm_9.9.9_x64-setup.exe"},
+            "checksums": None,
+        },
+    }
+    with pytest.raises(SecurityError):
+        download_desktop_update(check_result=fake_release, dest_dir=tmp_path)
+
+    # Repeated install_hosts MUST preserve original pre-Dual-AI baseline for lossless uninstall
+    fake_home = tmp_path / "repeat_home"
+    skill_md = fake_home / ".gemini" / "skills" / "dual-ai" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True, exist_ok=True)
+    skill_md.write_text("# Original User Skill\nKeep me intact.\n", encoding="utf-8")
+
+    install_hosts(["gemini"], home=fake_home)
+    install_hosts(["gemini"], home=fake_home)  # Second upgrade install!
+    assert "dual-ai" in skill_md.read_text(encoding="utf-8").lower()
+    assert "# Original User Skill" not in skill_md.read_text(encoding="utf-8")
+
+    uninstall_hosts(rollback=True, home=fake_home)
+    assert skill_md.read_text(encoding="utf-8") == "# Original User Skill\nKeep me intact.\n"
+
+
+def test_mcp_app_gateway_token_and_active_runs_snapshot(isolated_home: Path) -> None:
+    # 1. has_auth_token must remain boolean (not "[REDACTED]") and active_runs included
+    snap_resp = handle_mcp_request(
+        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "dual_ai_app_snapshot", "arguments": {}}}
+    )
+    sc = snap_resp["result"]["structuredContent"]
+    assert isinstance(sc["runtime"]["gateway"]["has_auth_token"], bool)
+    assert isinstance(sc["active_runs"], list)
+
+    # 2. App-only generate_token returns real dk- token (not wiped by ok() redact_obj!)
+    tok_resp = handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "dual_ai_app_gateway_action", "arguments": {"action": "generate_token"}},
+        }
+    )
+    tok_sc = tok_resp["result"]["structuredContent"]
+    assert tok_sc["ok"] is True
+    assert str(tok_sc.get("token") or "").startswith("dk-")

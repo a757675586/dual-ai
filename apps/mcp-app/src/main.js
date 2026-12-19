@@ -18,6 +18,7 @@ let connected = false;
 let pollInFlight = false;
 let pollTimer = null;
 let didInitialSnap = false;
+let consecutivePollErrors = 0;
 
 async function callTool(name, args = {}) {
   const res = await app.callServerTool({ name, arguments: args });
@@ -111,8 +112,11 @@ app.ontoolresult = (result) => {
     ui.applySnapshot(
       {
         active_run: sc.active_run,
+        active_runs: sc.active_runs,
+        focused_run_id: sc.focused_run_id,
         events: sc.events || [],
         history: sc.history || [],
+        metrics: sc.metrics,
       },
       { coldStart: false }
     );
@@ -140,11 +144,16 @@ async function runPollTick() {
       since_seq: cursor.since_seq,
     });
     if (snap && snap.kind === "snapshot") {
+      consecutivePollErrors = 0;
+      if (typeof ui.setConnectionState === "function") ui.setConnectionState(true);
       ui.applySnapshot(snap, { coldStart: !didInitialSnap });
       didInitialSnap = true;
     }
   } catch {
-    // Retry quietly on next tick
+    consecutivePollErrors += 1;
+    if (consecutivePollErrors >= 3 && typeof ui.setConnectionState === "function") {
+      ui.setConnectionState(false);
+    }
   } finally {
     pollInFlight = false;
     scheduleNextPoll();

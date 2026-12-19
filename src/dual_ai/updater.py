@@ -116,11 +116,12 @@ def _https_get_bytes(url: str, *, timeout_sec: int = 12, max_bytes: int = 2 * 10
 def _detect_platform_key() -> str:
     sys_name = sys.platform.lower()
     mach = platform.machine().lower()
+    is_arm = "arm" in mach or "aarch64" in mach
     if sys_name.startswith("win"):
-        return "windows-x64"
+        return "windows-arm64" if is_arm else "windows-x64"
     if sys_name == "darwin":
-        return "macos-arm64" if ("arm" in mach or "aarch64" in mach) else "macos-x64"
-    return "linux-x64"
+        return "macos-arm64" if is_arm else "macos-x64"
+    return "linux-arm64" if is_arm else "linux-x64"
 
 
 def select_platform_assets(assets: list[dict[str, Any]], *, platform_key: str | None = None) -> dict[str, dict[str, Any] | None]:
@@ -195,7 +196,8 @@ def parse_sha256sums(text: str) -> dict[str, str]:
         if not m:
             continue
         digest = m.group(1).lower()
-        fname = Path(m.group(2).strip()).name
+        raw_name = m.group(2).strip().replace("\\", "/")
+        fname = raw_name.rsplit("/", 1)[-1]
         out[fname] = digest
         # GitHub Releases normalizes spaces in uploaded asset filenames to dots
         dot_variant = fname.replace(" ", ".")
@@ -291,8 +293,22 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None) -> dic
     steps: list[str] = []
     repo_root = _detect_git_repo_root()
     if repo_root is not None and shutil.which("git"):
+        branch_res = _run_cmd(["git", "symbolic-ref", "--short", "HEAD"], cwd=repo_root, timeout_sec=10)
+        cur_branch = (branch_res.stdout or "").strip() if branch_res.returncode == 0 else ""
+        if cur_branch != "main":
+            return {
+                "ok": False,
+                "error": f"当前 Git 仓库位于分支 '{cur_branch or 'detached HEAD'}'（非 main），已安全中止自动 pull。",
+                "check": info,
+            }
         st = _run_cmd(["git", "status", "--porcelain"], cwd=repo_root, timeout_sec=15)
-        if st.returncode == 0 and st.stdout.strip():
+        if st.returncode != 0:
+            return {
+                "ok": False,
+                "error": redact_secrets(f"无法检查 Git 工作区状态：{(st.stderr or st.stdout).strip()[:160]}"),
+                "check": info,
+            }
+        if st.stdout.strip():
             return {
                 "ok": False,
                 "error": "检测到本地源码仓库存在未提交改动，已安全中止 git pull 升级（请先提交或暂存本地改动，或使用独立 pip 安装包）。",
@@ -309,6 +325,8 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None) -> dic
         pip_res = _run_cmd([sys.executable, "-m", "pip", "install", "--no-deps", "-e", str(repo_root)], timeout_sec=90)
         if pip_res.returncode == 0:
             steps.append("已刷新可编辑 Python 包安装")
+        else:
+            steps.append("源码已更新（pip 可编辑刷新跳过）")
     else:
         assets = info.get("assets") or {}
         wheel = assets.get("wheel")
@@ -316,13 +334,11 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None) -> dic
         if wheel and wheel.get("url"):
             sums = _fetch_checksums_map(checksums_asset)
             whl_name = str(wheel["name"])
+            if not sums or whl_name not in sums:
+                raise SecurityError(f"发布页缺少有效的 SHA256SUMS.txt 校验记录（{whl_name}），已拒绝安装。")
             whl_bytes = _https_get_bytes(str(wheel["url"]), timeout_sec=45, max_bytes=32 * 1024 * 1024)
-            if sums:
-                expected = sums.get(whl_name)
-                if not expected:
-                    raise SecurityError(f"SHA256SUMS.txt 中未包含 {whl_name}，已拒绝安装。")
-                _verify_file_sha256(whl_bytes, expected, whl_name)
-                steps.append(f"已通过 SHA-256 校验 {whl_name}")
+            _verify_file_sha256(whl_bytes, sums[whl_name], whl_name)
+            steps.append(f"已通过 SHA-256 校验 {whl_name}")
             with tempfile.TemporaryDirectory(prefix="dual-ai-upgrade-") as td:
                 whl_path = Path(td) / whl_name
                 whl_path.write_bytes(whl_bytes)
@@ -339,6 +355,8 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None) -> dic
             steps.append(f"已升级 Python 引擎至 {info.get('latest_version')}")
         else:
             tag = str(info.get("tag") or "main")
+            if not re.fullmatch(r"[A-Za-z0-9._/-]{1,64}", tag):
+                raise SecurityError(f"非法发布标签：{tag}")
             pip_res = _run_cmd(
                 [sys.executable, "-m", "pip", "install", "--upgrade", f"git+https://github.com/{GITHUB_REPO}.git@{tag}"],
                 timeout_sec=150,
@@ -351,9 +369,26 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None) -> dic
                 }
             steps.append(f"已从 GitHub 标签 {tag} 升级 Python 引擎")
 
-    # Refresh all installed host plugins, skills & Antigravity hooks.json safely
-    install_hosts(list(ALL_TARGETS))
-    steps.append("已同步更新 Antigravity 插件（含 hooks.json）与各宿主技能")
+    # Refresh previously installed host targets using a FRESH subprocess so upgraded templates take effect!
+    refresh_targets = list(ALL_TARGETS)
+    try:
+        from dual_ai.config import get_dual_ai_home
+
+        mpath = get_dual_ai_home() / "install_manifest.json"
+        if mpath.is_file():
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            saved_t = [str(t) for t in (mdata.get("targets") or []) if str(t) in ALL_TARGETS]
+            if saved_t:
+                refresh_targets = saved_t
+    except Exception:
+        pass
+    inst_res = _run_cmd(
+        [sys.executable, "-B", "-X", "utf8", "-m", "dual_ai", "install", "--targets", ",".join(refresh_targets)],
+        timeout_sec=45,
+    )
+    if inst_res.returncode != 0:
+        install_hosts(refresh_targets)
+    steps.append("已同步更新已安装的插件、hooks.json 与宿主技能")
 
     # Restart local gateway cleanly if currently running so it picks up the upgraded code
     try:
@@ -390,26 +425,30 @@ def download_desktop_update(*, check_result: dict[str, Any] | None = None, dest_
         }
     fname = Path(str(desktop["name"])).name
     sums = _fetch_checksums_map(assets.get("checksums"))
+    if not sums or fname not in sums:
+        raise SecurityError(f"发布页缺少有效的 SHA256SUMS.txt 校验记录（{fname}），已拒绝保存安装包。")
     raw = _https_get_bytes(str(desktop["url"]), timeout_sec=120, max_bytes=_MAX_DOWNLOAD_BYTES)
-    verified = False
-    if sums:
-        expected = sums.get(fname)
-        if not expected:
-            raise SecurityError(f"SHA256SUMS.txt 中未包含 {fname}，已拒绝保存。")
-        _verify_file_sha256(raw, expected, fname)
-        verified = True
+    _verify_file_sha256(raw, sums[fname], fname)
+    verified = True
 
     out_dir = dest_dir or (Path.home() / "Downloads")
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / fname
-    tmp = out_path.with_suffix(out_path.suffix + ".part")
-    tmp.write_bytes(raw)
-    tmp.replace(out_path)
+    tmp = out_path.with_name(f".{out_path.name}.{os.getpid()}.{hashlib.sha256(raw[:64]).hexdigest()[:6]}.part")
+    try:
+        tmp.write_bytes(raw)
+        tmp.replace(out_path)
+        if os.name != "nt" and fname.lower().endswith(".appimage"):
+            os.chmod(out_path, 0o755)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return {
         "ok": True,
         "path": str(out_path),
         "filename": fname,
         "bytes": len(raw),
+        "sha256": sums[fname],
         "sha256_verified": verified,
         "version": info.get("latest_version"),
         "release_url": info.get("release_url") or RELEASES_PAGE_URL,

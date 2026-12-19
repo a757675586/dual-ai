@@ -8,12 +8,14 @@ Security invariants:
 """
 from __future__ import annotations
 
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import queue
+import socket
 import threading
 import time
 from typing import Any, Callable
@@ -22,9 +24,11 @@ import uuid
 
 from dual_ai.config import get_hud_state_path, load_config
 from dual_ai.events import (
+    _atomic_write_text,
     compute_run_metrics,
     list_run_history,
     load_run_events,
+    read_active_runs_state,
     read_current_run,
     read_live_events,
 )
@@ -57,8 +61,20 @@ from dual_ai.updater import check_for_updates, download_desktop_update, perform_
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
+class _ExclusiveHudHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+
 class HudBroker:
-    """In-memory event store and SSE fan-out broker for the local HUD daemon."""
+    """In-memory multi-session event store and SSE fan-out broker for the local HUD daemon."""
 
     def __init__(
         self,
@@ -74,7 +90,7 @@ class HudBroker:
         self._stop_event = threading.Event()
         self._subscribers: set[queue.Queue[dict[str, Any]]] = set()
         self._active_run_id: str | None = None
-        self._active_events: list[dict[str, Any]] = []
+        self._runs_events: dict[str, list[dict[str, Any]]] = {}
         self._seen_keys: set[tuple[str, int]] = set()
         self._status_cache: dict[str, Any] | None = None
         self._status_ts: float = 0.0
@@ -109,16 +125,29 @@ class HudBroker:
             key = (run_id, seq)
             if seq > 0 and key in self._seen_keys:
                 return event
-            if event.get("type") == "run.started" or (run_id and run_id != self._active_run_id):
-                self._active_run_id = run_id
-                self._active_events = [event]
-                self._seen_keys = {key} if seq > 0 else set()
-            else:
-                if seq > 0:
-                    self._seen_keys.add(key)
-                self._active_events.append(event)
-                if len(self._active_events) > 2000:
-                    self._active_events = [self._active_events[0], *self._active_events[-1999:]]
+            if seq > 0:
+                self._seen_keys.add(key)
+            if run_id:
+                slot = self._runs_events.setdefault(run_id, [])
+                if event.get("type") == "run.started":
+                    self._active_run_id = run_id
+                    if not slot:
+                        slot.append(event)
+                    else:
+                        slot.append(event)
+                else:
+                    if not self._active_run_id:
+                        self._active_run_id = run_id
+                    slot.append(event)
+                if len(slot) > 2000:
+                    self._runs_events[run_id] = [slot[0], *slot[-1999:]]
+                # Bound total retained runs to 16 to avoid unbounded memory growth
+                while len(self._runs_events) > 16:
+                    oldest_key = next(iter(self._runs_events))
+                    if oldest_key == self._active_run_id and len(self._runs_events) > 1:
+                        oldest_key = next(k for k in self._runs_events if k != self._active_run_id)
+                    self._runs_events.pop(oldest_key, None)
+                    self._seen_keys = {k for k in self._seen_keys if k[0] != oldest_key}
             subs = list(self._subscribers)
 
         for q in subs:
@@ -139,20 +168,31 @@ class HudBroker:
         return event
 
     def sync_from_disk(self) -> None:
-        """Ingest unseen events from current_run/live.jsonl so CLI & MCP runs stream live to HUD."""
+        """Ingest unseen events from all active runs (and current_run fallback) so concurrent runs stream live."""
+        ar_state = read_active_runs_state(prune_stale=True)
+        run_ids: list[str] = [str(r["run_id"]) for r in ar_state["runs"] if r.get("run_id")]
         cur = read_current_run()
-        target_id = str(cur.get("run_id") or "") if cur else ""
-        if not target_id and not self._active_run_id:
-            evs = read_live_events(limit=None)
-        elif target_id:
-            with self._lock:
-                cur_id = self._active_run_id
-                max_seq = max((int(e.get("seq") or 0) for e in self._active_events), default=0) if cur_id == target_id else 0
-            evs = read_live_events(limit=None, run_id=target_id, since_seq=max_seq)
-        else:
+        if cur and cur.get("run_id"):
+            cid = str(cur["run_id"])
+            if cid not in run_ids:
+                run_ids.insert(0, cid)
+
+        if not run_ids and not self._active_run_id:
+            for ev in read_live_events(limit=None):
+                self.publish(ev)
             return
-        for ev in evs:
-            self.publish(ev)
+
+        for rid in run_ids[:10]:
+            with self._lock:
+                existing = self._runs_events.get(rid) or []
+                max_seq = max((int(e.get("seq") or 0) for e in existing), default=0)
+            for ev in read_live_events(limit=None, run_id=rid, since_seq=max_seq):
+                self.publish(ev)
+
+        focused = str(ar_state.get("focused_run_id") or "")
+        if focused:
+            with self._lock:
+                self._active_run_id = focused
 
     def get_runtime(self, *, force: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -174,11 +214,17 @@ class HudBroker:
         self.sync_from_disk()
         history = list_run_history(limit=50)
         runtime = self.get_runtime()
+        ar_state = read_active_runs_state(prune_stale=True)
         with self._lock:
+            focused = str(ar_state.get("focused_run_id") or self._active_run_id or "")
+            active_evs = list(self._runs_events.get(focused) or [])
             return {
                 "active_run": read_current_run(),
-                "active_run_id": self._active_run_id,
-                "events": list(self._active_events),
+                "active_run_id": focused or self._active_run_id,
+                "active_runs": ar_state["runs"],
+                "focused_run_id": focused,
+                "active_runs_revision": int(ar_state.get("revision") or 0),
+                "events": active_evs,
                 "history": history[:30],
                 "metrics": compute_run_metrics(history),
                 "runtime": runtime,
@@ -232,7 +278,7 @@ def _make_handler(broker: HudBroker, html_template: str):
                 return False
             if require_token:
                 tok = self._extract_token(query_str)
-                if not tok or tok != broker.token:
+                if not tok or not hmac.compare_digest(tok, broker.token):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_session_token"}, close=True)
                     return False
             return True
@@ -562,7 +608,6 @@ class HudServer:
 
     def _write_state(self) -> None:
         state_path = get_hud_state_path()
-        state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "host": self.host,
             "port": self.port,
@@ -570,7 +615,7 @@ class HudServer:
             "token": self.token,
             "started_at": time.time(),
         }
-        state_path.write_text(json.dumps(payload, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(state_path, json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
         try:
             if os.name != "nt":
                 os.chmod(state_path, 0o600)
@@ -596,7 +641,7 @@ class HudServer:
 
     def start(self) -> HudServer:
         handler_cls = _make_handler(self.broker, self._load_html())
-        self._httpd = ThreadingHTTPServer((self.host, self.port), handler_cls)
+        self._httpd = _ExclusiveHudHTTPServer((self.host, self.port), handler_cls)
         self._httpd.daemon_threads = True
         self.port = int(self._httpd.server_address[1])
         self._write_state()
