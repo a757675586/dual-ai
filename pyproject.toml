@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dual-ai-swarm"
-version = "1.4.0"
+version = "1.5.0"
 description = "Open-source multi-model AI orchestrator & live floating Swarm HUD across CLIs, API relays, and subscription accounts."
 readme = "README.md"
 license = {text = "MIT"}

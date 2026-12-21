@@ -1,7 +1,7 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { mountDualAIGlassUI } from "./ui_core.js";
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.4.0";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.0";
 const APP_ICON_PNG = typeof __APP_ICON_PNG_URI__ === "string" ? __APP_ICON_PNG_URI__ : "";
 const APP_ICON_SVG = typeof __APP_ICON_SVG_URI__ === "string" ? __APP_ICON_SVG_URI__ : "";
 
@@ -122,6 +122,13 @@ const ui = mountDualAIGlassUI({
   },
   async memoryAction(payload) {
     return callTool("dual_ai_app_memory_action", payload || {});
+  },
+  async getIdentitySummary() {
+    if (!connected) return null;
+    return callTool("dual_ai_app_identity_summary", {});
+  },
+  async identityAction(payload) {
+    return callTool("dual_ai_app_identity_action", payload || {});
   },
 });
 

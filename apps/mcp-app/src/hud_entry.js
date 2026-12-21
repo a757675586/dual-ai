@@ -108,6 +108,12 @@ const ui = mountDualAIGlassUI({
   async getMemoryStats() {
     return apiGet("/api/memory/stats");
   },
+  async getIdentitySummary() {
+    return apiGet("/api/identity/summary");
+  },
+  async identityAction(payload) {
+    return apiPost("/api/identity/action", payload || {});
+  },
   async memoryAction(payload) {
     return apiPost("/api/memory/action", payload || {});
   },

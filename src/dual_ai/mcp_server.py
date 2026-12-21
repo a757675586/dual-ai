@@ -611,6 +611,74 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": APP_ONLY_META,
     },
     {
+        "name": "dual_ai_whoami",
+        "description": (
+            "Strictly read-only query returning the currently active local Profile name, role preset, "
+            "routing policy, and whether a budget cap is active. Never exposes API keys, key prefixes, members, or audit logs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "_meta": INLINE_META,
+    },
+    {
+        "name": "dual_ai_app_identity_summary",
+        "description": "App-only: inspect local profiles, virtual API keys (prefixes only), snapshots, and tamper-evident audit logs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_identity_action",
+        "description": "App-only: user-trusted profile switching/creation/export/import/rollback and virtual API key creation/revocation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "profile_create",
+                        "profile_use",
+                        "profile_delete",
+                        "profile_export",
+                        "profile_preview_import",
+                        "profile_import",
+                        "profile_rollback",
+                        "key_create",
+                        "key_revoke",
+                    ],
+                },
+                "profile_id": {"type": "string"},
+                "key_id": {"type": "string"},
+                "snapshot_id": {"type": "string"},
+                "name": {"type": "string"},
+                "role_preset": {"type": "string"},
+                "color": {"type": "string"},
+                "routing_policy": {"type": "string"},
+                "default_effort": {"type": "string"},
+                "persona_hint": {"type": "string"},
+                "monthly_budget_usd": {"type": "number"},
+                "monthly_token_limit": {"type": "integer"},
+                "member_label": {"type": "string"},
+                "allowed_models": {"type": "array", "items": {"type": "string"}},
+                "rpm_limit": {"type": "integer"},
+                "quota_limit_tokens": {"type": "integer"},
+                "quota_limit_usd": {"type": "number"},
+                "expires_days": {"type": "integer"},
+                "bundle": {"type": "object"},
+                "confirm_base_url_changes": {"type": "boolean", "default": False},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
         "name": "dual_ai_app_import_antigravity_history",
         "description": "App-only: explicitly and idempotently import historical Antigravity transcript.jsonl Gemini/Claude tokens.",
         "inputSchema": {
@@ -1732,6 +1800,106 @@ def handle_mcp_request(
                         "isError": not bool(out.get("ok", True)),
                     }
                 )
+
+            if name == "dual_ai_whoami":
+                from dual_ai.identity_store import get_whoami_safe
+
+                who = redact_obj(get_whoami_safe())
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": json.dumps(who, ensure_ascii=False, indent=2)}],
+                        "structuredContent": who,
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_identity_summary":
+                from dual_ai.identity_store import get_identity_summary
+                from dual_ai.profile_bundle import list_profile_snapshots
+
+                ident = redact_obj({**get_identity_summary(), "snapshots": list_profile_snapshots()})
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"profiles={len(ident.get('profiles', []))} keys={ident.get('active_key_count', 0)}"}],
+                        "structuredContent": ident,
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_identity_action":
+                from dual_ai.identity_store import (
+                    create_profile,
+                    create_virtual_key,
+                    delete_profile,
+                    get_identity_summary,
+                    revoke_virtual_key,
+                    set_active_profile,
+                )
+                from dual_ai.profile_bundle import (
+                    export_profile_bundle,
+                    import_profile_bundle,
+                    list_profile_snapshots,
+                    preview_profile_bundle,
+                    rollback_profile_snapshot,
+                )
+
+                act = str(args_copy.get("action") or "").strip().lower()
+                plaintext_key: str | None = None
+                if act == "profile_create":
+                    res = create_profile(
+                        name=str(args_copy.get("name") or ""),
+                        role_preset=str(args_copy.get("role_preset") or "personal"),
+                        color=str(args_copy.get("color") or "#0A84FF"),
+                        routing_policy=str(args_copy.get("routing_policy") or "balanced"),
+                        default_effort=str(args_copy.get("default_effort") or ""),
+                        persona_hint=str(args_copy.get("persona_hint") or ""),
+                        monthly_budget_usd=args_copy.get("monthly_budget_usd"),
+                        monthly_token_limit=int(args_copy.get("monthly_token_limit") or -1),
+                    )
+                elif act == "profile_use":
+                    res = set_active_profile(str(args_copy.get("profile_id") or ""))
+                elif act == "profile_delete":
+                    res = delete_profile(str(args_copy.get("profile_id") or ""))
+                elif act == "profile_export":
+                    res = export_profile_bundle()
+                elif act == "profile_preview_import":
+                    res = preview_profile_bundle(args_copy.get("bundle") or {})
+                elif act == "profile_import":
+                    res = import_profile_bundle(
+                        args_copy.get("bundle") or {},
+                        confirm_base_url_changes=bool(args_copy.get("confirm_base_url_changes", False)),
+                    )
+                elif act == "profile_rollback":
+                    res = rollback_profile_snapshot(str(args_copy.get("snapshot_id") or ""))
+                elif act == "key_create":
+                    res = create_virtual_key(
+                        name=str(args_copy.get("name") or ""),
+                        member_label=str(args_copy.get("member_label") or ""),
+                        profile_id=str(args_copy.get("profile_id") or "") or None,
+                        allowed_models=args_copy.get("allowed_models") or [],
+                        rpm_limit=int(args_copy.get("rpm_limit") or 60),
+                        quota_limit_tokens=int(args_copy.get("quota_limit_tokens") if args_copy.get("quota_limit_tokens") is not None else -1),
+                        quota_limit_usd=args_copy.get("quota_limit_usd"),
+                        expires_days=int(args_copy.get("expires_days") if args_copy.get("expires_days") is not None else 30),
+                    )
+                    plaintext_key = res.pop("plaintext_key", None)
+                elif act == "key_revoke":
+                    res = revoke_virtual_key(str(args_copy.get("key_id") or ""))
+                else:
+                    raise ValueError(f"Unknown identity action: {act}")
+                out = redact_obj({**res, "identity": get_identity_summary(), "snapshots": list_profile_snapshots()})
+                if plaintext_key:
+                    out["plaintext_key"] = plaintext_key
+                # Bypass outer ok() redaction ONLY for the one-time plaintext_key reveal on key_create
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"identity {act}: {'ok' if out.get('ok') else 'error'}"}],
+                        "structuredContent": out,
+                        "isError": not bool(out.get("ok", True)),
+                    },
+                }
 
             if name == "dual_ai_app_import_antigravity_history":
                 imp = redact_obj(import_antigravity_history())

@@ -507,7 +507,7 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
-  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.4.0";
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.0";
   if (isDesktop) document.body.classList.add("is-desktop");
 
   const storedTheme = (() => {
@@ -640,6 +640,28 @@ export function mountDualAIGlassUI(bridge) {
     evolutionStats: null,
     memoryBanner: null,
     confirmPurgeMemory: false,
+    identitySummary: null,
+    identityTab: "profiles", // "profiles" | "keys" | "audit"
+    identityBanner: null,
+    profileMenuOpen: false,
+    profileFormOpen: false,
+    profileDraftName: "",
+    profileDraftRole: "work",
+    profileDraftPolicy: "balanced",
+    profileDraftBudgetUsd: "",
+    keyFormOpen: false,
+    keyDraftName: "",
+    keyDraftMember: "",
+    keyDraftModels: "",
+    keyDraftRpm: "60",
+    keyDraftQuotaTokens: "",
+    keyDraftExpiresDays: "30",
+    keyRevealPlaintext: "",
+    confirmRevokeKeyId: "",
+    importFormOpen: false,
+    importBundleText: "",
+    importPreview: null,
+    confirmImportBaseUrl: false,
     usageGroup: "model", // "model" | "provider"
     usageSource: "all", // "all" | "antigravity" | "codex" | "dual"
     usageYear: null, // null (rolling 53w) | 2026 | ...
@@ -1156,6 +1178,30 @@ export function mountDualAIGlassUI(bridge) {
   const winCtrls = el("div", { class: "win-ctrls" }, [pinBtn, nextScreenBtn, pillBtn, hideBtn]);
   pinBtn.classList.toggle("active", state.pinned);
 
+  const profPillDot = el("span", { class: "prof-dot" });
+  const profPillLabel = el("span", { text: L("个人", "Personal") });
+  const profPillBtn = el(
+    "button",
+    {
+      class: "prof-pill-btn",
+      type: "button",
+      onClick: (e) => {
+        e.stopPropagation();
+        state.profileMenuOpen = !state.profileMenuOpen;
+        renderTopbar();
+      },
+    },
+    [profPillDot, profPillLabel, el("span", { text: "▾" })]
+  );
+  const profPopover = el("div", { class: "prof-popover hidden" });
+  const profPillWrap = el("div", { class: "prof-pill-wrap" }, [profPillBtn, profPopover]);
+  document.addEventListener("click", (e) => {
+    if (state.profileMenuOpen && !profPillWrap.contains(e.target)) {
+      state.profileMenuOpen = false;
+      renderTopbar();
+    }
+  });
+
   const topbar = el("header", { class: "topbar" }, [
     el("div", { class: "topbar-left" }, [
       topTitle,
@@ -1164,7 +1210,7 @@ export function mountDualAIGlassUI(bridge) {
       connPill,
       returnLiveBtn,
     ]),
-    el("div", { class: "topbar-right" }, [themeBtn, settingsBtn, winCtrls]),
+    el("div", { class: "topbar-right" }, [profPillWrap, themeBtn, settingsBtn, winCtrls]),
   ]);
   refs.topTitle = topTitle;
   refs.liveDot = liveDot;
@@ -2383,6 +2429,51 @@ export function mountDualAIGlassUI(bridge) {
   function renderTopbar() {
     topTitle.textContent = t("route");
     topTitle.title = L("回到路由视图", "Back to Routing");
+    const ident = state.identitySummary || {};
+    const actProf = ident.active_profile || { id: "local-default", name: L("个人", "Personal"), color: "#0A84FF" };
+    const allProfs = Array.isArray(ident.profiles) && ident.profiles.length ? ident.profiles : [actProf];
+    const activeKeysN = safeNum(ident.active_key_count);
+    profPillDot.style.background = actProf.color || "var(--accent)";
+    profPillLabel.textContent = activeKeysN > 0 ? `${actProf.name} · ${activeKeysN}K` : String(actProf.name || L("个人", "Personal"));
+    profPillBtn.title = L("切换当前工作档案（仅影响新任务）", "Switch active profile (applies to new runs)");
+    profPopover.classList.toggle("hidden", !state.profileMenuOpen);
+    if (state.profileMenuOpen) {
+      profPopover.textContent = "";
+      allProfs.forEach((p) => {
+        const isAct = p.id === actProf.id;
+        profPopover.appendChild(
+          el(
+            "button",
+            {
+              class: "prof-pop-row" + (isAct ? " active" : ""),
+              type: "button",
+              onClick: async () => {
+                state.profileMenuOpen = false;
+                renderTopbar();
+                if (!isAct) await triggerIdentityAction({ action: "profile_use", profile_id: p.id });
+              },
+            },
+            [
+              el("span", { text: `${isAct ? "✓ " : ""}${p.name}` }),
+              el("span", { class: "evo-lesson-meta", text: p.routing_policy || "balanced" }),
+            ]
+          )
+        );
+      });
+      profPopover.appendChild(el("div", { class: "prof-pop-div" }));
+      profPopover.appendChild(
+        el("button", {
+          class: "prof-pop-row",
+          type: "button",
+          text: L("管理用户档案与密钥 ›", "Manage Profiles & Keys ›"),
+          onClick: () => {
+            state.profileMenuOpen = false;
+            renderTopbar();
+            toggleSettings(true, { scrollToIdentity: true });
+          },
+        })
+      );
+    }
     const themeLabel = L("切换液态玻璃主题", "Toggle Liquid Glass theme");
     const pinLabel = L("置顶窗口", "Always on top");
     const nextScreenLabel = L("切换显示器", "Move to next monitor");
@@ -3392,17 +3483,19 @@ export function mountDualAIGlassUI(bridge) {
     });
   }
 
-  async function toggleSettings(open, { scrollToGateway = false, scrollToUsage = false, scrollToUpdate = false } = {}) {
+  async function toggleSettings(open, { scrollToGateway = false, scrollToUsage = false, scrollToUpdate = false, scrollToIdentity = false } = {}) {
     state.view = open ? "settings" : "route";
     state.confirmDeleteId = "";
     state.confirmResetUsage = false;
-    state.pendingScrollTarget = scrollToUsage
-      ? ".js-usage-card"
-      : scrollToGateway
-        ? ".js-runtime-card"
-        : scrollToUpdate
-          ? ".js-update-card"
-          : "";
+    state.pendingScrollTarget = scrollToIdentity
+      ? ".js-identity-card"
+      : scrollToUsage
+        ? ".js-usage-card"
+        : scrollToGateway
+          ? ".js-runtime-card"
+          : scrollToUpdate
+            ? ".js-update-card"
+            : "";
     rtCard.classList.toggle("is-hidden", state.view === "settings");
     settingsView.classList.toggle("open", state.view === "settings");
     root.scrollTop = 0;
@@ -3479,6 +3572,15 @@ export function mountDualAIGlassUI(bridge) {
           const ms = await bridge.getMemoryStats();
           if (ms && ms.evolution) {
             state.evolutionStats = ms.evolution;
+          }
+        } catch {}
+      }
+      if (bridge.getIdentitySummary) {
+        try {
+          const idRes = await bridge.getIdentitySummary();
+          if (idRes && idRes.ok !== false) {
+            state.identitySummary = idRes;
+            renderTopbar();
           }
         } catch {}
       }
@@ -3579,6 +3681,11 @@ export function mountDualAIGlassUI(bridge) {
       const routingCard = el("div", { class: "settings-card js-routing-card" });
       renderSmartRoutingCard(routingCard);
       settingsView.appendChild(routingCard);
+
+      // Card 2.4: Users, Profiles, Cross-Device Safe Bundle & Virtual API Keys (v1.5.0)
+      const idCard = el("div", { class: "settings-card js-identity-card" });
+      renderIdentityUsersCard(idCard);
+      settingsView.appendChild(idCard);
 
       // Card 2.5: Goal Evolution & Structured Memory (L1->L4, Verified-only feedback, User-approved lessons)
       const memCard = el("div", { class: "settings-card js-memory-card" });
@@ -4547,6 +4654,660 @@ export function mountDualAIGlassUI(bridge) {
     } finally {
       state.busyAction = "";
       if (state.view === "settings") safeRenderSettings();
+    }
+  }
+
+  async function triggerIdentityAction(payload) {
+    if (!bridge.identityAction) return null;
+    const act = String((payload && payload.action) || "");
+    state.busyAction = `id-${act}`;
+    state.identityBanner = null;
+    if (state.view === "settings") renderSettings();
+    try {
+      const res = await bridge.identityAction(payload || {});
+      if (res && res.identity) {
+        state.identitySummary = { ...res.identity, snapshots: res.snapshots || (state.identitySummary && state.identitySummary.snapshots) || [] };
+        renderTopbar();
+      }
+      if (res && res.ok === false) {
+        if (res.requires_base_url_confirm) {
+          state.importPreview = res;
+          state.identityBanner = { ok: false, text: res.error || L("请确认导入包中的渠道地址变更。", "Confirm base_url changes before importing.") };
+        } else {
+          state.identityBanner = { ok: false, text: res.error || L("用户/密钥操作失败", "Identity action failed") };
+        }
+        return res;
+      }
+      if (act === "profile_create") {
+        state.profileFormOpen = false;
+        state.profileDraftName = "";
+        state.profileDraftBudgetUsd = "";
+        state.identityBanner = { ok: true, text: L("已创建新工作档案。", "Created new workspace profile.") };
+      } else if (act === "profile_use") {
+        state.identityBanner = { ok: true, text: L("已切换当前激活档案（将应用于新发起的任务）。", "Switched active profile for new runs.") };
+      } else if (act === "profile_delete") {
+        state.identityBanner = { ok: true, text: L("已删除工作档案。", "Deleted profile.") };
+      } else if (act === "profile_export" && res && res.bundle) {
+        const jsonText = JSON.stringify(res.bundle, null, 2);
+        try {
+          const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `dual-ai-profile-${new Date().toISOString().slice(0, 10)}.daiprofile.json`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch {}
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(jsonText);
+        } catch {}
+        state.identityBanner = {
+          ok: true,
+          text: L("已导出脱敏配置包（已触发下载并复制 JSON，不含任何明文密钥或聊天记忆）。", "Exported secret-free .daiprofile.json bundle (downloaded & copied)."),
+        };
+      } else if (act === "profile_preview_import") {
+        state.importPreview = res;
+        state.confirmImportBaseUrl = false;
+        state.identityBanner = { ok: true, text: L("预检完成，请核对下方变更明细后确认导入。", "Preview ready; review changes below before importing.") };
+      } else if (act === "profile_import") {
+        state.importFormOpen = false;
+        state.importBundleText = "";
+        state.importPreview = null;
+        state.confirmImportBaseUrl = false;
+        state.identityBanner = {
+          ok: true,
+          text: L(`导入成功（已自动备份快照 ${res.snapshot_id || ""}，支持一键回滚）。`, `Imported safely (snapshot ${res.snapshot_id || ""} created for rollback).`),
+        };
+      } else if (act === "profile_rollback") {
+        state.identityBanner = { ok: true, text: L(`已回滚至快照 ${res.snapshot_id || ""}。`, `Rolled back to snapshot ${res.snapshot_id || ""}.`) };
+      } else if (act === "key_create") {
+        state.keyFormOpen = false;
+        state.keyDraftName = "";
+        state.keyDraftMember = "";
+        state.keyDraftModels = "";
+        state.keyDraftQuotaTokens = "";
+        state.keyRevealPlaintext = String((res && res.plaintext_key) || "");
+        state.identityBanner = { ok: true, text: L("已创建虚拟 API 密钥，请立即复制下方一次性明文。", "Created virtual API key; copy one-time secret below.") };
+      } else if (act === "key_revoke") {
+        state.confirmRevokeKeyId = "";
+        state.identityBanner = { ok: true, text: L("已吊销该虚拟密钥并写入防篡改审计链。", "Revoked virtual key and logged to audit chain.") };
+      }
+      return res;
+    } catch (err) {
+      state.identityBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+      return null;
+    } finally {
+      state.busyAction = "";
+      if (state.view === "settings") safeRenderSettings();
+    }
+  }
+
+  function renderIdentityUsersCard(container) {
+    const ident = state.identitySummary || {
+      active_profile: { id: "local-default", name: L("个人", "Personal"), role_preset: "personal", routing_policy: "balanced", is_active: true, is_default: true },
+      profiles: [],
+      virtual_keys: [],
+      active_key_count: 0,
+      audit_logs: [],
+      audit_chain_valid: true,
+      snapshots: [],
+    };
+    const busy = Boolean(state.busyAction && state.busyAction.startsWith("id-"));
+    const profiles = Array.isArray(ident.profiles) && ident.profiles.length ? ident.profiles : [ident.active_profile];
+    const vkeys = Array.isArray(ident.virtual_keys) ? ident.virtual_keys : [];
+    const audits = Array.isArray(ident.audit_logs) ? ident.audit_logs : [];
+    const snaps = Array.isArray(ident.snapshots) ? ident.snapshots : [];
+    const tab = state.identityTab || "profiles";
+
+    container.appendChild(
+      el("div", { class: "settings-head" }, [
+        el("div", { class: "settings-head-left" }, [
+          el("span", { class: "settings-title", text: L("用户与密钥", "Users & Keys") }),
+          el("span", { class: "habit-scope-badge", text: L("本机免登 · 零外库", "Local Owner · SQLite") }),
+        ]),
+        el("div", { class: "seg-bar" }, [
+          ...[
+            ["profiles", L(`档案 (${profiles.length})`, `Profiles (${profiles.length})`)],
+            ["keys", L(`虚拟密钥 (${safeNum(ident.active_key_count)})`, `Keys (${safeNum(ident.active_key_count)})`)],
+            ["audit", L("审计", "Audit")],
+          ].map(([k, lbl]) =>
+            el("button", {
+              class: "seg-btn" + (tab === k ? " active" : ""),
+              type: "button",
+              text: lbl,
+              onClick: () => {
+                state.identityTab = k;
+                renderSettings();
+              },
+            })
+          ),
+        ]),
+      ])
+    );
+
+    container.appendChild(
+      el("div", {
+        class: "evo-sub",
+        text: L(
+          "单人默认零登录开箱即用；支持多工作档案、脱敏跨设备配置包迁移与带配额/RPM 限流的网关虚拟 API 密钥（HMAC-SHA256 存库，明文仅示一次）",
+          "Zero-login single-user default; multi-profile switching, secret-free cross-device bundles, and HMAC-hashed gateway Virtual API Keys with quotas & audit chain"
+        ),
+      })
+    );
+
+    if (state.identityBanner) {
+      container.appendChild(
+        el("div", {
+          class: `notice-banner ${state.identityBanner.ok ? "ok" : "err"}`,
+          "aria-live": "polite",
+          text: state.identityBanner.text,
+        })
+      );
+    }
+
+    if (tab === "profiles") {
+      container.appendChild(
+        el("div", { class: "action-row", style: "margin-top:6px;margin-bottom:8px;flex-wrap:wrap;" }, [
+          el("button", {
+            class: "glass-btn primary",
+            type: "button",
+            disabled: busy,
+            text: state.profileFormOpen ? L("收起新建", "Cancel") : L("＋ 新建档案", "＋ New Profile"),
+            onClick: () => {
+              state.profileFormOpen = !state.profileFormOpen;
+              renderSettings();
+            },
+          }),
+          el("button", {
+            class: "glass-btn",
+            type: "button",
+            disabled: busy,
+            text: L("导出脱敏配置包", "Export Safe Bundle"),
+            onClick: () => triggerIdentityAction({ action: "profile_export" }),
+          }),
+          el("button", {
+            class: "glass-btn",
+            type: "button",
+            disabled: busy,
+            text: state.importFormOpen ? L("收起导入", "Close Import") : L("导入配置包", "Import Bundle"),
+            onClick: () => {
+              state.importFormOpen = !state.importFormOpen;
+              state.importPreview = null;
+              renderSettings();
+            },
+          }),
+        ])
+      );
+
+      if (state.profileFormOpen) {
+        const nameInp = el("input", {
+          class: "id-input",
+          type: "text",
+          placeholder: L("档案名称（如：工作 / 嵌入式）", "Profile name (e.g. Work / Embedded)"),
+          value: state.profileDraftName,
+          onInput: (e) => { state.profileDraftName = e.target.value; },
+        });
+        const roleSel = el(
+          "select",
+          {
+            class: "id-input",
+            onChange: (e) => { state.profileDraftRole = e.target.value; },
+          },
+          [
+            ["personal", L("个人 (personal)", "Personal")],
+            ["work", L("工作 (work)", "Work")],
+            ["embedded", L("嵌入式 (embedded)", "Embedded")],
+            ["research", L("研究 (research)", "Research")],
+            ["custom", L("自定义 (custom)", "Custom")],
+          ].map(([v, l]) => el("option", { value: v, text: l, ...(state.profileDraftRole === v ? { selected: "" } : {}) }))
+        );
+        const polSel = el(
+          "select",
+          {
+            class: "id-input",
+            onChange: (e) => { state.profileDraftPolicy = e.target.value; },
+          },
+          [
+            ["balanced", L("智能均衡 (balanced)", "Balanced")],
+            ["quality", L("最强深度 (quality)", "Quality")],
+            ["eco", L("极速省额 (eco)", "Eco")],
+          ].map(([v, l]) => el("option", { value: v, text: l, ...(state.profileDraftPolicy === v ? { selected: "" } : {}) }))
+        );
+        const budInp = el("input", {
+          class: "id-input",
+          type: "number",
+          min: "0",
+          step: "1",
+          placeholder: L("月预算 USD（留空不限）", "Monthly USD cap (optional)"),
+          value: state.profileDraftBudgetUsd,
+          onInput: (e) => { state.profileDraftBudgetUsd = e.target.value; },
+        });
+        container.appendChild(
+          el("div", { class: "id-form-grid" }, [
+            nameInp,
+            roleSel,
+            polSel,
+            budInp,
+            el("div", { class: "id-form-full action-row" }, [
+              el("button", {
+                class: "glass-btn primary",
+                type: "button",
+                disabled: busy,
+                text: L("保存档案", "Create Profile"),
+                onClick: () =>
+                  triggerIdentityAction({
+                    action: "profile_create",
+                    name: state.profileDraftName,
+                    role_preset: state.profileDraftRole,
+                    routing_policy: state.profileDraftPolicy,
+                    monthly_budget_usd: state.profileDraftBudgetUsd !== "" ? Number(state.profileDraftBudgetUsd) : null,
+                  }),
+              }),
+            ]),
+          ])
+        );
+      }
+
+      if (state.importFormOpen) {
+        const ta = el("textarea", {
+          class: "id-textarea",
+          placeholder: L("粘贴 .daiprofile.json 内容进行安全预检（绝不导入明文密钥或可执行命令）", "Paste .daiprofile.json for security preview (blocks secrets & RCE commands)"),
+          onInput: (e) => { state.importBundleText = e.target.value; },
+        });
+        ta.value = state.importBundleText;
+        const previewNodes = [];
+        if (state.importPreview) {
+          const pv = state.importPreview;
+          const urlChanges = Array.isArray(pv.base_url_changes) ? pv.base_url_changes : [];
+          if (urlChanges.length) {
+            const chk = el("input", {
+              type: "checkbox",
+              ...(state.confirmImportBaseUrl ? { checked: "" } : {}),
+              onChange: (e) => {
+                state.confirmImportBaseUrl = e.target.checked;
+                renderSettings();
+              },
+            });
+            previewNodes.push(
+              el("div", { class: "bundle-warn-box" }, [
+                el("div", {
+                  text: L(
+                    `⚠ 安全提醒：检测到 ${urlChanges.length} 项渠道 base_url 变更（${urlChanges.map((x) => `${x.provider_id}→${x.new_base_url}`).join("；")}），请确认地址可信以防凭据外泄：`,
+                    `⚠ Security notice: ${urlChanges.length} provider base_url change(s) detected. Verify endpoints before importing:`
+                  ),
+                }),
+                el("label", { style: "display:flex;align-items:center;gap:6px;margin-top:5px;cursor:pointer;" }, [
+                  chk,
+                  el("span", { text: L("我已核实上述中转/接口地址可信，允许导入", "I verified these endpoints and approve import") }),
+                ]),
+              ])
+            );
+          }
+          previewNodes.push(
+            el("div", { class: "action-row", style: "margin-top:6px;" }, [
+              el("button", {
+                class: "glass-btn primary",
+                type: "button",
+                disabled: busy || (urlChanges.length > 0 && !state.confirmImportBaseUrl),
+                text: L("确认导入（自动快照备份）", "Confirm Import (Auto-Snapshot)"),
+                onClick: () => {
+                  try {
+                    const parsed = JSON.parse(state.importBundleText);
+                    triggerIdentityAction({
+                      action: "profile_import",
+                      bundle: parsed,
+                      confirm_base_url_changes: Boolean(state.confirmImportBaseUrl),
+                    });
+                  } catch (e) {
+                    state.identityBanner = { ok: false, text: L(`JSON 格式错误：${e.message}`, `Invalid JSON: ${e.message}`) };
+                    renderSettings();
+                  }
+                },
+              }),
+            ])
+          );
+        }
+        container.appendChild(
+          el("div", { class: "id-form-grid" }, [
+            el("div", { class: "id-form-full" }, [ta]),
+            el("div", { class: "id-form-full action-row" }, [
+              el("button", {
+                class: "glass-btn",
+                type: "button",
+                disabled: busy,
+                text: L("1. 安全预检", "1. Security Preview"),
+                onClick: () => {
+                  try {
+                    const parsed = JSON.parse(state.importBundleText);
+                    triggerIdentityAction({ action: "profile_preview_import", bundle: parsed });
+                  } catch (e) {
+                    state.identityBanner = { ok: false, text: L(`JSON 格式错误：${e.message}`, `Invalid JSON: ${e.message}`) };
+                    renderSettings();
+                  }
+                },
+              }),
+            ]),
+            ...(previewNodes.length ? [el("div", { class: "id-form-full" }, previewNodes)] : []),
+          ])
+        );
+      }
+
+      container.appendChild(
+        el(
+          "div",
+          { class: "evo-lesson-list" },
+          profiles.map((p) =>
+            el("div", { class: "evo-lesson-row" }, [
+              el("div", { class: "evo-lesson-body" }, [
+                el("div", { class: "evo-lesson-text" }, [
+                  el("span", { class: "prof-dot", style: `display:inline-block;margin-right:6px;background:${p.color || "var(--accent)"};` }),
+                  el("span", { text: p.name }),
+                  ...(p.is_active ? [el("span", { class: "habit-scope-badge", style: "margin-left:6px;", text: L("当前激活", "Active") })] : []),
+                ]),
+                el("div", {
+                  class: "evo-lesson-meta tabular",
+                  text: [
+                    p.role_preset,
+                    p.routing_policy || "balanced",
+                    p.monthly_budget_usd != null ? `$${p.monthly_budget_usd}/月` : L("无预算上限", "Unlimited budget"),
+                  ].join(" · "),
+                }),
+              ]),
+              el("div", { class: "evo-lesson-actions" }, [
+                ...(!p.is_active
+                  ? [
+                      el("button", {
+                        class: "glass-btn primary",
+                        type: "button",
+                        disabled: busy,
+                        text: L("切换", "Use"),
+                        onClick: () => triggerIdentityAction({ action: "profile_use", profile_id: p.id }),
+                      }),
+                    ]
+                  : []),
+                ...(!p.is_default
+                  ? [
+                      el("button", {
+                        class: "glass-btn",
+                        type: "button",
+                        disabled: busy,
+                        text: L("删除", "Delete"),
+                        onClick: () => triggerIdentityAction({ action: "profile_delete", profile_id: p.id }),
+                      }),
+                    ]
+                  : []),
+              ]),
+            ])
+          )
+        )
+      );
+
+      if (snaps.length) {
+        container.appendChild(el("div", { class: "gw-sub-head", text: L(`导入前自动快照 (${snaps.length}/5)`, `Pre-Import Snapshots (${snaps.length}/5)`) }));
+        container.appendChild(
+          el(
+            "div",
+            { class: "evo-lesson-list" },
+            snaps.slice(0, 3).map((s) =>
+              el("div", { class: "evo-lesson-row" }, [
+                el("div", { class: "evo-lesson-body" }, [
+                  el("div", { class: "vkey-prefix", text: s.snapshot_id }),
+                ]),
+                el("div", { class: "evo-lesson-actions" }, [
+                  el("button", {
+                    class: "glass-btn",
+                    type: "button",
+                    disabled: busy,
+                    text: L("回滚到此快照", "Rollback"),
+                    onClick: () => triggerIdentityAction({ action: "profile_rollback", snapshot_id: s.snapshot_id }),
+                  }),
+                ]),
+              ])
+            )
+          )
+        );
+      }
+    } else if (tab === "keys") {
+      container.appendChild(
+        el("div", { class: "action-row", style: "margin-top:6px;margin-bottom:8px;" }, [
+          el("button", {
+            class: "glass-btn primary",
+            type: "button",
+            disabled: busy,
+            text: state.keyFormOpen ? L("收起创建", "Cancel") : L("＋ 创建虚拟 API 密钥", "＋ Create Virtual Key"),
+            onClick: () => {
+              state.keyFormOpen = !state.keyFormOpen;
+              renderSettings();
+            },
+          }),
+        ])
+      );
+
+      if (state.keyRevealPlaintext) {
+        container.appendChild(
+          el("div", { class: "vkey-reveal-box" }, [
+            el("div", {
+              class: "evo-lesson-text",
+              text: L("🔑 一次性明文密钥（关闭后永久不可再查，请立即保存）：", "🔑 One-Time Secret Key (shown ONCE — copy now):"),
+            }),
+            el("div", { class: "vkey-code", text: state.keyRevealPlaintext }),
+            el("div", { class: "action-row" }, [
+              el("button", {
+                class: "glass-btn primary",
+                type: "button",
+                text: L("复制密钥", "Copy Key"),
+                onClick: async () => {
+                  try {
+                    if (navigator.clipboard && navigator.clipboard.writeText) {
+                      await navigator.clipboard.writeText(state.keyRevealPlaintext);
+                      state.identityBanner = { ok: true, text: L("已复制虚拟密钥至剪贴板。", "Copied virtual key to clipboard.") };
+                      renderSettings();
+                    }
+                  } catch {}
+                },
+              }),
+              el("button", {
+                class: "glass-btn",
+                type: "button",
+                text: L("我已保存，清除显示", "I Saved It — Hide"),
+                onClick: () => {
+                  state.keyRevealPlaintext = "";
+                  renderSettings();
+                },
+              }),
+            ]),
+          ])
+        );
+      }
+
+      if (state.keyFormOpen) {
+        container.appendChild(
+          el("div", { class: "id-form-grid" }, [
+            el("input", {
+              class: "id-input",
+              type: "text",
+              placeholder: L("密钥用途（如：Claude Code / 另一台电脑）", "Key name (e.g. Claude Code / Laptop)"),
+              value: state.keyDraftName,
+              onInput: (e) => { state.keyDraftName = e.target.value; },
+            }),
+            el("input", {
+              class: "id-input",
+              type: "text",
+              placeholder: L("成员/设备标签（可选）", "Member / Device tag (optional)"),
+              value: state.keyDraftMember,
+              onInput: (e) => { state.keyDraftMember = e.target.value; },
+            }),
+            el("input", {
+              class: "id-input",
+              type: "text",
+              placeholder: L("模型白名单逗号分隔（留空不限）", "Allowed models CSV (empty = all)"),
+              value: state.keyDraftModels,
+              onInput: (e) => { state.keyDraftModels = e.target.value; },
+            }),
+            el("input", {
+              class: "id-input",
+              type: "number",
+              min: "1",
+              placeholder: L("RPM 限流（默认 60）", "RPM limit (default 60)"),
+              value: state.keyDraftRpm,
+              onInput: (e) => { state.keyDraftRpm = e.target.value; },
+            }),
+            el("input", {
+              class: "id-input",
+              type: "number",
+              min: "0",
+              placeholder: L("月 Token 配额上限（留空不限）", "Monthly token cap (optional)"),
+              value: state.keyDraftQuotaTokens,
+              onInput: (e) => { state.keyDraftQuotaTokens = e.target.value; },
+            }),
+            el(
+              "select",
+              {
+                class: "id-input",
+                onChange: (e) => { state.keyDraftExpiresDays = e.target.value; },
+              },
+              [
+                ["7", L("7 天有效", "7 days")],
+                ["30", L("30 天有效（推荐）", "30 days (recommended)")],
+                ["90", L("90 天有效", "90 days")],
+                ["0", L("永不过期", "No expiry")],
+              ].map(([v, l]) => el("option", { value: v, text: l, ...(state.keyDraftExpiresDays === v ? { selected: "" } : {}) }))
+            ),
+            el("div", { class: "id-form-full action-row" }, [
+              el("button", {
+                class: "glass-btn primary",
+                type: "button",
+                disabled: busy,
+                text: L("签发虚拟密钥", "Mint Virtual Key"),
+                onClick: () =>
+                  triggerIdentityAction({
+                    action: "key_create",
+                    name: state.keyDraftName,
+                    member_label: state.keyDraftMember,
+                    allowed_models: state.keyDraftModels
+                      .split(",")
+                      .map((x) => x.trim())
+                      .filter(Boolean),
+                    rpm_limit: Number(state.keyDraftRpm || 60),
+                    quota_limit_tokens: state.keyDraftQuotaTokens !== "" ? Number(state.keyDraftQuotaTokens) : -1,
+                    expires_days: Number(state.keyDraftExpiresDays || 30),
+                  }),
+              }),
+            ]),
+          ])
+        );
+      }
+
+      if (!vkeys.length) {
+        container.appendChild(
+          el("div", {
+            class: "evo-sub",
+            text: L(
+              "单人本地免登模式 · 尚未签发虚拟密钥。如需将本机网关（127.0.0.1:17420）按模型白名单与配额分享给其他工具或队友，点击上方创建即可。",
+              "Single-user zero-login mode · No virtual keys minted yet. Create one above to share gateway access with scoped models & quotas."
+            ),
+          })
+        );
+      } else {
+        container.appendChild(
+          el(
+            "div",
+            { class: "evo-lesson-list" },
+            vkeys.map((k) => {
+              const st = String(k.status || "active");
+              const limT = Number(k.quota_limit_tokens);
+              const qStr = limT >= 0 ? `${fmtCompactTokens(k.used_tokens)} / ${fmtCompactTokens(limT)}` : `${fmtCompactTokens(k.used_tokens)} / ∞`;
+              const isConfirming = state.confirmRevokeKeyId === k.id;
+              return el("div", { class: "evo-lesson-row" }, [
+                el("div", { class: "evo-lesson-body" }, [
+                  el("div", { class: "evo-lesson-text" }, [
+                    el("span", { text: k.member_label ? `${k.member_label} · ${k.name}` : k.name }),
+                    el("span", {
+                      class: `vkey-status ${st}`,
+                      style: "margin-left:6px;",
+                      text: st === "active" ? L("有效", "Active") : st === "revoked" ? L("已吊销", "Revoked") : L("已过期", "Expired"),
+                    }),
+                  ]),
+                  el("div", { class: "evo-lesson-meta tabular" }, [
+                    el("span", { class: "vkey-prefix", text: `${k.prefix}…` }),
+                    el("span", { text: ` · RPM ${k.rpm_limit} · Token ${qStr}` }),
+                  ]),
+                ]),
+                el("div", { class: "evo-lesson-actions" }, [
+                  ...(st === "active"
+                    ? isConfirming
+                      ? [
+                          el("button", {
+                            class: "glass-btn",
+                            type: "button",
+                            text: L("取消", "Cancel"),
+                            onClick: () => {
+                              state.confirmRevokeKeyId = "";
+                              renderSettings();
+                            },
+                          }),
+                          el("button", {
+                            class: "glass-btn danger",
+                            type: "button",
+                            disabled: busy,
+                            text: L("确认吊销", "Confirm"),
+                            onClick: () => triggerIdentityAction({ action: "key_revoke", key_id: k.id }),
+                          }),
+                        ]
+                      : [
+                          el("button", {
+                            class: "glass-btn",
+                            type: "button",
+                            disabled: busy,
+                            text: L("吊销", "Revoke"),
+                            onClick: () => {
+                              state.confirmRevokeKeyId = k.id;
+                              renderSettings();
+                            },
+                          }),
+                        ]
+                    : []),
+                ]),
+              ]);
+            })
+          )
+        );
+      }
+    } else {
+      const chainOk = ident.audit_chain_valid !== false;
+      container.appendChild(
+        el("div", { class: "action-row", style: "margin-top:6px;margin-bottom:8px;" }, [
+          el("span", {
+            class: `audit-chain-pill${chainOk ? "" : " broken"}`,
+            text: chainOk
+              ? L(`✓ SHA-256 防篡改审计链完整（共 ${audits.length} 条）`, `✓ SHA-256 Audit Chain Intact (${audits.length})`)
+              : L("! 审计链校验异常", "! Audit Chain Integrity Error"),
+          }),
+        ])
+      );
+      if (!audits.length) {
+        container.appendChild(el("div", { class: "evo-sub", text: L("暂无审计记录。", "No audit logs yet.") }));
+      } else {
+        container.appendChild(
+          el(
+            "div",
+            { class: "evo-lesson-list" },
+            audits.slice(0, 12).map((a) =>
+              el("div", { class: "evo-lesson-row" }, [
+                el("div", { class: "evo-lesson-body" }, [
+                  el("div", { class: "evo-lesson-text", text: `${a.action} · ${a.target_type}:${a.target_id}` }),
+                  el("div", {
+                    class: "evo-lesson-meta tabular",
+                    text: `${a.actor} · ${fmtRelTime(a.ts)} · #${a.entry_hash}`,
+                  }),
+                ]),
+              ])
+            )
+          )
+        );
+      }
     }
   }
 

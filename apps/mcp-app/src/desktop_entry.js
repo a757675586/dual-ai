@@ -97,6 +97,12 @@ const ui = mountDualAIGlassUI({
   async getMemoryStats() {
     return invoke("get_memory_stats");
   },
+  async getIdentitySummary() {
+    return invoke("get_identity_summary");
+  },
+  async identityAction(payload) {
+    return invoke("identity_action", { payload: payload || {} });
+  },
   async memoryAction(payload) {
     return invoke("memory_action", {
       action: String((payload && payload.action) || ""),

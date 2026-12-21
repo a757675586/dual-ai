@@ -426,6 +426,13 @@ def _make_handler(broker: HudBroker, html_template: str):
                 self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "evolution": get_evolution_stats()}))
                 return
 
+            if path == "/api/identity/summary":
+                from dual_ai.identity_store import get_identity_summary
+                from dual_ai.profile_bundle import list_profile_snapshots
+
+                self._send_json(HTTPStatus.OK, redact_obj({**get_identity_summary(), "snapshots": list_profile_snapshots()}))
+                return
+
             if path == "/events":
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -698,6 +705,77 @@ def _make_handler(broker: HudBroker, html_template: str):
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unknown memory action: {act}"})
                         return
                     self._send_json(HTTPStatus.OK, redact_obj({**res, "evolution": get_evolution_stats()}))
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/identity/action":
+                try:
+                    from dual_ai.identity_store import (
+                        create_profile,
+                        create_virtual_key,
+                        delete_profile,
+                        get_identity_summary,
+                        revoke_virtual_key,
+                        set_active_profile,
+                    )
+                    from dual_ai.profile_bundle import (
+                        export_profile_bundle,
+                        import_profile_bundle,
+                        list_profile_snapshots,
+                        preview_profile_bundle,
+                        rollback_profile_snapshot,
+                    )
+
+                    act = str(body.get("action") or "").strip().lower()
+                    plaintext_key: str | None = None
+                    if act == "profile_create":
+                        res = create_profile(
+                            name=str(body.get("name") or ""),
+                            role_preset=str(body.get("role_preset") or "personal"),
+                            color=str(body.get("color") or "#0A84FF"),
+                            routing_policy=str(body.get("routing_policy") or "balanced"),
+                            default_effort=str(body.get("default_effort") or ""),
+                            persona_hint=str(body.get("persona_hint") or ""),
+                            monthly_budget_usd=body.get("monthly_budget_usd"),
+                            monthly_token_limit=int(body.get("monthly_token_limit") or -1),
+                        )
+                    elif act == "profile_use":
+                        res = set_active_profile(str(body.get("profile_id") or ""))
+                    elif act == "profile_delete":
+                        res = delete_profile(str(body.get("profile_id") or ""))
+                    elif act == "profile_export":
+                        res = export_profile_bundle()
+                    elif act == "profile_preview_import":
+                        res = preview_profile_bundle(body.get("bundle") or {})
+                    elif act == "profile_import":
+                        res = import_profile_bundle(
+                            body.get("bundle") or {},
+                            confirm_base_url_changes=bool(body.get("confirm_base_url_changes", False)),
+                        )
+                    elif act == "profile_rollback":
+                        res = rollback_profile_snapshot(str(body.get("snapshot_id") or ""))
+                    elif act == "key_create":
+                        res = create_virtual_key(
+                            name=str(body.get("name") or ""),
+                            member_label=str(body.get("member_label") or ""),
+                            profile_id=str(body.get("profile_id") or "") or None,
+                            allowed_models=body.get("allowed_models") or [],
+                            rpm_limit=int(body.get("rpm_limit") or 60),
+                            quota_limit_tokens=int(body.get("quota_limit_tokens") if body.get("quota_limit_tokens") is not None else -1),
+                            quota_limit_usd=body.get("quota_limit_usd"),
+                            expires_days=int(body.get("expires_days") if body.get("expires_days") is not None else 30),
+                        )
+                        plaintext_key = res.pop("plaintext_key", None)
+                    elif act == "key_revoke":
+                        res = revoke_virtual_key(str(body.get("key_id") or ""))
+                    else:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unknown identity action: {act}"})
+                        return
+                    out = redact_obj({**res, "identity": get_identity_summary(), "snapshots": list_profile_snapshots()})
+                    if plaintext_key:
+                        out["plaintext_key"] = plaintext_key
+                    self._send_json(HTTPStatus.OK, out)
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return

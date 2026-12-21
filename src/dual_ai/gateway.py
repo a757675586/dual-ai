@@ -1566,24 +1566,62 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 pass
 
-        def _check_auth(self, cfg: dict[str, Any], query: dict[str, list[str]]) -> bool:
-            gw_cfg = cfg.get("gateway") or default_gateway_config()
-            if not bool(gw_cfg.get("require_auth", False)):
-                return True
-            expected = get_gateway_auth_token()
-            if not expected:
-                return False  # Fail closed when require_auth is enabled but no token is stored!
+        def _extract_provided_key(self, query: dict[str, list[str]]) -> str:
             auth = str(self.headers.get("Authorization") or "").strip()
-            provided = ""
             if auth.lower().startswith("bearer "):
-                provided = auth[7:].strip()
-            elif self.headers.get("x-api-key"):
-                provided = str(self.headers.get("x-api-key") or "").strip()
-            elif self.headers.get("x-goog-api-key"):
-                provided = str(self.headers.get("x-goog-api-key") or "").strip()
-            elif query.get("key"):
-                provided = str(query["key"][0] or "").strip()
-            return bool(provided) and hmac.compare_digest(provided, expected)
+                return auth[7:].strip()
+            if self.headers.get("x-api-key"):
+                return str(self.headers.get("x-api-key") or "").strip()
+            if self.headers.get("x-goog-api-key"):
+                return str(self.headers.get("x-goog-api-key") or "").strip()
+            if query.get("key"):
+                return str(query["key"][0] or "").strip()
+            return ""
+
+        def _has_forwarding_headers(self) -> bool:
+            return bool(
+                self.headers.get("X-Forwarded-For")
+                or self.headers.get("Forwarded")
+                or self.headers.get("X-Real-IP")
+            )
+
+        def _resolve_principal(self, cfg: dict[str, Any], query: dict[str, list[str]]) -> dict[str, Any] | None:
+            """Authenticate caller as either a verified Virtual API Key (`sk-dai-...`) or `local_owner`.
+
+            Security invariants:
+            - If a `sk-dai-` key is provided, it MUST verify cleanly (never silently downgrade invalid/revoked keys).
+            - Loopback zero-key bypass is REVOKED if reverse-proxy forwarding headers are present.
+            - When `require_auth=True`, either a valid master gateway token or a valid Virtual Key is mandatory.
+            """
+            from dual_ai.identity_store import DEFAULT_OWNER_ID, VIRTUAL_KEY_PREFIX, get_active_profile, verify_virtual_key
+
+            gw_cfg = cfg.get("gateway") or default_gateway_config()
+            require_auth = bool(gw_cfg.get("require_auth", False))
+            provided = self._extract_provided_key(query)
+
+            if provided.startswith(VIRTUAL_KEY_PREFIX):
+                vkey = verify_virtual_key(provided)
+                if not vkey:
+                    return None
+                return {"kind": "virtual_key", "key": vkey, "profile_id": vkey["profile_id"]}
+
+            expected_master = get_gateway_auth_token()
+            if provided and expected_master and hmac.compare_digest(provided, expected_master):
+                prof = get_active_profile()
+                return {"kind": "local_owner", "owner_id": DEFAULT_OWNER_ID, "profile_id": prof["id"]}
+
+            if require_auth:
+                return None
+
+            # Reverse-proxy bypass defense: never grant zero-key loopback owner if proxied!
+            if self._has_forwarding_headers():
+                return None
+
+            prof = get_active_profile()
+            return {"kind": "local_owner", "owner_id": DEFAULT_OWNER_ID, "profile_id": prof["id"]}
+
+        def _check_auth(self, cfg: dict[str, Any], query: dict[str, list[str]]) -> bool:
+            return self._resolve_principal(cfg, query) is not None
 
         def _read_json_body(self) -> dict[str, Any]:
             if self.headers.get("Transfer-Encoding"):
@@ -1708,8 +1746,36 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 return
 
             cfg = load_config()
-            if not self._check_auth(cfg, query):
-                self._send_json(401, _format_error_envelope("openai", 401, "未授权：请提供正确的 Dual AI 本地网关访问令牌。"))
+            principal = self._resolve_principal(cfg, query)
+            if principal is None:
+                self._send_json(401, _format_error_envelope("openai", 401, "未授权：请提供正确的 Dual AI 网关访问令牌或有效虚拟密钥。"))
+                return
+
+            if path == "/v1/dai/me":
+                if principal["kind"] == "virtual_key":
+                    vk = principal["key"]
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "principal": "virtual_key",
+                            "prefix": vk["prefix"],
+                            "name": vk["name"],
+                            "member_label": vk["member_label"],
+                            "profile_id": vk["profile_id"],
+                            "allowed_models": vk["allowed_models"],
+                            "rpm_limit": vk["rpm_limit"],
+                            "quota_limit_tokens": vk["quota_limit_tokens"],
+                            "used_tokens": vk["used_tokens"],
+                            "reserved_tokens": vk["reserved_tokens"],
+                            "period_ym": vk["period_ym"],
+                            "status": vk["status"],
+                        },
+                    )
+                else:
+                    from dual_ai.identity_store import get_whoami_safe
+
+                    self._send_json(200, {"principal": "local_owner", **get_whoami_safe()})
                 return
 
             if path in ("/v1/models", "/models"):
@@ -1782,8 +1848,9 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 self._send_json(404, _format_error_envelope("openai", 404, f"未知网关接口：{path}"))
                 return
 
-            if not self._check_auth(cfg, query):
-                self._send_json(401, _format_error_envelope(protocol, 401, "未授权：本地代理网关令牌校验失败。"))
+            principal = self._resolve_principal(cfg, query)
+            if principal is None:
+                self._send_json(401, _format_error_envelope(protocol, 401, "未授权：本地代理网关令牌或虚拟密钥校验失败。"))
                 return
 
             try:
@@ -1796,20 +1863,63 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 requested_model = str(body.get("model") or "").strip()
                 stream = bool(body.get("stream", False))
 
+            reservation_id = ""
+            if principal["kind"] == "virtual_key":
+                from dual_ai.identity_store import check_rpm_limit, reserve_key_quota, settle_key_quota
+
+                vk = principal["key"]
+                allowed_models = vk.get("allowed_models") or []
+                if allowed_models and requested_model and requested_model not in allowed_models:
+                    self._send_json(
+                        403,
+                        _format_error_envelope(
+                            protocol,
+                            403,
+                            f"虚拟密钥 {vk['prefix']} 未获授权访问模型：{requested_model}",
+                        ),
+                    )
+                    return
+                rpm_ok, retry_after = check_rpm_limit(vk["id"], int(vk.get("rpm_limit") or 60))
+                if not rpm_ok:
+                    self._send_json(
+                        429,
+                        _format_error_envelope(
+                            protocol,
+                            429,
+                            f"虚拟密钥请求频率超限（RPM={vk.get('rpm_limit')}），请 {retry_after}s 后重试。",
+                        ),
+                    )
+                    return
+                est_req_tok = max(256, len(json.dumps(body, ensure_ascii=False)) // 4 + 512)
+                qres = reserve_key_quota(vk["id"], est_tokens=est_req_tok)
+                if not qres.get("ok"):
+                    code = int(qres.get("code") or 429)
+                    self._send_json(code, _format_error_envelope(protocol, code, str(qres.get("error") or "配额不足。")))
+                    return
+                reservation_id = str(qres.get("reservation_id") or "")
+
             inbound_hdrs: dict[str, str] = {}
             if self.headers.get("anthropic-beta"):
                 inbound_hdrs["anthropic-beta"] = str(self.headers.get("anthropic-beta") or "").strip()
 
-            self._handle_proxy_request(
-                cfg=cfg,
-                protocol=protocol,
-                endpoint=endpoint,
-                requested_model=requested_model,
-                body=body,
-                stream=stream,
-                alt_sse=alt_sse,
-                inbound_headers=inbound_hdrs,
-            )
+            usage_tracker = {"tokens": 0}
+            try:
+                self._handle_proxy_request(
+                    cfg=cfg,
+                    protocol=protocol,
+                    endpoint=endpoint,
+                    requested_model=requested_model,
+                    body=body,
+                    stream=stream,
+                    alt_sse=alt_sse,
+                    inbound_headers=inbound_hdrs,
+                    usage_tracker=usage_tracker,
+                )
+            finally:
+                if reservation_id:
+                    from dual_ai.identity_store import settle_key_quota
+
+                    settle_key_quota(reservation_id, actual_tokens=int(usage_tracker.get("tokens") or 0))
 
         def _detect_client_label(self, protocol: str) -> str:
             ua = str(self.headers.get("User-Agent") or "").lower()
@@ -1840,7 +1950,12 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
             stream: bool,
             alt_sse: bool = False,
             inbound_headers: dict[str, str] | None = None,
+            usage_tracker: dict[str, int] | None = None,
         ) -> None:
+            def _record_and_track(provider_id: str, model: str, usage: TokenUsage, *, effort: str = "", tier: str = "") -> None:
+                record_usage(provider_id=provider_id, model=model, usage=usage, source="gateway", effort=effort, tier=tier)
+                if usage_tracker is not None:
+                    usage_tracker["tokens"] = int(usage_tracker.get("tokens") or 0) + int(usage.total_tokens or 0)
             gw._inc_requests()
             gw_cfg = cfg.get("gateway") or default_gateway_config()
             rt_cfg = cfg.get("routing") or default_routing_config()
@@ -2020,11 +2135,10 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 source="cli_est",
                             )
                         if cli_usage and not cli_usage.is_empty():
-                            record_usage(
-                                provider_id=cand.provider.id,
-                                model=used_model,
-                                usage=cli_usage,
-                                source="gateway",
+                            _record_and_track(
+                                cand.provider.id,
+                                used_model,
+                                cli_usage,
                                 effort=str(effective_effort or cand.effort or ""),
                                 tier=str(cand.tier or ""),
                             )
@@ -2238,11 +2352,10 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             else:
                                 stream_usage = None
                             if stream_usage and not stream_usage.is_empty():
-                                record_usage(
-                                    provider_id=cand.provider.id,
-                                    model=cand.model,
-                                    usage=stream_usage,
-                                    source="gateway",
+                                _record_and_track(
+                                    cand.provider.id,
+                                    cand.model,
+                                    stream_usage,
                                     effort=str(applied_effort or cand.effort or ""),
                                     tier=str(cand.tier or ""),
                                 )
@@ -2307,11 +2420,10 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             if http_usage is None and (raw_up or est_in_tokens > 0):
                                 http_usage = TokenUsage(input_tokens=est_in_tokens, output_tokens=max(1, len(raw_up) // 6), estimated=True, source=f"{up_proto}_est")
                             if http_usage and not http_usage.is_empty():
-                                record_usage(
-                                    provider_id=cand.provider.id,
-                                    model=cand.model,
-                                    usage=http_usage,
-                                    source="gateway",
+                                _record_and_track(
+                                    cand.provider.id,
+                                    cand.model,
+                                    http_usage,
                                     effort=str(applied_effort or cand.effort or ""),
                                     tier=str(cand.tier or ""),
                                 )
@@ -2330,11 +2442,10 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 est_out_tok = max(1, len(reply_text) // 4) if reply_text else max(1, len(raw_up) // 6)
                                 http_usage = TokenUsage(input_tokens=est_in_tokens, output_tokens=est_out_tok, estimated=True, source=f"{up_proto}_est")
                             if http_usage and not http_usage.is_empty():
-                                record_usage(
-                                    provider_id=cand.provider.id,
-                                    model=cand.model,
-                                    usage=http_usage,
-                                    source="gateway",
+                                _record_and_track(
+                                    cand.provider.id,
+                                    cand.model,
+                                    http_usage,
                                     effort=str(applied_effort or cand.effort or ""),
                                     tier=str(cand.tier or ""),
                                 )
@@ -2415,11 +2526,10 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         if sse_tap is not None:
                             partial_usage = sse_tap.finalize(fallback_input_tokens=est_in_tokens)
                             if partial_usage and not partial_usage.is_empty():
-                                record_usage(
-                                    provider_id=cand.provider.id,
-                                    model=cand.model,
-                                    usage=partial_usage,
-                                    source="gateway",
+                                _record_and_track(
+                                    cand.provider.id,
+                                    cand.model,
+                                    partial_usage,
                                     effort=str(applied_effort or cand.effort or ""),
                                     tier=str(cand.tier or ""),
                                 )

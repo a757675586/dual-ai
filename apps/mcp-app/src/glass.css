@@ -3731,6 +3731,226 @@ select:focus-visible {
   vertical-align: middle;
 }
 
+/* ---- v1.5.0 Topbar Profile Switcher & Users/Virtual Keys Card ---- */
+.prof-pill-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.prof-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--glass-subtle);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.prof-pill-btn:hover {
+  border-color: var(--accent-border);
+  background: var(--glass-node);
+}
+
+.prof-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--accent);
+}
+
+.prof-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 190px;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--glass-card);
+  border: 1px solid var(--border-hi);
+  box-shadow: var(--shadow-card);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.prof-popover.hidden {
+  display: none;
+}
+
+.prof-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  text-align: left;
+}
+
+.prof-pop-row:hover {
+  background: var(--glass-subtle);
+}
+
+.prof-pop-row.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.prof-pop-div {
+  height: 1px;
+  background: var(--border);
+  margin: 3px 4px;
+}
+
+.id-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px;
+  margin-top: 8px;
+  border-radius: 12px;
+  background: var(--glass-node);
+  border: 1px solid var(--border);
+}
+
+.id-form-full {
+  grid-column: 1 / -1;
+}
+
+.id-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--glass-subtle);
+  color: var(--ink);
+  font-size: 12px;
+  outline: none;
+}
+
+.id-input:focus {
+  border-color: var(--accent-border);
+}
+
+.id-textarea {
+  width: 100%;
+  min-height: 76px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--glass-subtle);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  resize: vertical;
+  outline: none;
+}
+
+.vkey-reveal-box {
+  padding: 10px 12px;
+  margin-top: 8px;
+  border-radius: 12px;
+  background: var(--glass-node);
+  border: 1px solid var(--accent-border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.vkey-code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--ink);
+  word-break: break-all;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--glass-subtle);
+  border: 1px solid var(--border);
+}
+
+.vkey-prefix {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--ink-2);
+}
+
+.vkey-status {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  border: 1px solid var(--border);
+}
+
+.vkey-status.active {
+  color: var(--green);
+  background: var(--green-soft);
+  border-color: rgba(34, 180, 85, 0.25);
+}
+
+.vkey-status.revoked,
+.vkey-status.expired {
+  color: var(--ink-3);
+  background: var(--glass-subtle);
+}
+
+.audit-chain-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--green);
+  background: var(--green-soft);
+  border: 1px solid rgba(34, 180, 85, 0.25);
+}
+
+.audit-chain-pill.broken {
+  color: var(--red);
+  background: var(--red-soft);
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+.bundle-warn-box {
+  padding: 8px 10px;
+  margin-top: 6px;
+  border-radius: 10px;
+  background: var(--amber-soft);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--ink);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
 /* Keyframes (Compositor-Friendly Only) */
 @keyframes dotRipple {
   0% {

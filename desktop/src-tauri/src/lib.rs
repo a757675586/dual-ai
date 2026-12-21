@@ -1344,6 +1344,132 @@ async fn memory_action(
 }
 
 #[tauri::command]
+async fn get_identity_summary() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["profile", "summary"], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn identity_action(payload: Value) -> Result<Value, String> {
+    let act = payload
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut owned: Vec<String> = Vec::new();
+        let mut stdin_str: Option<String> = None;
+        match act.as_str() {
+            "profile_create" => {
+                owned.extend(["profile".into(), "create".into()]);
+                if let Some(n) = payload.get("name").and_then(|v| v.as_str()) {
+                    owned.extend(["--name".into(), n.to_string()]);
+                }
+                if let Some(r) = payload.get("role_preset").and_then(|v| v.as_str()) {
+                    owned.extend(["--role".into(), r.to_string()]);
+                }
+                if let Some(c) = payload.get("color").and_then(|v| v.as_str()) {
+                    owned.extend(["--color".into(), c.to_string()]);
+                }
+                if let Some(p) = payload.get("routing_policy").and_then(|v| v.as_str()) {
+                    owned.extend(["--policy".into(), p.to_string()]);
+                }
+                if let Some(e) = payload.get("default_effort").and_then(|v| v.as_str()) {
+                    if !e.is_empty() {
+                        owned.extend(["--effort".into(), e.to_string()]);
+                    }
+                }
+                if let Some(h) = payload.get("persona_hint").and_then(|v| v.as_str()) {
+                    if !h.is_empty() {
+                        owned.extend(["--hint".into(), h.to_string()]);
+                    }
+                }
+                if let Some(b) = payload.get("monthly_budget_usd").and_then(|v| v.as_f64()) {
+                    owned.extend(["--budget-usd".into(), b.to_string()]);
+                }
+            }
+            "profile_use" => {
+                let pid = payload.get("profile_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                owned.extend(["profile".into(), "use".into(), pid]);
+            }
+            "profile_delete" => {
+                let pid = payload.get("profile_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                owned.extend(["profile".into(), "delete".into(), pid]);
+            }
+            "profile_export" => {
+                owned.extend(["profile".into(), "export".into()]);
+            }
+            "profile_preview_import" | "profile_import" => {
+                let sub = if act == "profile_preview_import" { "preview-import" } else { "import" };
+                owned.extend(["profile".into(), sub.into()]);
+                if act == "profile_import"
+                    && payload
+                        .get("confirm_base_url_changes")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                {
+                    owned.push("--confirm-base-url".into());
+                }
+                if let Some(b) = payload.get("bundle") {
+                    stdin_str = Some(b.to_string());
+                }
+            }
+            "profile_rollback" => {
+                let sid = payload.get("snapshot_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                owned.extend(["profile".into(), "rollback".into(), sid]);
+            }
+            "key_create" => {
+                owned.extend(["key".into(), "create".into()]);
+                if let Some(n) = payload.get("name").and_then(|v| v.as_str()) {
+                    owned.extend(["--name".into(), n.to_string()]);
+                }
+                if let Some(m) = payload.get("member_label").and_then(|v| v.as_str()) {
+                    if !m.is_empty() {
+                        owned.extend(["--member".into(), m.to_string()]);
+                    }
+                }
+                if let Some(pid) = payload.get("profile_id").and_then(|v| v.as_str()) {
+                    if !pid.is_empty() {
+                        owned.extend(["--profile".into(), pid.to_string()]);
+                    }
+                }
+                if let Some(arr) = payload.get("allowed_models").and_then(|v| v.as_array()) {
+                    let joined: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+                    if !joined.is_empty() {
+                        owned.extend(["--models".into(), joined.join(",")]);
+                    }
+                }
+                if let Some(rpm) = payload.get("rpm_limit").and_then(|v| v.as_i64()) {
+                    owned.extend(["--rpm".into(), rpm.to_string()]);
+                }
+                if let Some(qt) = payload.get("quota_limit_tokens").and_then(|v| v.as_i64()) {
+                    owned.extend(["--quota-tokens".into(), qt.to_string()]);
+                }
+                if let Some(qu) = payload.get("quota_limit_usd").and_then(|v| v.as_f64()) {
+                    owned.extend(["--quota-usd".into(), qu.to_string()]);
+                }
+                if let Some(ed) = payload.get("expires_days").and_then(|v| v.as_i64()) {
+                    owned.extend(["--expires-days".into(), ed.to_string()]);
+                }
+            }
+            "key_revoke" => {
+                let kid = payload.get("key_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                owned.extend(["key".into(), "revoke".into(), kid]);
+            }
+            _ => return Err(format!("Unsupported identity action: {act}")),
+        }
+        let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+        run_dual_ai_cli_json(&refs, stdin_str.as_deref(), false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn get_antigravity_status() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         run_dual_ai_cli_json(&["antigravity", "status"], None, false)
@@ -1835,6 +1961,8 @@ pub fn run() {
             import_antigravity_history,
             get_memory_stats,
             memory_action,
+            get_identity_summary,
+            identity_action,
             open_downloaded_installer,
             reveal_in_folder,
             open_release_url,

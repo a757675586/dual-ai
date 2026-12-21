@@ -37,7 +37,7 @@ from dual_ai.usage_store import get_usage_summary, reset_usage
 
 KNOWN_ALIASES = (*sorted(ALIAS_FAMILY.keys()), "codex")
 WORKFLOW_MODES = ("auto", "status", "debate", "swarm", *ROUTES.keys())
-MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models", "usage", "codex", "antigravity", "goal", "memory")
+MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models", "usage", "codex", "antigravity", "goal", "memory", "profile", "key")
 
 
 def _ensure_utf8_stdio() -> None:
@@ -734,6 +734,187 @@ def _handle_memory(argv: list[str]) -> int:
         return 1
 
 
+def _handle_profile(argv: list[str]) -> int:
+    try:
+        from dual_ai.identity_store import (
+            create_profile,
+            delete_profile,
+            get_active_profile,
+            get_identity_summary,
+            list_profiles,
+            set_active_profile,
+        )
+        from dual_ai.profile_bundle import (
+            export_profile_bundle,
+            import_profile_bundle,
+            list_profile_snapshots,
+            preview_profile_bundle,
+            rollback_profile_snapshot,
+        )
+
+        parser = argparse.ArgumentParser(
+            prog="dual-ai profile",
+            description="管理本地用户档案与安全脱敏跨设备配置包（零第三方加密，绝不导出明文密钥）。",
+        )
+        parser.add_argument(
+            "action",
+            nargs="?",
+            default="summary",
+            choices=("summary", "list", "active", "create", "use", "delete", "export", "preview-import", "import", "snapshots", "rollback"),
+        )
+        parser.add_argument("target", nargs="?", default="", help="profile_id / 文件路径 / snapshot_id")
+        parser.add_argument("--name", default="")
+        parser.add_argument("--role", default="personal", choices=("personal", "work", "embedded", "research", "custom"))
+        parser.add_argument("--color", default="#0A84FF")
+        parser.add_argument("--policy", default="balanced", choices=("eco", "balanced", "quality"))
+        parser.add_argument("--effort", default="")
+        parser.add_argument("--hint", default="")
+        parser.add_argument("--budget-usd", type=float, default=None)
+        parser.add_argument("--token-limit", type=int, default=-1)
+        parser.add_argument("--confirm-base-url", action="store_true", help="显式确认导入包中的渠道 base_url 变更")
+        parser.add_argument("--bundle-json", default="", help="内联 JSON 字符串（供桌面端调用）")
+        opts = parser.parse_args(argv)
+
+        if opts.action == "summary":
+            _print_json(redact_obj({**get_identity_summary(), "snapshots": list_profile_snapshots()}))
+            return 0
+        if opts.action == "list":
+            _print_json(redact_obj({"ok": True, "profiles": list_profiles()}))
+            return 0
+        if opts.action == "active":
+            _print_json(redact_obj({"ok": True, "profile": get_active_profile()}))
+            return 0
+        if opts.action == "snapshots":
+            _print_json(redact_obj({"ok": True, "snapshots": list_profile_snapshots()}))
+            return 0
+        if opts.action == "export":
+            res = export_profile_bundle()
+            if opts.target:
+                out_p = Path(opts.target).expanduser().resolve()
+                out_p.write_text(json.dumps(res["bundle"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                _print_json(redact_obj({"ok": True, "written_path": str(out_p), "bundle": res["bundle"]}))
+            else:
+                _print_json(redact_obj(res))
+            return 0
+
+        if os.environ.get("DUAL_AI_WORKER") or os.environ.get("DUAL_AI_HOST_EXEC"):
+            _print_json({"ok": False, "error": "安全隔离：禁止在协作者或 HOST_EXEC 子进程中修改用户档案或导入配置包。"})
+            return 1
+
+        if opts.action == "create":
+            res = create_profile(
+                name=opts.name or opts.target,
+                role_preset=opts.role,
+                color=opts.color,
+                routing_policy=opts.policy,
+                default_effort=opts.effort,
+                persona_hint=opts.hint,
+                monthly_budget_usd=opts.budget_usd,
+                monthly_token_limit=opts.token_limit,
+            )
+            _print_json(redact_obj({**res, "identity": get_identity_summary(), "snapshots": list_profile_snapshots()}))
+            return 0 if res.get("ok") else 1
+        if opts.action == "use":
+            res = set_active_profile(opts.target)
+            _print_json(redact_obj({**res, "identity": get_identity_summary()}))
+            return 0 if res.get("ok") else 1
+        if opts.action == "delete":
+            res = delete_profile(opts.target)
+            _print_json(redact_obj({**res, "identity": get_identity_summary()}))
+            return 0 if res.get("ok") else 1
+        if opts.action in ("preview-import", "import"):
+            raw_json = opts.bundle_json.strip()
+            if not raw_json and opts.target:
+                raw_json = Path(opts.target).expanduser().read_text(encoding="utf-8")
+            elif not raw_json and not sys.stdin.isatty():
+                raw_json = sys.stdin.read().strip()
+            if not raw_json:
+                _print_json({"ok": False, "error": "请提供配置包 JSON 文件路径或 --bundle-json。"})
+                return 2
+            parsed = json.loads(raw_json)
+            if opts.action == "preview-import":
+                _print_json(redact_obj(preview_profile_bundle(parsed)))
+                return 0
+            res = import_profile_bundle(parsed, confirm_base_url_changes=bool(opts.confirm_base_url))
+            _print_json(redact_obj({**res, "identity": get_identity_summary(), "snapshots": list_profile_snapshots()}))
+            return 0 if res.get("ok") else 1
+        if opts.action == "rollback":
+            res = rollback_profile_snapshot(opts.target)
+            _print_json(redact_obj({**res, "identity": get_identity_summary(), "snapshots": list_profile_snapshots()}))
+            return 0 if res.get("ok") else 1
+        return 1
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+
+
+def _handle_key(argv: list[str]) -> int:
+    try:
+        from dual_ai.identity_store import (
+            create_virtual_key,
+            get_identity_summary,
+            list_audit_logs,
+            list_virtual_keys,
+            revoke_virtual_key,
+            verify_audit_chain,
+        )
+
+        parser = argparse.ArgumentParser(
+            prog="dual-ai key",
+            description="管理本地三协议网关虚拟 API 密钥（HMAC-SHA256 哈希存储、配额与 RPM 限流、审计链）。",
+        )
+        parser.add_argument("action", nargs="?", default="list", choices=("list", "create", "revoke", "audit"))
+        parser.add_argument("target", nargs="?", default="", help="密钥名称或 key_id/prefix")
+        parser.add_argument("--name", default="")
+        parser.add_argument("--member", default="", help="成员/设备标签（如 Alice / MacBook）")
+        parser.add_argument("--profile", default="", help="绑定的 profile_id")
+        parser.add_argument("--models", default="", help="允许的模型白名单（逗号分隔，空表示不限）")
+        parser.add_argument("--rpm", type=int, default=60)
+        parser.add_argument("--quota-tokens", type=int, default=-1)
+        parser.add_argument("--quota-usd", type=float, default=None)
+        parser.add_argument("--expires-days", type=int, default=30)
+        opts = parser.parse_args(argv)
+
+        if opts.action == "list":
+            _print_json(redact_obj({"ok": True, "virtual_keys": list_virtual_keys()}))
+            return 0
+        if opts.action == "audit":
+            _print_json(redact_obj({"ok": True, "audit_logs": list_audit_logs(limit=50), "chain": verify_audit_chain()}))
+            return 0
+
+        if os.environ.get("DUAL_AI_WORKER") or os.environ.get("DUAL_AI_HOST_EXEC"):
+            _print_json({"ok": False, "error": "安全隔离：禁止在协作者或 HOST_EXEC 子进程中创建或吊销虚拟密钥。"})
+            return 1
+
+        if opts.action == "create":
+            allow_list = [m.strip() for m in (opts.models or "").split(",") if m.strip()]
+            res = create_virtual_key(
+                name=opts.name or opts.target,
+                member_label=opts.member,
+                profile_id=opts.profile or None,
+                allowed_models=allow_list,
+                rpm_limit=opts.rpm,
+                quota_limit_tokens=opts.quota_tokens,
+                quota_limit_usd=opts.quota_usd,
+                expires_days=opts.expires_days,
+            )
+            # Note: plaintext_key MUST be returned once on creation (never redacted away here!)
+            plaintext = res.pop("plaintext_key", None)
+            out = redact_obj({**res, "identity": get_identity_summary()})
+            if plaintext:
+                out["plaintext_key"] = plaintext
+            _print_json(out)
+            return 0 if res.get("ok") else 1
+        if opts.action == "revoke":
+            res = revoke_virtual_key(opts.target)
+            _print_json(redact_obj({**res, "identity": get_identity_summary()}))
+            return 0 if res.get("ok") else 1
+        return 1
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+
+
 def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
     _ensure_utf8_stdio()
     if os.environ.get("DUAL_AI_WORKER"):
@@ -795,6 +976,10 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             sys.exit(_handle_goal(rest, default_leader=default_leader))
         if sub == "memory":
             sys.exit(_handle_memory(rest))
+        if sub == "profile":
+            sys.exit(_handle_profile(rest))
+        if sub == "key":
+            sys.exit(_handle_key(rest))
         if sub == "mcp":
             from dual_ai.mcp_server import serve_mcp_stdio
 
