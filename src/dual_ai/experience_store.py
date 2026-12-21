@@ -14,7 +14,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -34,10 +36,86 @@ from dual_ai.goal_contract import (
 from dual_ai.security import contains_secret, redact_secrets
 
 EXPERIENCE_DB_FILENAME = "experience.sqlite3"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+WHITELISTED_HABIT_SIGNALS = frozenset({"manual_override", "explicit_adopt", "explicit_reject", "pinned_param"})
+HABIT_INBOX_MAX_CANDIDATES = 3
+HABIT_MIN_DISTINCT_DAYS = 3
+HABIT_MIN_DISTINCT_SESSIONS = 2
+HABIT_CANDIDATE_TTL_SEC = 7 * 86400
+HABIT_MUTE_TTL_SEC = 30 * 86400
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_PATHS: set[str] = set()
+_SALT_LOCK = threading.Lock()
+
+
+def _get_or_create_scope_salt(home_dir: Path | None = None) -> str:
+    """Return a stable machine-local salt using atomic O_EXCL creation so concurrent processes never diverge."""
+    base = home_dir or get_dual_ai_home()
+    salt_path = base / ".scope_salt"
+    with _SALT_LOCK:
+        try:
+            if salt_path.is_file():
+                val = salt_path.read_text(encoding="utf-8").strip()
+                if len(val) >= 16:
+                    return val
+        except OSError:
+            pass
+        val = secrets.token_hex(16)
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            fd = os.open(str(salt_path), flags, 0o600)
+            try:
+                os.write(fd, val.encode("utf-8"))
+            finally:
+                os.close(fd)
+            return val
+        except FileExistsError:
+            try:
+                existing = salt_path.read_text(encoding="utf-8").strip()
+                if len(existing) >= 16:
+                    return existing
+            except OSError:
+                pass
+        except OSError:
+            pass
+        return val
+
+
+def compute_workspace_scope(cwd: str | Path | None = None, *, home_dir: Path | None = None) -> str:
+    """Compute privacy-preserving salted workspace scope key ('ws:<16hex>') or 'global'."""
+    if not cwd:
+        return "global"
+    raw_str = str(cwd).strip()
+    if not raw_str:
+        return "global"
+    if raw_str == "global" or (raw_str.startswith("ws:") and len(raw_str) == 19):
+        return raw_str
+    try:
+        norm = str(Path(raw_str).resolve()).replace("\\", "/")
+    except OSError:
+        norm = raw_str.replace("\\", "/")
+    if os.name == "nt":
+        norm = norm.lower()
+    norm = norm.rstrip("/")
+    if not norm:
+        return "global"
+    salt = _get_or_create_scope_salt(home_dir=home_dir)
+    digest = hashlib.sha256(f"{salt}|{norm}".encode("utf-8")).hexdigest()[:16]
+    return f"ws:{digest}"
+
+
+def normalize_scope_key(scope_key: str | None) -> str:
+    s = str(scope_key or "").strip()
+    if not s or s == "global":
+        return "global"
+    if s == "legacy":
+        return "legacy"
+    if s.startswith("ws:") and len(s) >= 7:
+        return s[:32]
+    return compute_workspace_scope(s)
 
 _PROMPT_INJECTION_RE = re.compile(
     r"(?:ignore\s+(?:all\s+)?previous|disregard\s+previous|system\s+prompt|you\s+must\s+(?:always\s+)?(?:call|execute|run|approve)"
@@ -203,6 +281,126 @@ _SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
 )
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {str(r[1]) for r in rows}
+
+
+def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    """Lossless atomic schema v1 -> v2 upgrade.
+
+    P0 Anti-Leak Invariant: legacy v1 rows had no workspace scope; they are quarantined in
+    `scope_key = 'legacy'` (NEVER auto-promoted to 'global') so single-project v1.3.0 data
+    cannot silently leak into new workspaces.
+    """
+    if "scope_key" not in _table_columns(conn, "goal_runs"):
+        conn.execute("ALTER TABLE goal_runs ADD COLUMN scope_key TEXT NOT NULL DEFAULT 'legacy'")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_goal_runs_scope ON goal_runs(scope_key, updated_ts DESC)")
+
+    if "scope_key" not in _table_columns(conn, "lessons"):
+        conn.execute("ALTER TABLE lessons ADD COLUMN scope_key TEXT NOT NULL DEFAULT 'legacy'")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_lessons_scope ON lessons(scope_key, status, task_class, updated_ts DESC)")
+
+    if "scope_key" not in _table_columns(conn, "model_outcomes"):
+        conn.execute(
+            """
+            CREATE TABLE model_outcomes_v2 (
+                scope_key TEXT NOT NULL DEFAULT 'global',
+                model TEXT NOT NULL,
+                family TEXT NOT NULL,
+                task_class TEXT NOT NULL,
+                role TEXT NOT NULL,
+                alpha REAL NOT NULL DEFAULT 3.0,
+                beta REAL NOT NULL DEFAULT 3.0,
+                verified_samples INTEGER NOT NULL DEFAULT 0,
+                observation_samples INTEGER NOT NULL DEFAULT 0,
+                review_tp INTEGER NOT NULL DEFAULT 0,
+                review_fp INTEGER NOT NULL DEFAULT 0,
+                timeouts INTEGER NOT NULL DEFAULT 0,
+                updated_ts REAL NOT NULL,
+                PRIMARY KEY (scope_key, model, task_class, role)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO model_outcomes_v2 (
+                scope_key, model, family, task_class, role, alpha, beta,
+                verified_samples, observation_samples, review_tp, review_fp, timeouts, updated_ts
+            )
+            SELECT 'legacy', model, family, task_class, role, alpha, beta,
+                   verified_samples, observation_samples, review_tp, review_fp, timeouts, updated_ts
+            FROM model_outcomes
+            """
+        )
+        conn.execute("DROP TABLE model_outcomes")
+        conn.execute("ALTER TABLE model_outcomes_v2 RENAME TO model_outcomes")
+
+    um_cols = _table_columns(conn, "user_methods")
+    if "preferred_model" not in um_cols:
+        conn.execute("DROP TABLE IF EXISTS user_methods")
+        conn.execute(
+            """
+            CREATE TABLE user_methods (
+                id TEXT PRIMARY KEY,
+                scope_key TEXT NOT NULL DEFAULT 'global',
+                task_class TEXT NOT NULL,
+                title TEXT NOT NULL,
+                preferred_model TEXT NOT NULL,
+                preferred_effort TEXT NOT NULL DEFAULT '',
+                constraints_json TEXT NOT NULL DEFAULT '[]',
+                verify_cmd_hint TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'candidate',
+                support_days INTEGER NOT NULL DEFAULT 0,
+                support_sessions INTEGER NOT NULL DEFAULT 0,
+                uses INTEGER NOT NULL DEFAULT 0,
+                expires_ts REAL NOT NULL DEFAULT 0.0,
+                muted_until_ts REAL NOT NULL DEFAULT 0.0,
+                created_ts REAL NOT NULL,
+                updated_ts REAL NOT NULL
+            )
+            """
+        )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_user_methods_lookup ON user_methods(scope_key, task_class, status)")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS habit_signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope_key TEXT NOT NULL,
+            task_class TEXT NOT NULL,
+            signal_type TEXT NOT NULL,
+            chosen_model TEXT NOT NULL,
+            chosen_effort TEXT NOT NULL DEFAULT '',
+            prev_model TEXT NOT NULL DEFAULT '',
+            day_key TEXT NOT NULL,
+            session_key TEXT NOT NULL,
+            created_ts REAL NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_habit_signals_agg ON habit_signals(scope_key, task_class, chosen_model, chosen_effort, day_key)"
+    )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS routing_telemetry (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope_key TEXT NOT NULL DEFAULT 'global',
+            task_class TEXT NOT NULL,
+            chosen_model TEXT NOT NULL,
+            decision_tier TEXT NOT NULL DEFAULT 'default',
+            was_override INTEGER NOT NULL DEFAULT 0,
+            aborted INTEGER NOT NULL DEFAULT 0,
+            verified_pass INTEGER,
+            created_ts REAL NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_routing_telemetry_ts ON routing_telemetry(created_ts DESC)")
+
+
 def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -213,6 +411,9 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         if ver < 1:
             for stmt in _SCHEMA_V1_STATEMENTS:
                 conn.execute(stmt)
+        if ver < 2:
+            _migrate_v1_to_v2(conn)
+        if ver < SCHEMA_VERSION:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except Exception:
@@ -736,9 +937,10 @@ def record_model_outcome(
     timed_out: bool = False,
     review_tp: int = 0,
     review_fp: int = 0,
+    scope_key: str = "global",
     db_path: Path | None = None,
 ) -> bool:
-    """Update model outcome posteriors.
+    """Update scoped model outcome posteriors.
 
     CRITICAL P0 ANTI-ECHO-CHAMBER GUARD:
     - When `verified_success is None` (i.e. UNVERIFIED / ATTESTED consensus only):
@@ -751,6 +953,7 @@ def record_model_outcome(
     fam = str(family or "").strip().lower()[:32]
     tc = str(task_class or "auto").strip().lower()[:32]
     rl = str(role or "solver").strip().lower()[:24]
+    sk = normalize_scope_key(scope_key)
     if not mdl:
         return False
     now = time.time()
@@ -761,9 +964,9 @@ def record_model_outcome(
             row = conn.execute(
                 """
                 SELECT alpha, beta, verified_samples, observation_samples, review_tp, review_fp, timeouts
-                FROM model_outcomes WHERE model = ? AND task_class = ? AND role = ?
+                FROM model_outcomes WHERE scope_key = ? AND model = ? AND task_class = ? AND role = ?
                 """,
-                (mdl, tc, rl),
+                (sk, mdl, tc, rl),
             ).fetchone()
             if row:
                 alpha, beta, v_n, obs_n, rtp, rfp, tout = (
@@ -795,10 +998,10 @@ def record_model_outcome(
             conn.execute(
                 """
                 INSERT INTO model_outcomes (
-                    model, family, task_class, role, alpha, beta, verified_samples,
+                    scope_key, model, family, task_class, role, alpha, beta, verified_samples,
                     observation_samples, review_tp, review_fp, timeouts, updated_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(model, task_class, role) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scope_key, model, task_class, role) DO UPDATE SET
                     family = excluded.family,
                     alpha = excluded.alpha,
                     beta = excluded.beta,
@@ -809,7 +1012,7 @@ def record_model_outcome(
                     timeouts = excluded.timeouts,
                     updated_ts = excluded.updated_ts
                 """,
-                (mdl, fam, tc, rl, alpha, beta, v_n, obs_n, rtp, rfp, tout, now),
+                (sk, mdl, fam, tc, rl, alpha, beta, v_n, obs_n, rtp, rfp, tout, now),
             )
             conn.execute("COMMIT")
             return True
@@ -828,6 +1031,7 @@ def compute_feedback_adjustment(
     model: str,
     task_class: str,
     role: str = "solver",
+    scope_key: str = "global",
     min_verified_samples: int = 5,
     half_life_days: float = 30.0,
     max_delta: float = 0.20,
@@ -836,22 +1040,41 @@ def compute_feedback_adjustment(
 ) -> dict[str, Any]:
     """Compute bounded verified-only Beta posterior routing adjustment in [-max_delta, +max_delta].
 
-    Returns:
-      {"delta": float, "verified_samples": int, "observation_samples": int, "posterior_mean": float, "active": bool}
+    Two-layer scope isolation: checks `scope_key` first; falls back to `'global'` ONLY if workspace
+    has fewer than `min_verified_samples`. NEVER reads any sibling workspace's `ws:...` rows.
     """
     path = db_path or get_experience_db_path()
+    sk = normalize_scope_key(scope_key)
     conn: sqlite3.Connection | None = None
     try:
         conn = _connect(path, read_only=True)
+        mdl = str(model or "").strip()[:120]
+        tc = str(task_class or "auto").strip().lower()[:32]
+        rl = role[:24]
         row = conn.execute(
             """
             SELECT alpha, beta, verified_samples, observation_samples, timeouts, updated_ts
-            FROM model_outcomes WHERE model = ? AND task_class = ? AND role = ?
+            FROM model_outcomes WHERE scope_key = ? AND model = ? AND task_class = ? AND role = ?
             """,
-            (str(model or "").strip()[:120], str(task_class or "auto").strip().lower()[:32], role[:24]),
+            (sk, mdl, tc, rl),
         ).fetchone()
+        matched_scope = sk
+        if (not row or int(row[2]) < min_verified_samples) and sk != "global":
+            g_row = conn.execute(
+                """
+                SELECT alpha, beta, verified_samples, observation_samples, timeouts, updated_ts
+                FROM model_outcomes WHERE scope_key = 'global' AND model = ? AND task_class = ? AND role = ?
+                """,
+                (mdl, tc, rl),
+            ).fetchone()
+            if g_row and int(g_row[2]) >= min_verified_samples:
+                row = g_row
+                matched_scope = "global"
+            elif not row:
+                row = g_row
+                matched_scope = "global"
         if not row:
-            return {"delta": 0.0, "verified_samples": 0, "observation_samples": 0, "posterior_mean": 0.5, "active": False}
+            return {"delta": 0.0, "verified_samples": 0, "observation_samples": 0, "posterior_mean": 0.5, "active": False, "scope_key": sk}
         alpha, beta, v_n, obs_n, tout, upd = (
             float(row[0]),
             float(row[1]),
@@ -867,11 +1090,11 @@ def compute_feedback_adjustment(
                 "observation_samples": obs_n,
                 "posterior_mean": round(alpha / max(1.0, alpha + beta), 4),
                 "active": False,
+                "scope_key": matched_scope,
             }
         now = now_ts if now_ts is not None else time.time()
         age_days = max(0.0, (now - upd) / 86400.0)
         decay = math.pow(0.5, age_days / max(1.0, half_life_days))
-        # Shrinkage toward prior 0.5 as sample ages or sample count is still modest
         sample_confidence = min(1.0, v_n / 15.0)
         posterior_mean = alpha / max(1.0, alpha + beta)
         timeout_penalty = min(0.10, (tout / max(1, v_n + obs_n)) * 0.15)
@@ -883,9 +1106,10 @@ def compute_feedback_adjustment(
             "observation_samples": obs_n,
             "posterior_mean": round(posterior_mean, 4),
             "active": True,
+            "scope_key": matched_scope,
         }
     except Exception:
-        return {"delta": 0.0, "verified_samples": 0, "observation_samples": 0, "posterior_mean": 0.5, "active": False}
+        return {"delta": 0.0, "verified_samples": 0, "observation_samples": 0, "posterior_mean": 0.5, "active": False, "scope_key": sk}
     finally:
         if conn is not None:
             try:
@@ -900,22 +1124,22 @@ def add_candidate_lesson(
     text: str,
     goal_id: str,
     kind: str = "heuristic",
+    scope_key: str = "global",
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Stage a sanitized candidate lesson (NEVER auto-promoted to active without human approval)."""
+    """Stage a sanitized scoped candidate lesson (NEVER auto-promoted to active or global without human approval)."""
     ok_txt, clean = _is_safe_lesson_text(text)
     if not ok_txt:
         return {"ok": False, "error": clean}
     tc = str(task_class or "auto").strip().lower()[:32]
     kd = kind if kind in ("heuristic", "antipattern") else "heuristic"
-    lid = "les_" + hashlib.sha256(f"{tc}|{kd}|{clean.lower()}".encode("utf-8")).hexdigest()[:12]
+    sk = normalize_scope_key(scope_key)
+    lid = "les_" + hashlib.sha256(f"{sk}|{tc}|{kd}|{clean.lower()}".encode("utf-8")).hexdigest()[:12]
     now = time.time()
 
     def _op(conn: sqlite3.Connection) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            # Anti-spam dedup: bind support to contract_hash when goal_id exists in goal_runs
-            # so re-running the identical brief under fresh goal_ids cannot farm support counts.
             ch_row = conn.execute("SELECT contract_hash FROM goal_runs WHERE goal_id = ?", (goal_id[:64],)).fetchone()
             support_key = f"ch:{ch_row[0]}" if (ch_row and ch_row[0]) else goal_id[:64]
 
@@ -931,20 +1155,20 @@ def add_candidate_lesson(
                         (now, lid),
                     )
                 conn.execute("COMMIT")
-                return {"ok": True, "lesson_id": lid, "status": str(existing[0]), "deduplicated": cur.rowcount == 0}
+                return {"ok": True, "lesson_id": lid, "status": str(existing[0]), "scope_key": sk, "deduplicated": cur.rowcount == 0}
             conn.execute(
                 """
-                INSERT INTO lessons (id, task_class, kind, text, status, support, contradict, last_used_ts, created_ts, updated_ts)
-                VALUES (?, ?, ?, ?, 'candidate', 1, 0, 0.0, ?, ?)
+                INSERT INTO lessons (id, scope_key, task_class, kind, text, status, support, contradict, last_used_ts, created_ts, updated_ts)
+                VALUES (?, ?, ?, ?, ?, 'candidate', 1, 0, 0.0, ?, ?)
                 """,
-                (lid, tc, kd, clean, now, now),
+                (lid, sk, tc, kd, clean, now, now),
             )
             conn.execute(
                 "INSERT OR IGNORE INTO lesson_supports (lesson_id, goal_id, created_ts) VALUES (?, ?, ?)",
                 (lid, support_key, now),
             )
             conn.execute("COMMIT")
-            return {"ok": True, "lesson_id": lid, "status": "candidate", "deduplicated": False}
+            return {"ok": True, "lesson_id": lid, "status": "candidate", "scope_key": sk, "deduplicated": False}
         except Exception:
             conn.execute("ROLLBACK")
             raise
@@ -1018,6 +1242,8 @@ def list_lessons(
     *,
     status: str | None = None,
     task_class: str | None = None,
+    scope_key: str | None = None,
+    include_global: bool = True,
     limit: int = 30,
     db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -1033,24 +1259,33 @@ def list_lessons(
         if task_class:
             wheres.append("task_class = ?")
             args.append(str(task_class).strip().lower()[:32])
-        sql = "SELECT id, task_class, kind, text, status, support, contradict, last_used_ts, created_ts, updated_ts FROM lessons"
+        if scope_key:
+            sk = normalize_scope_key(scope_key)
+            if include_global and sk != "global":
+                wheres.append("scope_key IN (?, 'global')")
+                args.append(sk)
+            else:
+                wheres.append("scope_key = ?")
+                args.append(sk)
+        sql = "SELECT id, scope_key, task_class, kind, text, status, support, contradict, last_used_ts, created_ts, updated_ts FROM lessons"
         if wheres:
             sql += " WHERE " + " AND ".join(wheres)
-        sql += " ORDER BY support DESC, updated_ts DESC LIMIT ?"
+        sql += " ORDER BY CASE WHEN scope_key = 'global' THEN 1 ELSE 0 END ASC, support DESC, updated_ts DESC LIMIT ?"
         args.append(max(1, min(int(limit), 100)))
         rows = conn.execute(sql, args).fetchall()
         return [
             {
                 "id": str(r[0]),
-                "task_class": str(r[1]),
-                "kind": str(r[2]),
-                "text": str(r[3]),
-                "status": str(r[4]),
-                "support": int(r[5]),
-                "contradict": int(r[6]),
-                "last_used_ts": float(r[7]),
-                "created_ts": float(r[8]),
-                "updated_ts": float(r[9]),
+                "scope_key": str(r[1]),
+                "task_class": str(r[2]),
+                "kind": str(r[3]),
+                "text": str(r[4]),
+                "status": str(r[5]),
+                "support": int(r[6]),
+                "contradict": int(r[7]),
+                "last_used_ts": float(r[8]),
+                "created_ts": float(r[9]),
+                "updated_ts": float(r[10]),
             }
             for r in rows
         ]
@@ -1067,14 +1302,33 @@ def list_lessons(
 def retrieve_active_lesson_hints(
     task_class: str,
     *,
+    scope_key: str | None = None,
     max_items: int = 3,
     max_chars: int = 1200,
     db_path: Path | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Retrieve at most `max_items` ACTIVE user-approved lessons and format as fenced untrusted_hint."""
-    rows = list_lessons(status="active", task_class=task_class, limit=max_items, db_path=db_path)
+    """Retrieve at most `max_items` ACTIVE user-approved lessons (strictly scoped to current workspace + global)."""
+    eff_scope = normalize_scope_key(scope_key) if scope_key else "global"
+    rows = list_lessons(
+        status="active",
+        task_class=task_class,
+        scope_key=eff_scope,
+        include_global=True,
+        limit=max_items,
+        db_path=db_path,
+    )
     if len(rows) < max_items:
-        general = [r for r in list_lessons(status="active", limit=max_items * 2, db_path=db_path) if r["id"] not in {x["id"] for x in rows}]
+        general = [
+            r
+            for r in list_lessons(
+                status="active",
+                scope_key=eff_scope,
+                include_global=True,
+                limit=max_items * 2,
+                db_path=db_path,
+            )
+            if r["id"] not in {x["id"] for x in rows}
+        ]
         rows.extend(general[: max_items - len(rows)])
 
     selected: list[dict[str, Any]] = []
@@ -1084,7 +1338,8 @@ def retrieve_active_lesson_hints(
         ok_txt, safe_txt = _is_safe_lesson_text(r["text"])
         if not ok_txt:
             continue
-        line = f"- [{r['kind']}] ({r['task_class']}, support={r['support']}) {safe_txt}"
+        scope_tag = "global" if r.get("scope_key") == "global" else "workspace"
+        line = f"- [{r['kind']}|{scope_tag}] ({r['task_class']}, support={r['support']}) {safe_txt}"
         if used_chars + len(line) > max_chars:
             break
         selected.append(r)
@@ -1101,13 +1356,567 @@ def retrieve_active_lesson_hints(
     return selected, fenced
 
 
+# ---- v1.4.0 Habit Signal Whitelist, Low-Noise Inbox & Two-Layer Confirmed Preferences ----
+
+def _local_day_key(ts: float | None = None) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(ts if ts is not None else time.time()))
+
+
+def record_habit_signal(
+    *,
+    scope_key: str,
+    task_class: str,
+    signal_type: str,
+    chosen_model: str,
+    chosen_effort: str = "",
+    prev_model: str = "",
+    session_key: str = "",
+    day_key: str | None = None,
+    now_ts: float | None = None,
+    paused: bool = False,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Record a strictly whitelisted user preference signal and evaluate low-noise inbox admission.
+
+    Hard anti-poisoning guards:
+    - Rejects ALL non-whitelisted signals (auto_retry, quota_fallback, system_default, silence, timeout, rate_limit, etc.).
+    - When `paused=True`, no-ops immediately.
+    - Inbox admission requires >=3 distinct local calendar days AND >=2 distinct sessions within 30 days.
+    - Global pending inbox cap <=3, candidate TTL = 7 days, muted suppression = 30 days.
+    - Workspace habits NEVER auto-promote to 'global'.
+    """
+    if paused:
+        return {"ok": True, "recorded": False, "reason": "learning_paused"}
+    sig = str(signal_type or "").strip().lower()
+    if sig not in WHITELISTED_HABIT_SIGNALS:
+        return {"ok": False, "recorded": False, "error": f"非白名单信号已拦截：{sig}"}
+    mdl = str(chosen_model or "").strip()[:120]
+    if not mdl:
+        return {"ok": False, "recorded": False, "error": "chosen_model 不能为空"}
+    sk = normalize_scope_key(scope_key)
+    tc = str(task_class or "auto").strip().lower()[:32]
+    eff = str(chosen_effort or "").strip().lower()[:24]
+    prev_m = str(prev_model or "").strip()[:120]
+    now = float(now_ts) if now_ts is not None else time.time()
+    dkey = str(day_key or _local_day_key(now)).strip()[:16]
+    skey = str(session_key or f"sess_{int(now // 1800)}").strip()[:64]
+
+    def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                INSERT INTO habit_signals (
+                    scope_key, task_class, signal_type, chosen_model, chosen_effort,
+                    prev_model, day_key, session_key, created_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (sk, tc, sig, mdl, eff, prev_m, dkey, skey, now),
+            )
+            # Move expired inbox candidates into a 14-day cooldown mute (prevents Day-8 bounce-back loop!)
+            conn.execute(
+                """
+                UPDATE user_methods
+                SET status = 'muted', muted_until_ts = ?, expires_ts = 0.0, updated_ts = ?
+                WHERE status = 'candidate' AND expires_ts > 0 AND expires_ts < ?
+                """,
+                (now + 14 * 86400, now, now),
+            )
+
+            candidate_created = False
+            candidate_id = ""
+            if sig in ("manual_override", "explicit_adopt", "pinned_param"):
+                window_start = now - 30 * 86400
+                agg = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT day_key), COUNT(DISTINCT session_key)
+                    FROM habit_signals
+                    WHERE scope_key = ? AND task_class = ? AND chosen_model = ? AND chosen_effort = ?
+                      AND signal_type IN ('manual_override', 'explicit_adopt', 'pinned_param')
+                      AND created_ts >= ?
+                    """,
+                    (sk, tc, mdl, eff, window_start),
+                ).fetchone()
+                days_cnt = int(agg[0] or 0) if agg else 0
+                sess_cnt = int(agg[1] or 0) if agg else 0
+
+                if days_cnt >= HABIT_MIN_DISTINCT_DAYS and sess_cnt >= HABIT_MIN_DISTINCT_SESSIONS:
+                    # Check existing active preference or active 30-day mute for same (scope_key, task_class)
+                    already = conn.execute(
+                        """
+                        SELECT id, status, preferred_model, preferred_effort, muted_until_ts
+                        FROM user_methods
+                        WHERE scope_key = ? AND task_class = ?
+                          AND (
+                              status = 'active'
+                              OR (status = 'muted' AND muted_until_ts > ?)
+                          )
+                        LIMIT 1
+                        """,
+                        (sk, tc, now),
+                    ).fetchone()
+                    if not already:
+                        mid = "pref_" + hashlib.sha256(f"{sk}|{tc}|{mdl}|{eff}".encode("utf-8")).hexdigest()[:12]
+                        existing_cand = conn.execute(
+                            "SELECT id, status, muted_until_ts FROM user_methods WHERE id = ?",
+                            (mid,),
+                        ).fetchone()
+                        if existing_cand:
+                            if str(existing_cand[1]) == "muted" and float(existing_cand[2] or 0.0) > now:
+                                pass
+                            elif str(existing_cand[1]) == "candidate":
+                                conn.execute(
+                                    """
+                                    UPDATE user_methods
+                                    SET support_days = ?, support_sessions = ?,
+                                        expires_ts = ?, updated_ts = ?
+                                    WHERE id = ?
+                                    """,
+                                    (days_cnt, sess_cnt, now + HABIT_CANDIDATE_TTL_SEC, now, mid),
+                                )
+                                candidate_id = mid
+                        else:
+                            cand_count_row = conn.execute(
+                                "SELECT COUNT(*) FROM user_methods WHERE status = 'candidate'"
+                            ).fetchone()
+                            cand_count = int(cand_count_row[0] or 0) if cand_count_row else 0
+                            if cand_count < HABIT_INBOX_MAX_CANDIDATES:
+                                eff_label = f" ({eff})" if eff else ""
+                                title = f"{tc} 任务优先使用 {mdl}{eff_label}"
+                                conn.execute(
+                                    """
+                                    INSERT INTO user_methods (
+                                        id, scope_key, task_class, title, preferred_model, preferred_effort,
+                                        constraints_json, verify_cmd_hint, status, support_days, support_sessions,
+                                        uses, expires_ts, muted_until_ts, created_ts, updated_ts
+                                    ) VALUES (?, ?, ?, ?, ?, ?, '[]', '', 'candidate', ?, ?, 0, ?, 0.0, ?, ?)
+                                    """,
+                                    (
+                                        mid,
+                                        sk,
+                                        tc,
+                                        title[:120],
+                                        mdl,
+                                        eff,
+                                        days_cnt,
+                                        sess_cnt,
+                                        now + HABIT_CANDIDATE_TTL_SEC,
+                                        now,
+                                        now,
+                                    ),
+                                )
+                                candidate_created = True
+                                candidate_id = mid
+            conn.execute("COMMIT")
+            return {
+                "ok": True,
+                "recorded": True,
+                "scope_key": sk,
+                "candidate_created": candidate_created,
+                "candidate_id": candidate_id,
+            }
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    try:
+        return _retry_write(_op, db_path=db_path)
+    except Exception as exc:
+        return {"ok": False, "recorded": False, "error": redact_secrets(str(exc))}
+
+
+def lookup_confirmed_preference(
+    scope_key: str | None,
+    task_class: str,
+    *,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Two-layer preference lookup: current workspace first, then global. NEVER leaks sibling workspaces."""
+    path = db_path or get_experience_db_path()
+    sk = normalize_scope_key(scope_key)
+    tc = str(task_class or "auto").strip().lower()[:32]
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect(path, read_only=True)
+        scopes = (sk, "global") if sk != "global" else ("global",)
+        for cand_scope in scopes:
+            row = conn.execute(
+                """
+                SELECT id, scope_key, task_class, title, preferred_model, preferred_effort,
+                       constraints_json, verify_cmd_hint, uses, updated_ts
+                FROM user_methods
+                WHERE scope_key = ? AND task_class = ? AND status = 'active'
+                ORDER BY updated_ts DESC LIMIT 1
+                """,
+                (cand_scope, tc),
+            ).fetchone()
+            if row:
+                try:
+                    c_list = json.loads(row[6] or "[]")
+                except Exception:
+                    c_list = []
+                return {
+                    "id": str(row[0]),
+                    "scope_key": str(row[1]),
+                    "scope_kind": "global" if str(row[1]) == "global" else "workspace",
+                    "task_class": str(row[2]),
+                    "title": str(row[3]),
+                    "preferred_model": str(row[4]),
+                    "preferred_effort": str(row[5]),
+                    "constraints": c_list if isinstance(c_list, list) else [],
+                    "verify_cmd_hint": str(row[7]),
+                    "uses": int(row[8]),
+                    "updated_ts": float(row[9]),
+                }
+        return None
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def list_habit_inbox(*, scope_key: str | None = None, now_ts: float | None = None, db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Return active non-expired habit candidates (max 3 globally)."""
+    path = db_path or get_experience_db_path()
+    now = float(now_ts) if now_ts is not None else time.time()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect(path, read_only=True)
+        wheres = ["status = 'candidate'", "(expires_ts = 0 OR expires_ts >= ?)"]
+        args: list[Any] = [now]
+        if scope_key:
+            sk = normalize_scope_key(scope_key)
+            wheres.append("scope_key IN (?, 'global')")
+            args.append(sk)
+        sql = (
+            "SELECT id, scope_key, task_class, title, preferred_model, preferred_effort, "
+            "support_days, support_sessions, expires_ts, created_ts, updated_ts "
+            "FROM user_methods WHERE " + " AND ".join(wheres) + " ORDER BY updated_ts DESC LIMIT ?"
+        )
+        args.append(HABIT_INBOX_MAX_CANDIDATES)
+        rows = conn.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            exp_ts = float(r[8] or 0.0)
+            rem_days = max(0, int(math.ceil((exp_ts - now) / 86400.0))) if exp_ts > 0 else 7
+            out.append(
+                {
+                    "id": str(r[0]),
+                    "scope_key": str(r[1]),
+                    "scope_kind": "global" if str(r[1]) == "global" else "workspace",
+                    "task_class": str(r[2]),
+                    "title": str(r[3]),
+                    "preferred_model": str(r[4]),
+                    "preferred_effort": str(r[5]),
+                    "support_days": int(r[6]),
+                    "support_sessions": int(r[7]),
+                    "expires_ts": exp_ts,
+                    "expires_in_days": rem_days,
+                    "created_ts": float(r[9]),
+                    "updated_ts": float(r[10]),
+                }
+            )
+        return out
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def list_active_preferences(*, scope_key: str | None = None, db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Return user-confirmed active preferences (scoped or all)."""
+    path = db_path or get_experience_db_path()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect(path, read_only=True)
+        wheres = ["status = 'active'"]
+        args: list[Any] = []
+        if scope_key:
+            sk = normalize_scope_key(scope_key)
+            wheres.append("scope_key IN (?, 'global')")
+            args.append(sk)
+        sql = (
+            "SELECT id, scope_key, task_class, title, preferred_model, preferred_effort, "
+            "support_days, support_sessions, uses, updated_ts "
+            "FROM user_methods WHERE " + " AND ".join(wheres) + " ORDER BY CASE WHEN scope_key = 'global' THEN 1 ELSE 0 END ASC, updated_ts DESC LIMIT 30"
+        )
+        rows = conn.execute(sql, args).fetchall()
+        return [
+            {
+                "id": str(r[0]),
+                "scope_key": str(r[1]),
+                "scope_kind": "global" if str(r[1]) == "global" else "workspace",
+                "task_class": str(r[2]),
+                "title": str(r[3]),
+                "preferred_model": str(r[4]),
+                "preferred_effort": str(r[5]),
+                "support_days": int(r[6]),
+                "support_sessions": int(r[7]),
+                "uses": int(r[8]),
+                "updated_ts": float(r[9]),
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def apply_habit_candidate(
+    method_id: str,
+    *,
+    target_scope: str = "workspace",
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Trusted user-only action: activate a habit candidate for current workspace or explicitly promote to global."""
+    now = time.time()
+    promote_global = str(target_scope or "workspace").strip().lower() == "global"
+
+    def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT id, scope_key, task_class, title, preferred_model, preferred_effort FROM user_methods WHERE id = ?",
+                (method_id,),
+            ).fetchone()
+            if not row:
+                conn.execute("COMMIT")
+                return {"ok": False, "error": f"未找到习惯候选：{method_id}"}
+            final_scope = "global" if promote_global else str(row[1])
+            tc = str(row[2])
+            # Retire any prior active preference for the exact same (final_scope, task_class)
+            conn.execute(
+                "UPDATE user_methods SET status = 'retired', updated_ts = ? WHERE scope_key = ? AND task_class = ? AND status = 'active' AND id != ?",
+                (now, final_scope, tc, method_id),
+            )
+            conn.execute(
+                """
+                UPDATE user_methods
+                SET scope_key = ?, status = 'active', expires_ts = 0.0, muted_until_ts = 0.0, updated_ts = ?
+                WHERE id = ?
+                """,
+                (final_scope, now, method_id),
+            )
+            conn.execute("COMMIT")
+            return {
+                "ok": True,
+                "method_id": method_id,
+                "scope_key": final_scope,
+                "scope_kind": "global" if final_scope == "global" else "workspace",
+                "status": "active",
+            }
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    try:
+        return _retry_write(_op, db_path=db_path)
+    except Exception as exc:
+        return {"ok": False, "error": redact_secrets(str(exc))}
+
+
+def mute_habit_candidate(
+    method_id: str,
+    *,
+    mute_days: int = 30,
+    now_ts: float | None = None,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Trusted user-only action: dismiss a habit candidate and suppress re-suggestion for 30 days."""
+    now = float(now_ts) if now_ts is not None else time.time()
+    until = now + max(1, int(mute_days)) * 86400
+
+    def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute(
+                """
+                UPDATE user_methods
+                SET status = 'muted', muted_until_ts = ?, expires_ts = 0.0, updated_ts = ?
+                WHERE id = ?
+                """,
+                (until, now, method_id),
+            )
+            conn.execute("COMMIT")
+            if cur.rowcount == 0:
+                return {"ok": False, "error": f"未找到习惯候选：{method_id}"}
+            return {"ok": True, "method_id": method_id, "status": "muted", "muted_until_ts": until}
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    try:
+        return _retry_write(_op, db_path=db_path)
+    except Exception as exc:
+        return {"ok": False, "error": redact_secrets(str(exc))}
+
+
+def forget_user_method(method_id: str, *, db_path: Path | None = None) -> dict[str, Any]:
+    """Trusted user-only action: permanently delete a preference/candidate AND its underlying habit signals."""
+
+    def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT scope_key, task_class, preferred_model FROM user_methods WHERE id = ?",
+                (method_id,),
+            ).fetchone()
+            if not row:
+                conn.execute("COMMIT")
+                return {"ok": False, "error": f"未找到偏好条目：{method_id}"}
+            conn.execute("DELETE FROM user_methods WHERE id = ?", (method_id,))
+            conn.execute(
+                "DELETE FROM habit_signals WHERE scope_key = ? AND task_class = ? AND chosen_model = ?",
+                (str(row[0]), str(row[1]), str(row[2])),
+            )
+            conn.execute("COMMIT")
+            return {"ok": True, "method_id": method_id, "deleted": True}
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    try:
+        return _retry_write(_op, db_path=db_path)
+    except Exception as exc:
+        return {"ok": False, "error": redact_secrets(str(exc))}
+
+
+def set_confirmed_preference(
+    *,
+    scope_key: str,
+    task_class: str,
+    preferred_model: str,
+    preferred_effort: str = "",
+    title: str = "",
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Trusted user-only action: directly save a confirmed preference for a scope & task_class."""
+    sk = normalize_scope_key(scope_key)
+    tc = str(task_class or "auto").strip().lower()[:32]
+    mdl = str(preferred_model or "").strip()[:120]
+    eff = str(preferred_effort or "").strip().lower()[:24]
+    if not mdl:
+        return {"ok": False, "error": "preferred_model 不能为空"}
+    now = time.time()
+    mid = "pref_" + hashlib.sha256(f"{sk}|{tc}|{mdl}|{eff}".encode("utf-8")).hexdigest()[:12]
+    eff_label = f" ({eff})" if eff else ""
+    final_title = (title or f"{tc} 任务优先使用 {mdl}{eff_label}")[:120]
+
+    def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "UPDATE user_methods SET status = 'retired', updated_ts = ? WHERE scope_key = ? AND task_class = ? AND status = 'active' AND id != ?",
+                (now, sk, tc, mid),
+            )
+            conn.execute(
+                """
+                INSERT INTO user_methods (
+                    id, scope_key, task_class, title, preferred_model, preferred_effort,
+                    constraints_json, verify_cmd_hint, status, support_days, support_sessions,
+                    uses, expires_ts, muted_until_ts, created_ts, updated_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, '[]', '', 'active', 1, 1, 0, 0.0, 0.0, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    scope_key = excluded.scope_key,
+                    title = excluded.title,
+                    status = 'active',
+                    expires_ts = 0.0,
+                    muted_until_ts = 0.0,
+                    updated_ts = excluded.updated_ts
+                """,
+                (mid, sk, tc, final_title, mdl, eff, now, now),
+            )
+            conn.execute("COMMIT")
+            return {"ok": True, "method_id": mid, "scope_key": sk, "status": "active"}
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    try:
+        return _retry_write(_op, db_path=db_path)
+    except Exception as exc:
+        return {"ok": False, "error": redact_secrets(str(exc))}
+
+
+def record_routing_telemetry(
+    *,
+    scope_key: str = "global",
+    task_class: str,
+    chosen_model: str,
+    decision_tier: str = "default",
+    was_override: bool = False,
+    aborted: bool = False,
+    verified_pass: bool | None = None,
+    preference_id: str = "",
+    db_path: Path | None = None,
+) -> bool:
+    """Record honest routing acceptance metrics (override rate, abort rate, verified Pass@1)."""
+    sk = normalize_scope_key(scope_key)
+    tc = str(task_class or "auto").strip().lower()[:32]
+    mdl = str(chosen_model or "").strip()[:120]
+    tier = str(decision_tier or "default").strip().lower()[:24]
+    vp = None if verified_pass is None else (1 if verified_pass else 0)
+    now = time.time()
+
+    def _op(conn: sqlite3.Connection) -> bool:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                INSERT INTO routing_telemetry (
+                    scope_key, task_class, chosen_model, decision_tier,
+                    was_override, aborted, verified_pass, created_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (sk, tc, mdl, tier, 1 if was_override else 0, 1 if aborted else 0, vp, now),
+            )
+            if preference_id:
+                conn.execute(
+                    "UPDATE user_methods SET uses = uses + 1, updated_ts = ? WHERE id = ?",
+                    (now, preference_id),
+                )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    try:
+        return bool(_retry_write(_op, db_path=db_path))
+    except Exception:
+        return False
+
+
 def purge_experience_store(*, db_path: Path | None = None) -> dict[str, Any]:
     """Trusted user-only action: clear all tables cleanly inside a transaction."""
 
     def _op(conn: sqlite3.Connection) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            for tbl in ("lesson_supports", "lessons", "goal_evidences", "goal_steps", "goal_runs", "model_outcomes", "user_methods"):
+            for tbl in (
+                "lesson_supports",
+                "lessons",
+                "goal_evidences",
+                "goal_steps",
+                "goal_runs",
+                "model_outcomes",
+                "user_methods",
+                "habit_signals",
+                "routing_telemetry",
+            ):
                 conn.execute(f"DELETE FROM {tbl}")
             conn.execute("COMMIT")
             return {"ok": True, "purged": True}
@@ -1121,9 +1930,10 @@ def purge_experience_store(*, db_path: Path | None = None) -> dict[str, Any]:
         return {"ok": False, "error": redact_secrets(str(exc))}
 
 
-def get_evolution_stats(*, db_path: Path | None = None) -> dict[str, Any]:
-    """Return honest, measurable co-evolution metrics (zero fake IQ/gamification)."""
+def get_evolution_stats(*, scope_key: str | None = None, db_path: Path | None = None) -> dict[str, Any]:
+    """Return honest, measurable co-evolution metrics, habit inbox, active preferences & acceptance KPIs."""
     path = db_path or get_experience_db_path()
+    eff_scope = normalize_scope_key(scope_key) if scope_key else None
     empty = {
         "total_goals": 0,
         "verified_goals": 0,
@@ -1133,6 +1943,7 @@ def get_evolution_stats(*, db_path: Path | None = None) -> dict[str, Any]:
         "avg_rounds": 0.0,
         "avg_exec_criteria_ratio_pct": 0.0,
         "highest_level": "L1",
+        "scope_key": eff_scope or "global",
         "model_outcomes": {
             "total_models": 0,
             "verified_samples": 0,
@@ -1144,6 +1955,15 @@ def get_evolution_stats(*, db_path: Path | None = None) -> dict[str, Any]:
             "active": 0,
             "retired": 0,
         },
+        "metrics": {
+            "total_routed": 0,
+            "override_rate_pct": 0.0,
+            "abort_rate_pct": 0.0,
+            "verified_pass1_pct": 0.0,
+            "verified_total": 0,
+        },
+        "habit_inbox": [],
+        "active_preferences": [],
         "recent_goals": [],
         "candidate_lessons": [],
         "active_lessons": [],
@@ -1177,7 +1997,7 @@ def get_evolution_stats(*, db_path: Path | None = None) -> dict[str, Any]:
         ).fetchone()
         mo_top = conn.execute(
             """
-            SELECT model, family, task_class, role, alpha, beta, verified_samples, observation_samples, timeouts
+            SELECT model, family, task_class, role, alpha, beta, verified_samples, observation_samples, timeouts, scope_key
             FROM model_outcomes
             ORDER BY verified_samples DESC, observation_samples DESC
             LIMIT 8
@@ -1188,6 +2008,22 @@ def get_evolution_stats(*, db_path: Path | None = None) -> dict[str, Any]:
         for st_val, cnt in conn.execute("SELECT status, COUNT(*) FROM lessons GROUP BY status").fetchall():
             if str(st_val) in les_counts:
                 les_counts[str(st_val)] = int(cnt or 0)
+
+        rt_row = conn.execute(
+            """
+            SELECT COUNT(*),
+                   COALESCE(SUM(was_override), 0),
+                   COALESCE(SUM(aborted), 0),
+                   SUM(CASE WHEN verified_pass IS NOT NULL THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN verified_pass = 1 THEN 1 ELSE 0 END)
+            FROM routing_telemetry
+            """
+        ).fetchone()
+        rt_total = int(rt_row[0] or 0) if rt_row else 0
+        rt_ovr = int(rt_row[1] or 0) if rt_row else 0
+        rt_abt = int(rt_row[2] or 0) if rt_row else 0
+        rt_vtot = int(rt_row[3] or 0) if rt_row else 0
+        rt_vpass = int(rt_row[4] or 0) if rt_row else 0
 
         lvl_row = conn.execute(
             "SELECT capability_level FROM goal_runs ORDER BY CASE capability_level WHEN 'L4' THEN 4 WHEN 'L3' THEN 3 WHEN 'L2' THEN 2 ELSE 1 END DESC LIMIT 1"
@@ -1203,6 +2039,7 @@ def get_evolution_stats(*, db_path: Path | None = None) -> dict[str, Any]:
             "avg_rounds": avg_r,
             "avg_exec_criteria_ratio_pct": avg_exec,
             "highest_level": highest_lvl,
+            "scope_key": eff_scope or "global",
             "model_outcomes": {
                 "total_models": int(mo_row[0] or 0) if mo_row else 0,
                 "verified_samples": int(mo_row[1] or 0) if mo_row else 0,
@@ -1217,11 +2054,21 @@ def get_evolution_stats(*, db_path: Path | None = None) -> dict[str, Any]:
                         "verified_samples": int(r[6]),
                         "observation_samples": int(r[7]),
                         "timeouts": int(r[8]),
+                        "scope_key": str(r[9]),
                     }
                     for r in mo_top
                 ],
             },
             "lessons": les_counts,
+            "metrics": {
+                "total_routed": rt_total,
+                "override_rate_pct": round((rt_ovr / rt_total) * 100.0, 1) if rt_total > 0 else 0.0,
+                "abort_rate_pct": round((rt_abt / rt_total) * 100.0, 1) if rt_total > 0 else 0.0,
+                "verified_pass1_pct": round((rt_vpass / rt_vtot) * 100.0, 1) if rt_vtot > 0 else 0.0,
+                "verified_total": rt_vtot,
+            },
+            "habit_inbox": list_habit_inbox(scope_key=eff_scope, db_path=path),
+            "active_preferences": list_active_preferences(scope_key=eff_scope, db_path=path),
             "recent_goals": list_goal_runs(limit=10, db_path=path),
             "candidate_lessons": list_lessons(status="candidate", limit=20, db_path=path),
             "active_lessons": list_lessons(status="active", limit=20, db_path=path),

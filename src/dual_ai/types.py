@@ -333,6 +333,10 @@ class RouteDecision:
     complexity_factors: list[str] = field(default_factory=list)
     shadow_delta: float = 0.0
     feedback_mode: str = "shadow"
+    decision_tier: str = "default"  # "explicit" | "preference" | "capability" | "default"
+    route_why: str = ""
+    preference_id: str = ""
+    scope_key: str = "global"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

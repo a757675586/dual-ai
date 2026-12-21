@@ -280,6 +280,21 @@ def _provider_allowed_in_pool(
     return False
 
 
+def _pref_matches_candidate(pref: dict[str, Any] | None, *, alias: str, model_id: str, family: str, provider_id: str) -> bool:
+    if not pref:
+        return False
+    pm = str(pref.get("preferred_model") or "").strip().lower()
+    if not pm:
+        return False
+    candidates = {
+        str(alias or "").strip().lower(),
+        str(model_id or "").strip().lower(),
+        str(family or "").strip().lower(),
+        str(provider_id or "").strip().lower(),
+    }
+    return pm in candidates
+
+
 def select_candidates(
     mode: str,
     brief: str,
@@ -294,8 +309,15 @@ def select_candidates(
     exact_model: str | None = None,
     allow_paid_fallback: bool = False,
     routing_config: dict[str, Any] | None = None,
+    scope_key: str | None = None,
+    ignore_preference: bool = False,
+    experience_db_path: Any = None,
 ) -> list[RouteDecision]:
-    """Produce ordered RouteDecisions respecting capabilities, policy, pool mode, quota hysteresis & exclusions."""
+    """Produce strictly deterministic 3-tier lexicographic RouteDecisions:
+      Tier 1: Hard constraints (availability, exclusions, billing pool, quota hysteresis, cross-family independence)
+      Tier 2: User-confirmed preference for current workspace (fallback: global; NEVER sibling workspaces)
+      Tier 3: Verified-only capability score (bounded ±0.20 in active mode; zero random exploration)
+    """
     rt_cfg = routing_config if isinstance(routing_config, dict) else {}
     rt_enabled = bool(rt_cfg.get("enabled", True))
     policy = str(rt_cfg.get("policy") or "balanced").strip().lower() if rt_enabled else "balanced"
@@ -303,6 +325,17 @@ def select_candidates(
     pool_mode = str(rt_cfg.get("pool_mode") or ("unified" if routing_config is not None else "subscription_first")).strip().lower()
     low_quota_pct = float(rt_cfg.get("low_quota_threshold_pct", 15))
     recover_quota_pct = min(95.0, low_quota_pct + 5.0)
+
+    eff_scope = "global"
+    confirmed_pref: dict[str, Any] | None = None
+    try:
+        from dual_ai.experience_store import lookup_confirmed_preference, normalize_scope_key
+
+        eff_scope = normalize_scope_key(scope_key)
+        if not ignore_preference and not target and not exact_model:
+            confirmed_pref = lookup_confirmed_preference(eff_scope, mode, db_path=experience_db_path)
+    except Exception:
+        confirmed_pref = None
 
     alias_table = index_available_aliases(statuses)
     desired_effort, tier, reason, assessment = recommend_effort_and_tier(
@@ -439,7 +472,7 @@ def select_candidates(
             neg_ver = tuple(-x for x in (cap.version_key or (0,)))
 
             # Verified-only posterior feedback (shadow mode logs delta without altering ranking;
-            # active mode applies bounded [-0.20, +0.20] nudge strictly AFTER hard billing/quota/family constraints!)
+            # active mode applies bounded [-0.20, +0.20] nudge strictly AFTER hard billing/quota/family & confirmed preference!)
             fb_mode = str((routing_config or {}).get("feedback_mode") or "shadow").strip().lower()
             if fb_mode not in ("shadow", "active", "off"):
                 fb_mode = "shadow"
@@ -448,19 +481,77 @@ def select_candidates(
                 try:
                     from dual_ai.experience_store import compute_feedback_adjustment
 
-                    adj = compute_feedback_adjustment(model=model_id, task_class=mode, role="solver")
+                    adj = compute_feedback_adjustment(
+                        model=model_id,
+                        task_class=mode,
+                        role="solver",
+                        scope_key=eff_scope,
+                        db_path=experience_db_path,
+                    )
                     shadow_delta = float(adj.get("delta") or 0.0)
                 except Exception:
                     shadow_delta = 0.0
-            # In active mode, a strong verified posterior (+0.20) can nudge tie-breaking / preferred order within same tier,
-            # while NEVER violating paid_penalty, quota_bucket, or same_family_penalty!
-            active_rank_score = round(idx - (shadow_delta * 5.0), 4) if fb_mode == "active" else float(idx)
 
             canonical_alias = cap.alias if cap.alias in ROLE_META else alias
+            # Tier 2: Lexicographic user-confirmed preference (NEVER weighted-summed with capability score!)
+            matched_pref = (
+                confirmed_pref
+                if _pref_matches_candidate(
+                    confirmed_pref,
+                    alias=canonical_alias,
+                    model_id=model_id,
+                    family=cap.family,
+                    provider_id=provider_id,
+                )
+                else None
+            )
+            pref_penalty = 0 if matched_pref is not None else 1
+            pref_id = str(matched_pref["id"]) if matched_pref is not None else ""
+            if matched_pref is not None and not requested_effort and not is_low_quota:
+                pref_eff = str(matched_pref.get("preferred_effort") or "").strip().lower()
+                if pref_eff:
+                    if cap.effort_model_map:
+                        effort, clamped = clamp_effort(pref_eff, list(cap.effort_model_map.keys()))
+                        model_id = cap.effort_model_map.get(effort, model_id)
+                    else:
+                        effort, clamped = clamp_effort(pref_eff, cap.supported_efforts, allow_extra=True)
+
+            # Tier 3: Bounded verified-only capability score within same tier
+            active_rank_score = round(idx - (shadow_delta * 5.0), 4) if fb_mode == "active" else float(idx)
+
+            # Single-line transparent routing rationale (`route_why`)
+            label = cap.display_name or canonical_alias or model_id
+            if target or exact_model:
+                decision_tier = "explicit"
+                route_why = f"选用 {label} · 按本次显式指定"
+            elif matched_pref is not None:
+                decision_tier = "preference"
+                scope_zh = "当前项目" if matched_pref.get("scope_kind") == "workspace" else "全局"
+                route_why = f"选用 {label} · 命中{scope_zh}已确认偏好"
+            elif fb_mode == "active" and shadow_delta > 0.02:
+                decision_tier = "capability"
+                route_why = f"选用 {label} · 实测验证胜率领先 ({shadow_delta:+.2f})"
+            elif prefer_cross_family and same_family_penalty == 0:
+                decision_tier = "default"
+                route_why = f"选用 {label} · 跨家族独立复核"
+            else:
+                decision_tier = "default"
+                route_why = f"选用 {label} · {mode} 任务默认首选"
+
             meta = ROLE_META.get(canonical_alias, {"tag": ROUTES.get(mode, ROUTES["ask"])[2]})
             decisions.append(
                 (
-                    (paid_penalty, quota_bucket, same_family_penalty, active_rank_score, latency_bucket, cap.priority, st.priority, neg_ver),
+                    (
+                        paid_penalty,
+                        quota_bucket,
+                        same_family_penalty,
+                        pref_penalty,
+                        active_rank_score,
+                        latency_bucket,
+                        cap.priority,
+                        st.priority,
+                        neg_ver,
+                    ),
                     RouteDecision(
                         alias=canonical_alias,
                         provider_id=provider_id,
@@ -476,6 +567,10 @@ def select_candidates(
                         complexity_factors=list(assessment.factors),
                         shadow_delta=shadow_delta,
                         feedback_mode=fb_mode,
+                        decision_tier=decision_tier,
+                        route_why=route_why,
+                        preference_id=pref_id,
+                        scope_key=eff_scope,
                     ),
                 )
             )

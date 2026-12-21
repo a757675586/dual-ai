@@ -17,12 +17,14 @@ from dual_ai.budget import BudgetExhaustedError, BudgetLedger
 from dual_ai.events import RunEventBus, sanitize_run_id
 from dual_ai.experience_store import (
     add_candidate_lesson,
+    compute_workspace_scope,
     create_goal_run,
     finalize_goal_run,
     is_goal_cancel_requested,
     load_goal_run,
     record_goal_step,
     record_model_outcome,
+    record_routing_telemetry,
     request_goal_cancel,
     retrieve_active_lesson_hints,
     save_goal_evidence,
@@ -360,6 +362,7 @@ class GoalEngine:
         # Dry-run: validate contract, panel & budget without calling external LLMs or writing SQLite
         statuses = self._orch.check_all_status()
         notices = list(dict.fromkeys(n for st in statuses for n in st.notices))
+        scope_key = compute_workspace_scope(cwd or os.getcwd())
         # Build task-class-aware cross-family panel (1 top candidate per distinct family)
         # so coding/debug goals assign Codex as primary solver and Claude/Gemini as blind co-solver/critic,
         # while arch/review goals naturally promote Carbon/Opus first.
@@ -373,6 +376,8 @@ class GoalEngine:
             excluded=excluded or (),
             allow_paid_fallback=bool(self._orch.config.get("allow_paid_fallback", False)),
             routing_config=self._orch.config.get("routing"),
+            scope_key=scope_key,
+            experience_db_path=self._db_path,
         )
         panel = []
         seen_panel_families: set[str] = set()
@@ -385,7 +390,9 @@ class GoalEngine:
             if len(panel) >= 3:
                 break
         solver_n = max(1, min(int(contract.budget.get("solvers", 2)), 2, len(panel)))
-        active_hints, hint_block = retrieve_active_lesson_hints(task_class, db_path=self._db_path)
+        active_hints, hint_block = retrieve_active_lesson_hints(
+            task_class, scope_key=scope_key, db_path=self._db_path
+        )
 
         if dry_run:
             return {
@@ -1128,12 +1135,24 @@ class GoalEngine:
                     if key in seen_models:
                         continue
                     seen_models.add(key)
+                    verify_scope = compute_workspace_scope(work_dir)
                     record_model_outcome(
                         model=key[0],
                         family=key[1],
                         task_class=contract.task_class,
                         role="solver",
                         verified_success=(v_state == VerifyState.VERIFIED),
+                        scope_key=verify_scope,
+                        db_path=self._db_path,
+                    )
+                    record_routing_telemetry(
+                        scope_key=verify_scope,
+                        task_class=contract.task_class,
+                        chosen_model=key[0],
+                        decision_tier="capability",
+                        was_override=False,
+                        aborted=False,
+                        verified_pass=(v_state == VerifyState.VERIFIED),
                         db_path=self._db_path,
                     )
 

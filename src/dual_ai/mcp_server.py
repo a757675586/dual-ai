@@ -554,13 +554,13 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "dual_ai_memory",
         "description": (
-            "Read-only access to Dual AI Swarm structured evolution metrics and verified lessons. "
-            "Mutations (promote/retire/purge) are strictly blocked from LLM tools and require trusted user CLI/UI."
+            "Read-only access to Dual AI Swarm structured evolution metrics, habit inbox, confirmed preferences and verified lessons. "
+            "Mutations (promote/retire/purge/apply_pref/mute_pref/forget_pref) are strictly blocked from LLM tools and require trusted user CLI/UI."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["stats", "list"], "default": "stats"},
+                "action": {"type": "string", "enum": ["stats", "list", "inbox", "prefs"], "default": "stats"},
                 "status": {"type": "string", "enum": ["candidate", "active", "retired"]},
                 "task_class": {"type": "string"},
             },
@@ -570,7 +570,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dual_ai_app_memory_stats",
-        "description": "App-only: inspect Goal evolution metrics, candidate/active lessons, and verified routing sample breakdown.",
+        "description": "App-only: inspect Goal evolution metrics, habit inbox, confirmed preferences, lessons, and acceptance KPIs.",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -580,13 +580,30 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dual_ai_app_memory_action",
-        "description": "App-only: user-trusted mutation on structured lessons (promote/retire/purge) or routing feedback mode.",
+        "description": "App-only: user-trusted mutation on lessons, habit inbox candidates, confirmed preferences, and learning pause.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["promote", "retire", "purge"]},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "promote",
+                        "retire",
+                        "purge",
+                        "apply_pref",
+                        "apply_pref_global",
+                        "mute_pref",
+                        "forget_pref",
+                        "record_override",
+                        "record_ignore",
+                    ],
+                },
                 "lesson_id": {"type": "string"},
                 "contradict": {"type": "boolean", "default": False},
+                "task_class": {"type": "string"},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
+                "scope_key": {"type": "string"},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -1607,11 +1624,18 @@ def handle_mcp_request(
                 )
 
             if name == "dual_ai_memory":
-                from dual_ai.experience_store import get_evolution_stats, list_lessons
+                from dual_ai.experience_store import (
+                    get_evolution_stats,
+                    list_active_preferences,
+                    list_habit_inbox,
+                    list_lessons,
+                )
 
                 act = str(args_copy.get("action") or "stats").strip().lower()
-                if act not in ("stats", "list"):
-                    raise SecurityError("安全隔离：模型可见工具 dual_ai_memory 仅允许只读查询（stats/list），禁止自主批准或清空经验。")
+                if act not in ("stats", "list", "inbox", "prefs"):
+                    raise SecurityError(
+                        "安全隔离：模型可见工具 dual_ai_memory 仅允许只读查询（stats/list/inbox/prefs），禁止自主批准、修改偏好或清空经验。"
+                    )
                 if act == "list":
                     res = redact_obj(
                         {
@@ -1623,6 +1647,10 @@ def handle_mcp_request(
                             ),
                         }
                     )
+                elif act == "inbox":
+                    res = redact_obj({"ok": True, "habit_inbox": list_habit_inbox()})
+                elif act == "prefs":
+                    res = redact_obj({"ok": True, "active_preferences": list_active_preferences()})
                 else:
                     res = redact_obj({"ok": True, "evolution": get_evolution_stats()})
                 return ok(
@@ -1647,9 +1675,14 @@ def handle_mcp_request(
 
             if name == "dual_ai_app_memory_action":
                 from dual_ai.experience_store import (
+                    apply_habit_candidate,
+                    compute_workspace_scope,
+                    forget_user_method,
                     get_evolution_stats,
+                    mute_habit_candidate,
                     promote_lesson,
                     purge_experience_store,
+                    record_habit_signal,
                     retire_lesson,
                 )
 
@@ -1665,6 +1698,29 @@ def handle_mcp_request(
                     res = retire_lesson(lid, contradict=bool(args_copy.get("contradict", False)))
                 elif act == "purge":
                     res = purge_experience_store()
+                elif act in ("apply_pref", "apply_pref_global"):
+                    if not lid:
+                        raise ValueError(f"{act} 需要 lesson_id (method_id)")
+                    res = apply_habit_candidate(lid, target_scope="global" if act == "apply_pref_global" else "workspace")
+                elif act == "mute_pref":
+                    if not lid:
+                        raise ValueError("mute_pref 需要 lesson_id (method_id)")
+                    res = mute_habit_candidate(lid, mute_days=30)
+                elif act == "forget_pref":
+                    if not lid:
+                        raise ValueError("forget_pref 需要 lesson_id (method_id)")
+                    res = forget_user_method(lid)
+                elif act in ("record_override", "record_ignore"):
+                    paused = bool((cfg.get("routing") or {}).get("learning_paused", False))
+                    sk = str(args_copy.get("scope_key") or "").strip() or compute_workspace_scope(os.getcwd())
+                    res = record_habit_signal(
+                        scope_key=sk,
+                        task_class=str(args_copy.get("task_class") or "auto"),
+                        signal_type="manual_override" if act == "record_override" else "explicit_reject",
+                        chosen_model=str(args_copy.get("model") or lid or "").strip(),
+                        chosen_effort=str(args_copy.get("effort") or "").strip(),
+                        paused=paused,
+                    )
                 else:
                     raise ValueError(f"Unknown memory action: {act}")
                 ev = redact_obj(get_evolution_stats())

@@ -591,22 +591,56 @@ def _handle_goal(argv: list[str], *, default_leader: str = "cli") -> int:
 
 def _handle_memory(argv: list[str]) -> int:
     try:
+        from dual_ai.config import load_config, update_runtime_settings
         from dual_ai.experience_store import (
+            apply_habit_candidate,
+            compute_workspace_scope,
+            forget_user_method,
             get_evolution_stats,
+            list_active_preferences,
+            list_habit_inbox,
             list_lessons,
+            mute_habit_candidate,
             promote_lesson,
             purge_experience_store,
+            record_habit_signal,
             retire_lesson,
         )
 
         parser = argparse.ArgumentParser(
             prog="dual-ai memory",
-            description="管理结构化经验记忆与实测路由反馈（仅用户可信本地入口可批准/停用/清空）。",
+            description="管理结构化经验记忆、习惯收件箱与两层作用域偏好（仅用户可信本地入口可修改）。",
         )
-        parser.add_argument("action", nargs="?", default="stats", choices=("stats", "list", "promote", "retire", "purge"))
-        parser.add_argument("target_id", nargs="?", default="", help="经验条目 ID（promote/retire）")
+        parser.add_argument(
+            "action",
+            nargs="?",
+            default="stats",
+            choices=(
+                "stats",
+                "list",
+                "inbox",
+                "prefs",
+                "promote",
+                "retire",
+                "purge",
+                "apply_pref",
+                "apply_pref_global",
+                "mute_pref",
+                "forget_pref",
+                "record_override",
+                "record_ignore",
+                "pause",
+                "resume",
+            ),
+        )
+        parser.add_argument("target_id", nargs="?", default="", help="条目 ID（lesson_id / method_id）")
         parser.add_argument("--status", default="", choices=("", "candidate", "active", "retired"))
         parser.add_argument("--contradict", action="store_true", help="停用时同时记录反证计数")
+        parser.add_argument("--global", dest="to_global", action="store_true", help="显式提升至全局偏好")
+        parser.add_argument("--task-class", default="auto", help="任务类型（record_override/record_ignore）")
+        parser.add_argument("--model", default="", help="目标模型/别名（record_override/record_ignore）")
+        parser.add_argument("--effort", default="", help="思考强度（record_override）")
+        parser.add_argument("--scope", default="", help="作用域键（ws:... 或 global）")
         opts = parser.parse_args(argv)
 
         if opts.action == "stats":
@@ -615,15 +649,23 @@ def _handle_memory(argv: list[str]) -> int:
         if opts.action == "list":
             _print_json({"ok": True, "lessons": redact_obj(list_lessons(status=opts.status or None, limit=50))})
             return 0
-        if opts.action in ("promote", "retire", "purge"):
-            if os.environ.get("DUAL_AI_WORKER") or os.environ.get("DUAL_AI_HOST_EXEC"):
-                _print_json(
-                    {
-                        "ok": False,
-                        "error": "安全隔离：禁止在协作者（DUAL_AI_WORKER）或 HOST_EXEC 验证子进程中修改经验库（promote/retire/purge）。",
-                    }
-                )
-                return 1
+        if opts.action == "inbox":
+            _print_json({"ok": True, "habit_inbox": redact_obj(list_habit_inbox())})
+            return 0
+        if opts.action == "prefs":
+            _print_json({"ok": True, "active_preferences": redact_obj(list_active_preferences())})
+            return 0
+
+        # Privilege separation: ALL mutating memory/habit actions blocked inside worker or HOST_EXEC context
+        if os.environ.get("DUAL_AI_WORKER") or os.environ.get("DUAL_AI_HOST_EXEC"):
+            _print_json(
+                {
+                    "ok": False,
+                    "error": "安全隔离：禁止在协作者（DUAL_AI_WORKER）或 HOST_EXEC 验证子进程中修改经验库或习惯偏好。",
+                }
+            )
+            return 1
+
         if opts.action == "promote":
             if not opts.target_id:
                 _print_json({"ok": False, "error": "请提供 lesson_id"})
@@ -642,6 +684,49 @@ def _handle_memory(argv: list[str]) -> int:
             res = purge_experience_store()
             _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
             return 0 if res.get("ok") else 1
+        if opts.action in ("apply_pref", "apply_pref_global"):
+            if not opts.target_id:
+                _print_json({"ok": False, "error": "请提供 method_id"})
+                return 2
+            t_scope = "global" if (opts.action == "apply_pref_global" or opts.to_global) else "workspace"
+            res = apply_habit_candidate(opts.target_id, target_scope=t_scope)
+            _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
+            return 0 if res.get("ok") else 1
+        if opts.action == "mute_pref":
+            if not opts.target_id:
+                _print_json({"ok": False, "error": "请提供 method_id"})
+                return 2
+            res = mute_habit_candidate(opts.target_id, mute_days=30)
+            _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
+            return 0 if res.get("ok") else 1
+        if opts.action == "forget_pref":
+            if not opts.target_id:
+                _print_json({"ok": False, "error": "请提供 method_id"})
+                return 2
+            res = forget_user_method(opts.target_id)
+            _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
+            return 0 if res.get("ok") else 1
+        if opts.action in ("record_override", "record_ignore"):
+            cfg = load_config()
+            paused = bool((cfg.get("routing") or {}).get("learning_paused", False))
+            sk = opts.scope.strip() or compute_workspace_scope(os.getcwd())
+            sig_type = "manual_override" if opts.action == "record_override" else "explicit_reject"
+            mdl = opts.model.strip() or opts.target_id.strip()
+            res = record_habit_signal(
+                scope_key=sk,
+                task_class=opts.task_class,
+                signal_type=sig_type,
+                chosen_model=mdl,
+                chosen_effort=opts.effort.strip(),
+                paused=paused,
+            )
+            _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
+            return 0 if res.get("ok") else 1
+        if opts.action in ("pause", "resume"):
+            new_paused = opts.action == "pause"
+            update_runtime_settings(routing={"learning_paused": new_paused})
+            _print_json({"ok": True, "learning_paused": new_paused, "evolution": redact_obj(get_evolution_stats())})
+            return 0
         return 1
     except Exception as exc:
         _print_json({"ok": False, "error": redact_secrets(str(exc))})

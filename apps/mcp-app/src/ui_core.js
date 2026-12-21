@@ -507,7 +507,7 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
-  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.3.0";
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.4.0";
   if (isDesktop) document.body.classList.add("is-desktop");
 
   const storedTheme = (() => {
@@ -630,6 +630,13 @@ export function mountDualAIGlassUI(bridge) {
     lastSessionsUserScrollMs: 0,
     goalState: null,
     goalDrawerOpen: false,
+    routeWhy: "",
+    routeDecisionTier: "",
+    routePrefId: "",
+    routeScopeKey: "",
+    routeTaskClass: "",
+    routeOverrideOpen: false,
+    routeWhyToast: "",
     evolutionStats: null,
     memoryBanner: null,
     confirmPurgeMemory: false,
@@ -1406,6 +1413,7 @@ export function mountDualAIGlassUI(bridge) {
   });
   const sessionsBar = el("div", { class: "rt-sessions" }, [sessionsBadge, sessionsList, sessionsAutoBtn]);
   const goalStripWrap = el("div", { class: "goal-strip-wrap hidden" });
+  const routeWhyWrap = el("div", { class: "route-why-bar hidden" });
 
   const rtCard = el("section", { class: "rt-card" }, [
     el("div", { class: "rt-head" }, [
@@ -1417,6 +1425,7 @@ export function mountDualAIGlassUI(bridge) {
     ]),
     sessionsBar,
     goalStripWrap,
+    routeWhyWrap,
     stageEl,
     emptySlot,
     logWrap,
@@ -2096,6 +2105,13 @@ export function mountDualAIGlassUI(bridge) {
       state.openSteps.clear();
       state.goalState = p.goal_state && typeof p.goal_state === "object" ? { ...p.goal_state } : null;
       state.goalDrawerOpen = false;
+      state.routeWhy = "";
+      state.routeDecisionTier = "";
+      state.routePrefId = "";
+      state.routeScopeKey = "";
+      state.routeTaskClass = String(p.mode || "");
+      state.routeOverrideOpen = false;
+      state.routeWhyToast = "";
       if (Array.isArray(p.roster) && p.roster.length) state.status.roster = p.roster;
       if (typeof p.provider_count === "number") state.status.provider_count = p.provider_count;
       if (typeof p.model_count === "number") state.status.model_count = p.model_count;
@@ -2135,6 +2151,11 @@ export function mountDualAIGlassUI(bridge) {
       if (p.upgrade_mode) state.mode = String(p.upgrade_mode);
       if (p.workspace && !state.workspace) state.workspace = String(p.workspace);
       if (p.dialog_title && !state.dialogTitle) state.dialogTitle = String(p.dialog_title);
+      if (p.route_why) state.routeWhy = String(p.route_why);
+      if (p.decision_tier) state.routeDecisionTier = String(p.decision_tier);
+      if (p.preference_id !== undefined) state.routePrefId = String(p.preference_id || "");
+      if (p.scope_key) state.routeScopeKey = String(p.scope_key);
+      if (p.task_class) state.routeTaskClass = String(p.task_class);
       const cands = Array.isArray(p.candidates) ? p.candidates : [];
       if (cands.length) {
         state.candidates = cands;
@@ -2717,6 +2738,85 @@ export function mountDualAIGlassUI(bridge) {
           );
         }
         goalStripWrap.appendChild(drawer);
+      }
+    }
+
+    // Single-line Transparent Routing Rationale (`route_why`) + Quick Override / Ignore bar
+    routeWhyWrap.textContent = "";
+    const showWhy = !idle && Boolean(state.routeWhy || state.routeWhyToast);
+    routeWhyWrap.classList.toggle("hidden", !showWhy);
+    if (showWhy) {
+      const mainText = state.routeWhyToast || state.routeWhy;
+      const whyActions = [
+        el("button", {
+          class: "route-why-btn",
+          type: "button",
+          text: state.routeOverrideOpen ? L("收起", "Close") : L("改选", "Switch"),
+          onClick: () => {
+            state.routeOverrideOpen = !state.routeOverrideOpen;
+            renderRouteCard();
+          },
+        }),
+        el("button", {
+          class: "route-why-btn",
+          type: "button",
+          text: L("本次忽略", "Ignore once"),
+          onClick: async () => {
+            const firstAlias = (state.candidates[0] && (state.candidates[0].alias || state.candidates[0].model)) || "";
+            state.routeOverrideOpen = false;
+            state.routeWhyToast = L("已记录本次忽略信号（不影响能力实测分）", "Recorded ignore signal (capability score untouched)");
+            renderRouteCard();
+            if (bridge.memoryAction && firstAlias) {
+              try {
+                await bridge.memoryAction({
+                  action: "record_ignore",
+                  model: firstAlias,
+                  task_class: state.routeTaskClass || state.mode || "auto",
+                  scope_key: state.routeScopeKey || "",
+                });
+              } catch (_) {}
+            }
+          },
+        }),
+      ];
+      routeWhyWrap.appendChild(
+        el("div", { class: "route-why-text" }, [
+          el("span", { text: mainText }),
+        ])
+      );
+      routeWhyWrap.appendChild(el("div", { class: "route-why-actions" }, whyActions));
+      if (state.routeOverrideOpen) {
+        const opts = (state.candidates.length ? state.candidates.slice(0, 4).map((c) => c.alias || c.model) : ["codex", "opus", "carbon", "neon"]).filter(Boolean);
+        const uniqueOpts = Array.from(new Set(opts));
+        routeWhyWrap.appendChild(
+          el(
+            "div",
+            { class: "route-why-picker" },
+            uniqueOpts.map((aliasKey) =>
+              el("button", {
+                class: "route-why-pill",
+                type: "button",
+                text: aliasKey,
+                onClick: async () => {
+                  state.routeOverrideOpen = false;
+                  state.routeWhyToast = L(`已记录偏好改选：${aliasKey}（跨 3 天复现后进收件箱）`, `Logged override: ${aliasKey} (inbox after ≥3 days)`);
+                  renderRouteCard();
+                  if (bridge.memoryAction) {
+                    try {
+                      const r = await bridge.memoryAction({
+                        action: "record_override",
+                        model: aliasKey,
+                        task_class: state.routeTaskClass || state.mode || "auto",
+                        scope_key: state.routeScopeKey || "",
+                      });
+                      if (r && r.evolution) state.evolutionStats = r.evolution;
+                    } catch (_) {}
+                  }
+                },
+              })
+            )
+          )
+        );
       }
     }
 
@@ -4450,13 +4550,14 @@ export function mountDualAIGlassUI(bridge) {
     }
   }
 
-  async function triggerMemoryAction(action, lessonId = "", contradict = false) {
+  async function triggerMemoryAction(action, lessonId = "", contradict = false, extra = null) {
     if (!bridge.memoryAction) return;
     state.busyAction = `mem-${action}`;
     state.memoryBanner = null;
     renderSettings();
     try {
-      const res = await bridge.memoryAction({ action, lesson_id: lessonId, contradict });
+      const payload = { action, lesson_id: lessonId, contradict, ...(extra || {}) };
+      const res = await bridge.memoryAction(payload);
       if (res && res.evolution) state.evolutionStats = res.evolution;
       if (res && res.ok === false) {
         state.memoryBanner = { ok: false, text: res.error || L("记忆操作失败", "Memory action failed") };
@@ -4465,7 +4566,11 @@ export function mountDualAIGlassUI(bridge) {
         const msgMap = {
           promote: L("已批准该条结构化经验，后续同类 Goal 任务将作为围栏参考注入。", "Approved lesson for future bounded untrusted_hint retrieval."),
           retire: L("已停用/驳回该条经验。", "Retired lesson."),
-          purge: L("已清空所有结构化目标与经验记录。", "Cleared all structured goal & experience records."),
+          purge: L("已清空所有结构化目标、偏好与经验记录。", "Cleared all structured goal, preference & experience records."),
+          apply_pref: L("已将该偏好应用到当前项目（不扩散至其他仓库）。", "Applied preference to current workspace only."),
+          apply_pref_global: L("已显式提升为全局确认偏好。", "Explicitly promoted preference to Global."),
+          mute_pref: L("已静默该习惯建议 30 天，不再重复打扰。", "Muted habit suggestion for 30 days."),
+          forget_pref: L("已永久遗忘该条偏好规则。", "Permanently forgotten preference."),
         };
         state.memoryBanner = { ok: true, text: msgMap[action] || L("操作已完成。", "Done.") };
       }
@@ -4487,26 +4592,50 @@ export function mountDualAIGlassUI(bridge) {
       highest_level: "L1",
       model_outcomes: { verified_samples: 0, observation_samples: 0, top: [] },
       lessons: { candidate: 0, active: 0, retired: 0 },
+      metrics: { total_routed: 0, override_rate_pct: 0, abort_rate_pct: 0, verified_pass1_pct: 0, verified_total: 0 },
+      habit_inbox: [],
+      active_preferences: [],
       candidate_lessons: [],
       active_lessons: [],
     };
     const rt = (state.runtime && state.runtime.routing) || {};
     const fbMode = String(rt.feedback_mode || "shadow").toLowerCase();
+    const learningPaused = Boolean(rt.learning_paused);
     const busy = Boolean(state.busyAction && (state.busyAction.startsWith("mem-") || state.busyAction === "runtime"));
     const mo = ev.model_outcomes || {};
     const vSamples = safeNum(mo.verified_samples);
     const oSamples = safeNum(mo.observation_samples);
+    const met = ev.metrics || {};
+    const inbox = Array.isArray(ev.habit_inbox) ? ev.habit_inbox : [];
+    const activePrefs = Array.isArray(ev.active_preferences) ? ev.active_preferences : [];
     const cands = Array.isArray(ev.candidate_lessons) ? ev.candidate_lessons : [];
     const actives = Array.isArray(ev.active_lessons) ? ev.active_lessons : [];
-    const hasData = safeNum(ev.total_goals) > 0 || cands.length > 0 || actives.length > 0 || vSamples + oSamples > 0;
+    const hasData =
+      safeNum(ev.total_goals) > 0 ||
+      cands.length > 0 ||
+      actives.length > 0 ||
+      inbox.length > 0 ||
+      activePrefs.length > 0 ||
+      vSamples + oSamples > 0 ||
+      safeNum(met.total_routed) > 0;
 
     container.appendChild(
       el("div", { class: "settings-head" }, [
         el("div", { class: "settings-head-left" }, [
           el("span", { class: "settings-title", text: L("进化与记忆", "Evolution & Memory") }),
           el("span", { class: "goal-lvl-chip", text: String(ev.highest_level || "L1") }),
+          ...(inbox.length
+            ? [el("span", { class: "habit-scope-badge", text: L(`收件箱 ${inbox.length}`, `Inbox ${inbox.length}`) })]
+            : []),
         ]),
         el("div", { class: "action-row" }, [
+          el("button", {
+            class: "glass-btn" + (learningPaused ? "" : " active"),
+            type: "button",
+            disabled: busy,
+            text: learningPaused ? L("已暂停学习", "Learning Paused") : L("习惯学习中", "Learning On"),
+            onClick: () => saveRuntimePatch({ routing: { learning_paused: !learningPaused } }, { bannerKey: "memoryBanner" }),
+          }),
           ...(state.confirmPurgeMemory
             ? [
                 el("button", {
@@ -4547,8 +4676,8 @@ export function mountDualAIGlassUI(bridge) {
       el("div", {
         class: "evo-sub",
         text: L(
-          "Goal 闭环路线：L1 多模型合议 → L2 契约对抗 → L3 HOST_EXEC 实测闭环 → L4 经验复用（仅实测样本计入路由权重，防假共识回音室）",
-          "Goal closed-loop ladder: L1 Consensus → L2 Contracted Debate → L3 HOST_EXEC Verified → L4 Verified Reuse (only HOST_EXEC samples train routing)"
+          "双轨解耦（两层隔离：当前工作区 / 全局手动提升）· 三级字典序路由：硬约束 → 用户已确认偏好 → HOST_EXEC 实测能力分（零随机探索、零毒信号污染）",
+          "Two-track decoupled (Workspace / explicit Global) · Lexicographic routing: Hard Guards → Confirmed Preference → HOST_EXEC Capability (zero random drift)"
         ),
       })
     );
@@ -4566,23 +4695,23 @@ export function mountDualAIGlassUI(bridge) {
     const kpis = [
       {
         val: String(ev.highest_level || "L1"),
-        lbl: L("当前阶梯", "Ladder Tier"),
+        lbl: L("闭环阶梯", "Ladder Tier"),
         title: L("L1合议 / L2契约 / L3实测 / L4经验复用", "L1 Consensus / L2 Contract / L3 Verified / L4 Reuse"),
       },
       {
-        val: safeNum(ev.total_goals) > 0 ? `${safeNum(ev.verified_rate_pct)}%` : "—",
-        lbl: L("实测闭环率", "Verified Rate"),
-        title: L(`已实测 ${safeNum(ev.verified_goals)} / 总计 ${safeNum(ev.total_goals)} 次 Goal`, `${safeNum(ev.verified_goals)} verified / ${safeNum(ev.total_goals)} goals`),
+        val: safeNum(met.total_routed) > 0 ? `${safeNum(met.override_rate_pct)}%` : "—",
+        lbl: L("主动覆写率", "Override Rate"),
+        title: L(`共 ${safeNum(met.total_routed)} 次路由，越低表示默认推荐越贴合习惯`, `${safeNum(met.total_routed)} routed; lower means better alignment`),
       },
       {
-        val: `${vSamples} / ${oSamples}`,
-        lbl: L("实测 / 仅合议", "Verified / Obs"),
-        title: L(`路由实绩样本：HOST_EXEC 实测 ${vSamples} 条（计入权重），仅合议 ${oSamples} 条（weight=0 不计入）`, `Verified samples: ${vSamples} (weighted); Consensus-only observations: ${oSamples} (weight=0)`),
+        val: safeNum(met.verified_total) > 0 ? `${safeNum(met.verified_pass1_pct)}%` : `${vSamples}/${oSamples}`,
+        lbl: safeNum(met.verified_total) > 0 ? L("实测 Pass@1", "Verified Pass@1") : L("实测 / 仅合议", "Verified / Obs"),
+        title: L(`HOST_EXEC 实测样本 ${vSamples} 条（计入能力分），仅合议 ${oSamples} 条（weight=0）；会话中止率 ${safeNum(met.abort_rate_pct)}%`, `Verified: ${vSamples}; Obs: ${oSamples}; Abort rate: ${safeNum(met.abort_rate_pct)}%`),
       },
       {
-        val: `${actives.length} / ${cands.length}`,
-        lbl: L("生效 / 待审经验", "Active / Pending"),
-        title: L("所有经验需经用户明确批准才可生效，LLM 仅可只读查询", "Lessons require explicit user approval; LLMs have read-only access"),
+        val: `${activePrefs.length} / ${inbox.length}`,
+        lbl: L("偏好 / 收件箱", "Prefs / Inbox"),
+        title: L("全局收件箱最多 3 条（需跨 ≥3 自然日且 ≥2 会话），7 天未处理自动过期", "Max 3 inbox items (≥3 days & ≥2 sessions), auto-expires in 7d"),
       },
     ];
     container.appendChild(
@@ -4607,8 +4736,8 @@ export function mountDualAIGlassUI(bridge) {
             el("div", {
               class: "pref-sub",
               text: L(
-                "仅当 HOST_EXEC 实测样本 ≥ 5 时生效，幅度钳制 ±20% 且永不越过额度与付费护栏。",
-                "Requires ≥5 HOST_EXEC verified samples; clamped to ±20% after all hard billing/quota guards."
+                "仅当 HOST_EXEC 实测样本 ≥ 5 时生效，幅度钳制 ±20%，严格位于硬约束与用户确认偏好之后。",
+                "Requires ≥5 HOST_EXEC verified samples; clamped to ±20% strictly after hard guards & user preferences."
               ),
             }),
           ]),
@@ -4630,6 +4759,101 @@ export function mountDualAIGlassUI(bridge) {
         ]),
       ])
     );
+
+    // v1.4.0 Low-Noise Habit Inbox (max 3 items, ≥3 days & ≥2 sessions, 7d TTL, 30d mute)
+    if (inbox.length) {
+      container.appendChild(
+        el("div", {
+          class: "gw-sub-head",
+          text: L(`习惯收件箱 · 待确认 (${inbox.length}/3)`, `Habit Inbox · Pending (${inbox.length}/3)`),
+        })
+      );
+      container.appendChild(
+        el(
+          "div",
+          { class: "evo-lesson-list" },
+          inbox.map((item) =>
+            el("div", { class: "evo-lesson-row" }, [
+              el("div", { class: "evo-lesson-body" }, [
+                el("div", { class: "evo-lesson-text", text: item.title || `${item.task_class} → ${item.preferred_model}` }),
+                el("div", {
+                  class: "evo-lesson-meta tabular",
+                  text: L(
+                    `跨 ${safeNum(item.support_days)} 天 · ${safeNum(item.support_sessions)} 会话 · ${safeNum(item.expires_in_days)} 天后自动过期`,
+                    `${safeNum(item.support_days)} days · ${safeNum(item.support_sessions)} sessions · expires in ${safeNum(item.expires_in_days)}d`
+                  ),
+                }),
+              ]),
+              el("div", { class: "evo-lesson-actions" }, [
+                el("button", {
+                  class: "glass-btn primary",
+                  type: "button",
+                  disabled: busy,
+                  text: L("应用当前项目", "Workspace"),
+                  onClick: () => triggerMemoryAction("apply_pref", item.id, false),
+                }),
+                el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: busy,
+                  text: L("提升至全局", "Global"),
+                  onClick: () => triggerMemoryAction("apply_pref_global", item.id, false),
+                }),
+                el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: busy,
+                  text: L("不再建议", "Mute 30d"),
+                  onClick: () => triggerMemoryAction("mute_pref", item.id, false),
+                }),
+              ]),
+            ])
+          )
+        )
+      );
+    }
+
+    // Confirmed Active Preferences (Workspace / Global isolated)
+    if (activePrefs.length) {
+      container.appendChild(
+        el("div", {
+          class: "gw-sub-head",
+          text: L(`已确认路由偏好 (${activePrefs.length})`, `Confirmed Preferences (${activePrefs.length})`),
+        })
+      );
+      container.appendChild(
+        el(
+          "div",
+          { class: "evo-lesson-list" },
+          activePrefs.slice(0, 8).map((item) =>
+            el("div", { class: "evo-lesson-row" }, [
+              el("div", { class: "evo-lesson-body" }, [
+                el("div", { class: "evo-lesson-text" }, [
+                  el("span", {
+                    class: "habit-scope-badge",
+                    text: item.scope_kind === "global" ? L("全局", "Global") : L("当前项目", "Workspace"),
+                  }),
+                  el("span", { text: ` ${item.title || `${item.task_class} → ${item.preferred_model}`}` }),
+                ]),
+                el("div", {
+                  class: "evo-lesson-meta tabular",
+                  text: `${item.task_class} · ${item.preferred_model}${item.preferred_effort ? `/${item.preferred_effort}` : ""} · ${L(`命中 ${safeNum(item.uses)} 次`, `${safeNum(item.uses)} hits`)}`,
+                }),
+              ]),
+              el("div", { class: "evo-lesson-actions" }, [
+                el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: busy,
+                  text: L("遗忘", "Forget"),
+                  onClick: () => triggerMemoryAction("forget_pref", item.id, false),
+                }),
+              ]),
+            ])
+          )
+        )
+      );
+    }
 
     // Pending Candidate Lessons (explicit user approval gate!)
     if (cands.length) {
@@ -6819,6 +7043,13 @@ export function mountDualAIGlassUI(bridge) {
       state.openSteps.clear();
       state.goalState = p.goal_state && typeof p.goal_state === "object" ? { ...p.goal_state } : null;
       state.goalDrawerOpen = false;
+      state.routeWhy = "";
+      state.routeDecisionTier = "";
+      state.routePrefId = "";
+      state.routeScopeKey = "";
+      state.routeTaskClass = String(p.mode || "");
+      state.routeOverrideOpen = false;
+      state.routeWhyToast = "";
       state.running = false;
       evs.forEach((ev) => applyEvent(ev, { live: false, updateLiveCursor: false }));
       // Explicitly lock running=false AFTER applying replay events so unclosed history never spins forever

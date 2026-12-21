@@ -657,9 +657,14 @@ def _make_handler(broker: HudBroker, html_template: str):
             if path == "/api/memory/action":
                 try:
                     from dual_ai.experience_store import (
+                        apply_habit_candidate,
+                        compute_workspace_scope,
+                        forget_user_method,
                         get_evolution_stats,
+                        mute_habit_candidate,
                         promote_lesson,
                         purge_experience_store,
+                        record_habit_signal,
                         retire_lesson,
                     )
 
@@ -671,6 +676,24 @@ def _make_handler(broker: HudBroker, html_template: str):
                         res = retire_lesson(lid, contradict=bool(body.get("contradict", False)))
                     elif act == "purge":
                         res = purge_experience_store()
+                    elif act in ("apply_pref", "apply_pref_global"):
+                        res = apply_habit_candidate(lid, target_scope="global" if act == "apply_pref_global" else "workspace")
+                    elif act == "mute_pref":
+                        res = mute_habit_candidate(lid, mute_days=30)
+                    elif act == "forget_pref":
+                        res = forget_user_method(lid)
+                    elif act in ("record_override", "record_ignore"):
+                        c = load_config()
+                        paused = bool((c.get("routing") or {}).get("learning_paused", False))
+                        sk = str(body.get("scope_key") or "").strip() or compute_workspace_scope(os.getcwd())
+                        res = record_habit_signal(
+                            scope_key=sk,
+                            task_class=str(body.get("task_class") or "auto"),
+                            signal_type="manual_override" if act == "record_override" else "explicit_reject",
+                            chosen_model=str(body.get("model") or lid or "").strip(),
+                            chosen_effort=str(body.get("effort") or "").strip(),
+                            paused=paused,
+                        )
                     else:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unknown memory action: {act}"})
                         return

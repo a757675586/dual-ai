@@ -529,6 +529,8 @@ class DualAIOrchestrator:
         wake_hud: bool | None = None,
         run_id: str | None = None,
         timeout_cap_sec: int | None = None,
+        cwd: str | Path | None = None,
+        ignore_preference: bool = False,
     ) -> dict[str, Any]:
         """Single smart-routed consultation with full 4-phase HUD telemetry."""
         self._guard_recursion()
@@ -581,6 +583,10 @@ class DualAIOrchestrator:
         statuses = self.check_all_status(provider_filter=provider_filter)
         notices = list(dict.fromkeys(n for st in statuses for n in st.notices))
         roster = self._build_roster_snapshot(statuses)
+        from dual_ai.experience_store import compute_workspace_scope, record_habit_signal, record_routing_telemetry
+
+        scope_key = compute_workspace_scope(cwd or os.getcwd())
+        rt_cfg = self.config.get("routing") if isinstance(self.config.get("routing"), dict) else {}
         candidates = select_candidates(
             resolved_mode,
             brief,
@@ -593,15 +599,21 @@ class DualAIOrchestrator:
             requested_effort=requested_effort,
             exact_model=exact_model,
             allow_paid_fallback=bool(self.config.get("allow_paid_fallback", False)),
-            routing_config=self.config.get("routing"),
+            routing_config=rt_cfg,
+            scope_key=scope_key,
+            ignore_preference=ignore_preference,
         )
 
+        top_why = candidates[0].route_why if candidates else ""
+        top_tier = candidates[0].decision_tier if candidates else "default"
+        top_pref_id = candidates[0].preference_id if candidates else ""
         bus.emit(
             "phase.route",
             phase="route",
             node="hub",
             summary=(
-                f"智能分流候选：{' → '.join(f'{c.alias}({c.model}/{c.effort})' for c in candidates[:3])}"
+                top_why
+                or f"智能分流候选：{' → '.join(f'{c.alias}({c.model}/{c.effort})' for c in candidates[:3])}"
                 if candidates
                 else "无可用匹配协作者"
             ),
@@ -611,6 +623,11 @@ class DualAIOrchestrator:
                 "provider_count": sum(1 for st in statuses if st.available),
                 "model_count": sum(len(st.models) for st in statuses if st.available),
                 "candidates": [c.to_dict() for c in candidates],
+                "route_why": top_why,
+                "decision_tier": top_tier,
+                "preference_id": top_pref_id,
+                "scope_key": scope_key,
+                "task_class": resolved_mode,
             },
         )
 
@@ -668,6 +685,27 @@ class DualAIOrchestrator:
                     files=file_list,
                     timeout_cap_sec=rem_cap,
                 )
+                if self._persist_telemetry:
+                    is_manual_override = bool(target or exact_model or requested_effort)
+                    record_routing_telemetry(
+                        scope_key=scope_key,
+                        task_class=resolved_mode,
+                        chosen_model=worker_res.model,
+                        decision_tier=decision.decision_tier,
+                        was_override=is_manual_override,
+                        aborted=False,
+                        preference_id=decision.preference_id,
+                    )
+                    if is_manual_override and not bool(rt_cfg.get("learning_paused", False)):
+                        record_habit_signal(
+                            scope_key=scope_key,
+                            task_class=resolved_mode,
+                            signal_type="manual_override",
+                            chosen_model=decision.alias or worker_res.model,
+                            chosen_effort=decision.effort if requested_effort else "",
+                            session_key=run_id,
+                            paused=bool(rt_cfg.get("learning_paused", False)),
+                        )
                 bus.emit(
                     "phase.changed" if attached else "run.completed",
                     phase="verify",
@@ -676,7 +714,7 @@ class DualAIOrchestrator:
                     effort=worker_res.effort,
                     summary=f"已完成复核（{worker_res.alias} · {worker_res.model} · {worker_res.duration_ms}ms），交由负责人验收。",
                     files=file_list,
-                    payload={"result": worker_res.to_dict()},
+                    payload={"result": worker_res.to_dict(), "route_why": decision.route_why},
                 )
                 return dict(
                     report,
@@ -685,6 +723,9 @@ class DualAIOrchestrator:
                     model=worker_res.model,
                     effort=worker_res.effort,
                     routing_reason=worker_res.routing_reason,
+                    route_why=decision.route_why,
+                    decision_tier=decision.decision_tier,
+                    scope_key=scope_key,
                     duration_ms=worker_res.duration_ms,
                     usage=worker_res.usage,
                     response=worker_res.response,
@@ -731,6 +772,8 @@ class DualAIOrchestrator:
         wake_hud: bool | None = None,
         run_id: str | None = None,
         timeout_cap_sec: int | None = None,
+        cwd: str | Path | None = None,
+        ignore_preference: bool = False,
     ) -> dict[str, Any]:
         """Blind parallel multi-family debate: workers answer independently without seeing each other."""
         self._guard_recursion()
@@ -887,6 +930,8 @@ class DualAIOrchestrator:
         wake_hud: bool | None = None,
         run_id: str | None = None,
         timeout_cap_sec: int | None = None,
+        cwd: str | Path | None = None,
+        ignore_preference: bool = False,
     ) -> dict[str, Any]:
         """Multi-stage Swarm pipeline: 01 PLAN -> 02 IMPLEMENT/ANALYZE -> 03 INDEPENDENT REVIEW -> 04 VERIFY."""
         self._guard_recursion()

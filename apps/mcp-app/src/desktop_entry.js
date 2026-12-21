@@ -102,6 +102,10 @@ const ui = mountDualAIGlassUI({
       action: String((payload && payload.action) || ""),
       lessonId: payload && payload.lesson_id ? String(payload.lesson_id) : null,
       contradict: Boolean(payload && payload.contradict),
+      taskClass: payload && payload.task_class ? String(payload.task_class) : null,
+      model: payload && payload.model ? String(payload.model) : null,
+      effort: payload && payload.effort ? String(payload.effort) : null,
+      scopeKey: payload && payload.scope_key ? String(payload.scope_key) : null,
     });
   },
   async openDownloadedInstaller(path, expectedSha256) {

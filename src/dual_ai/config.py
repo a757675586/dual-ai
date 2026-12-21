@@ -250,6 +250,7 @@ def default_routing_config() -> dict[str, Any]:
         "gateway_auto_effort": True,  # auto-inject effort on gateway requests when client omits reasoning params
         "inject_stream_options": True,  # inject stream_options.include_usage on OpenAI chat streaming
         "feedback_mode": "shadow",  # "shadow" (observe only, default) | "active" (bounded ±20% verified boost) | "off"
+        "learning_paused": False,  # when True, pause habit signal capture cleanly
     }
 
 
@@ -335,6 +336,8 @@ def _sanitize_routing_config(raw: Any) -> dict[str, Any]:
             rt["gateway_auto_effort"] = bool(raw["gateway_auto_effort"])
         if "inject_stream_options" in raw:
             rt["inject_stream_options"] = bool(raw["inject_stream_options"])
+        if "learning_paused" in raw:
+            rt["learning_paused"] = bool(raw["learning_paused"])
     return rt
 
 

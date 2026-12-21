@@ -1278,19 +1278,62 @@ async fn get_memory_stats() -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn memory_action(action: String, lesson_id: Option<String>, contradict: Option<bool>) -> Result<Value, String> {
+async fn memory_action(
+    action: String,
+    lesson_id: Option<String>,
+    contradict: Option<bool>,
+    task_class: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    scope_key: Option<String>,
+) -> Result<Value, String> {
     let act = action.trim().to_ascii_lowercase();
-    if !matches!(act.as_str(), "promote" | "retire" | "purge") {
+    if !matches!(
+        act.as_str(),
+        "promote"
+            | "retire"
+            | "purge"
+            | "apply_pref"
+            | "apply_pref_global"
+            | "mute_pref"
+            | "forget_pref"
+            | "record_override"
+            | "record_ignore"
+    ) {
         return Err(format!("Unsupported memory action: {act}"));
     }
     let lid = lesson_id.unwrap_or_default().trim().to_string();
     let is_contra = contradict.unwrap_or(false);
+    let tc = task_class.unwrap_or_default().trim().to_string();
+    let mdl = model.unwrap_or_default().trim().to_string();
+    let eff = effort.unwrap_or_default().trim().to_string();
+    let sk = scope_key.unwrap_or_default().trim().to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let mut owned: Vec<String> = vec!["memory".into(), act.clone()];
-        if matches!(act.as_str(), "promote" | "retire") {
+        if matches!(
+            act.as_str(),
+            "promote" | "retire" | "apply_pref" | "apply_pref_global" | "mute_pref" | "forget_pref"
+        ) {
             owned.push(lid);
             if act == "retire" && is_contra {
                 owned.push("--contradict".into());
+            }
+        } else if matches!(act.as_str(), "record_override" | "record_ignore") {
+            if !tc.is_empty() {
+                owned.push("--task-class".into());
+                owned.push(tc);
+            }
+            if !mdl.is_empty() {
+                owned.push("--model".into());
+                owned.push(mdl);
+            }
+            if !eff.is_empty() {
+                owned.push("--effort".into());
+                owned.push(eff);
+            }
+            if !sk.is_empty() {
+                owned.push("--scope".into());
+                owned.push(sk);
             }
         }
         let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
