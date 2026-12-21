@@ -418,11 +418,10 @@ def discover_local_providers(*, import_missing: bool = False) -> dict[str, Any]:
         dismissed = set(cfg.get("dismissed_providers") or [])
         imported: list[str] = []
         for cand in detected:
-            if cand.id in existing_ids:
+            if cand.id in existing_ids or cand.id in dismissed:
                 continue
             provs.append(cand)
             existing_ids.add(cand.id)
-            dismissed.discard(cand.id)
             if cand.kind in HTTP_KINDS and cand.base_url:
                 bind_http_provider(cand)
             imported.append(cand.id)
@@ -575,6 +574,16 @@ def upsert_provider(payload: dict[str, Any]) -> dict[str, Any]:
                 allow_paid_fallback=allow_paid_fallback,
                 timeout_sec=existing.timeout_sec if existing else 200,
                 priority=priority,
+                pin_flagship=(
+                    str(payload.get("pin_flagship") or "").strip()[:120]
+                    if "pin_flagship" in payload
+                    else (existing.pin_flagship if existing else "")
+                ),
+                pin_fast=(
+                    str(payload.get("pin_fast") or "").strip()[:120]
+                    if "pin_fast" in payload
+                    else (existing.pin_fast if existing else "")
+                ),
                 extra=dict(existing.extra) if existing else {},
             )
 

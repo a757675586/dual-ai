@@ -1295,6 +1295,8 @@ async fn memory_action(
             | "purge"
             | "apply_pref"
             | "apply_pref_global"
+            | "pin_pref"
+            | "pin_pref_global"
             | "mute_pref"
             | "forget_pref"
             | "record_override"
@@ -1312,7 +1314,7 @@ async fn memory_action(
         let mut owned: Vec<String> = vec!["memory".into(), act.clone()];
         if matches!(
             act.as_str(),
-            "promote" | "retire" | "apply_pref" | "apply_pref_global" | "mute_pref" | "forget_pref"
+            "promote" | "retire" | "apply_pref" | "apply_pref_global" | "pin_pref" | "pin_pref_global" | "mute_pref" | "forget_pref"
         ) {
             owned.push(lid);
             if act == "retire" && is_contra {
@@ -1390,6 +1392,11 @@ async fn identity_action(payload: Value) -> Result<Value, String> {
                 }
                 if let Some(b) = payload.get("monthly_budget_usd").and_then(|v| v.as_f64()) {
                     owned.extend(["--budget-usd".into(), b.to_string()]);
+                }
+                if let Some(t) = payload.get("monthly_token_limit").and_then(|v| v.as_i64()) {
+                    if t >= 0 {
+                        owned.extend(["--token-limit".into(), t.to_string()]);
+                    }
                 }
             }
             "profile_use" => {

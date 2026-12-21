@@ -3731,6 +3731,96 @@ select:focus-visible {
   vertical-align: middle;
 }
 
+.evo-details {
+  margin-top: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--glass-subtle);
+  overflow: hidden;
+}
+
+.evo-details-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.evo-details-summary::-webkit-details-marker {
+  display: none;
+}
+
+.evo-details-summary::after {
+  content: "›";
+  font-size: 13px;
+  color: var(--ink-3);
+  transition: transform 140ms ease;
+  flex-shrink: 0;
+}
+
+.evo-details[open] .evo-details-summary::after {
+  transform: rotate(90deg);
+}
+
+.evo-details-meta {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-3);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.evo-details-body {
+  padding: 2px 10px 10px;
+  border-top: 1px solid var(--border);
+}
+
+.evo-prog-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+
+.evo-prog-bar {
+  display: inline-block;
+  width: 52px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.evo-prog-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.evo-legacy-note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.evo-obs-muted {
+  color: var(--ink-3);
+  opacity: 0.85;
+}
+
 /* ---- v1.5.0 Topbar Profile Switcher & Users/Virtual Keys Card ---- */
 .prof-pill-wrap {
   position: relative;

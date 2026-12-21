@@ -342,6 +342,16 @@ def list_profiles(*, db_path: Path | None = None) -> list[dict[str, Any]]:
         return []
 
 
+def get_profile_by_id(profile_id: str, *, db_path: Path | None = None) -> dict[str, Any] | None:
+    target = str(profile_id or "").strip()
+    if not target:
+        return None
+    for p in list_profiles(db_path=db_path):
+        if p.get("id") == target:
+            return p
+    return None
+
+
 def get_active_profile(*, db_path: Path | None = None) -> dict[str, Any]:
     profiles = list_profiles(db_path=db_path)
     for p in profiles:
@@ -613,7 +623,12 @@ def create_virtual_key(
     models = [str(m).strip()[:120] for m in (allowed_models or []) if str(m).strip()]
     rpm = max(1, min(int(rpm_limit or 60), 6000))
     tok_lim = int(quota_limit_tokens) if int(quota_limit_tokens or -1) >= 0 else -1
-    usd_u = int(round(float(quota_limit_usd) * 1_000_000)) if (quota_limit_usd is not None and float(quota_limit_usd) >= 0) else -1
+    if quota_limit_usd is not None and float(quota_limit_usd) >= 0:
+        return {
+            "ok": False,
+            "error": "暂不支持美元硬限额（缺乏统一上游价目表，无法保证准确扣费），请改用月 Token 配额 quota_limit_tokens。",
+        }
+    usd_u = -1
     now = time.time()
     exp_ts = (now + int(expires_days) * 86400) if (expires_days is not None and int(expires_days) > 0) else 0.0
 
@@ -756,6 +771,12 @@ def list_virtual_keys(*, now_ts: float | None = None, db_path: Path | None = Non
     now = float(now_ts) if now_ts is not None else time.time()
 
     def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _reclaim_expired_in_tx(conn, now)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
         rows = conn.execute(
             """
             SELECT id, prefix, name, member_label, profile_id, allowed_models_json,
@@ -772,6 +793,26 @@ def list_virtual_keys(*, now_ts: float | None = None, db_path: Path | None = Non
         return _retry_write(_op, db_path=db_path)
     except Exception:
         return []
+
+
+def reclaim_expired_reservations(*, now_ts: float | None = None, db_path: Path | None = None) -> int:
+    """Safely reclaim only expired quota reservation leases (never touches active in-flight leases)."""
+    now = float(now_ts) if now_ts is not None else time.time()
+
+    def _op(conn: sqlite3.Connection) -> int:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            n = _reclaim_expired_in_tx(conn, now)
+            conn.execute("COMMIT")
+            return n
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    try:
+        return int(_retry_write(_op, db_path=db_path))
+    except Exception:
+        return 0
 
 
 def revoke_virtual_key(key_id_or_prefix: str, *, actor: str = DEFAULT_OWNER_ID, db_path: Path | None = None) -> dict[str, Any]:
@@ -838,7 +879,7 @@ def check_rpm_limit(key_id: str, rpm_limit: int, *, now_mono: float | None = Non
 
 def _reclaim_expired_in_tx(conn: sqlite3.Connection, now: float) -> int:
     rows = conn.execute(
-        "SELECT reservation_id, key_id, tokens, microusd FROM quota_reservations WHERE expires_ts <= ?",
+        "SELECT reservation_id, key_id, tokens, microusd FROM quota_reservations WHERE expires_ts > 0 AND expires_ts <= ?",
         (now,),
     ).fetchall()
     for r in rows:
@@ -851,7 +892,14 @@ def _reclaim_expired_in_tx(conn: sqlite3.Connection, now: float) -> int:
             """,
             (int(r[2]), int(r[3]), str(r[1])),
         )
-        conn.execute("DELETE FROM quota_reservations WHERE reservation_id = ?", (str(r[0]),))
+        # Keep a zero-reserved tombstone (expires_ts = -1) so a late settle_key_quota after TTL expiry
+        # does NOT double-release reserved_tokens yet still commits actual used_tokens idempotently.
+        conn.execute(
+            "UPDATE quota_reservations SET tokens = 0, microusd = 0, expires_ts = -1 WHERE reservation_id = ?",
+            (str(r[0]),),
+        )
+    # Prune stale tombstones older than 24 hours
+    conn.execute("DELETE FROM quota_reservations WHERE expires_ts < 0 AND created_ts < ?", (now - 86400.0,))
     return len(rows)
 
 

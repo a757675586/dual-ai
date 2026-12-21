@@ -1,7 +1,7 @@
 # Dual AI · SWARM
 
 > **开源多模型智能协作编排器 + 日常 Gemini 实时观测台 + 三协议本地代理网关**  
-> 统一调度 **官方 CLI / 订阅账号 OAuth / 各类中转站 API / 本地 Ollama**，支持 **Antigravity 日常 Gemini 对话零 Token 自动上屏（`hooks.json`）**、**Magpie 风格三协议本地代理网关（OpenAI `/v1` + Gemini `/v1beta` + Anthropic `/v1/messages`，`127.0.0.1:17420`）**、**盲评并行 Debate**、**四阶段 Swarm 流水线**、**SHA-256 校验一键在线升级** 与 **跨平台 Apple 液态玻璃观测台**。
+> 统一调度 **官方 CLI / 订阅账号 OAuth / 各类中转站 API / 本地 Ollama**，集齐 **日常 Gemini 对话零 Token 自动上屏（`hooks.json`）**、**Magpie 风格三协议本地代理网关（OpenAI `/v1` + Gemini `/v1beta` + Anthropic `/v1/messages`，`127.0.0.1:17420`）**、**目标驱动闭环引擎（Goal Mode L1–L4）**、**双层学习演化与习惯收件箱（`dual-ai memory`）**、**本地免登多档案 + 脱敏配置包 + 虚拟 API 密钥 + HMAC 防篡改审计链** 与 **跨平台 Apple 液态玻璃观测台**（当前基线 `v1.5.1`）。
 
 [English Documentation → README_EN.md](./README_EN.md) · [更新日志 CHANGELOG.md](./CHANGELOG.md) · [下载跨平台客户端 Releases](https://github.com/a757675586/dual-ai/releases)
 
@@ -53,7 +53,7 @@ dual-ai install
 
 - **方式 1（推荐 · Antigravity 右侧边栏）**：刷新或重启 Antigravity 后，在左侧插件栏或右侧面板 `+` 直接打开 **Dual AI Swarm**。
 - **方式 2（独立跨平台桌面客户端）**：前往 [GitHub Releases](https://github.com/a757675586/dual-ai/releases) 下载对应系统的预编译安装包（Windows `.msi` / `.exe`、macOS `.dmg`、Linux `.AppImage` / `.deb`），双击启动即可常驻托盘、支持置顶、跨屏切换与迷你玻璃胶囊折叠。
-- **方式 3（免下载桌面端 · 本地 Web HUD）**：终端运行 `dual-ai hud` 即刻在浏览器/独立窗口打开同款液态玻璃界面。
+- **方式 3（免下载桌面端 · 本地 Web HUD）**：终端运行 `dual-ai hud`（默认监听 `127.0.0.1:4299`）即刻在浏览器/独立窗口打开同款液态玻璃界面。
 
 ---
 
@@ -61,28 +61,34 @@ dual-ai install
 
 1. **Antigravity 日常 Gemini 对话自动上屏（零 Token）**
    - 通过 Antigravity 官方插件生命周期 `hooks.json`（`PreInvocation` / `PreToolUse` / `Stop`），平时不敲 `/dual-ai`、直接使用 **Gemini 4 Neon / Carbon / Hydrogen** 或 **Claude** 聊天，也会自动实时点亮右侧液态玻璃观测台与桌面悬浮窗。
-   - 自动聚合代码编辑、命令验证、联网检索等简洁阶段，不刷屏；同一回合内若触发 `/dual-ai`，自动无缝合并到同一条时间线（`chat → dual`），并全程强制脱敏提示词中的敏感信息。
+   - 自动聚合代码编辑、命令验证、联网检索等简洁阶段，同一回合内若触发 `/dual-ai`，自动无缝合并到同一条时间线（`chat → dual`），并全程强制脱敏提示词中的敏感信息。
 2. **Magpie 风格三协议本地代理网关（`127.0.0.1:17420`）**
    - 桌面端、Web HUD 与 Antigravity MCP 启动时自动在回环地址拉起本地网关，中枢节点直接展示实时 `127.0.0.1:17420` 在线状态，支持 **OpenAI (`/v1`)**、**Google Gemini 原生 (`/v1beta`)** 与 **Anthropic (`/v1/messages`)** 三协议直连与 SSE 流式透传。
-   - 支持 **跨协议互转**（如 OpenAI 客户端直连 Gemini 上游）、**429 / 5xx 自动改道重试**（实时点亮底部 `改道` 统计）、**本机 `agy`/`codex` CLI 订阅桥接**，以及设置页一键复制三协议地址、自定义端口与可选本地访问令牌鉴权。
-3. **三端统一 Apple 液态玻璃观测台与一键在线升级**
-   - **单源统一渲染**：Antigravity MCP 面板、Tauri 2 桌面端与本地 Web HUD 共享同一套 Apple Liquid Glass 视觉与交互（零外部 CDN 依赖），默认桌面浅色冰白玻璃、深色 IDE 侧栏自动匹配深色曜石玻璃，顶栏一键切换 `自动 / 浅色 / 深色`，历史列表支持 `日常 / 网关 / 协作` 徽标与分组筛选。
-   - **内置版本检查与一键升级**：设置页与 `dual-ai update` / `dual-ai upgrade` 支持自动检测 GitHub Releases 新版本、严格核验 `SHA256SUMS.txt` 后一键升级 Python 引擎并同步刷新插件与 `hooks.json`，并支持一键下载当前系统的新版桌面端安装包。
-4. **Magpie 风格零痛感渠道与授权管理**
-   - **一键发现本机 CLI & 订阅**：自动识别并复用本机已登录的 **Codex CLI**（ChatGPT 订阅或已授权网关，绝不改动 `~/.codex/config.toml`）、**Antigravity CLI (`agy`)**（强制 `useG1Credits=false`）、**Claude Code (`claude`)**、**Gemini CLI (`gemini`)**、**Ollama** 与 **LM Studio**。
-   - **14 套主流中转站/厂商预设**：OpenAI、Anthropic、Google Gemini、OpenRouter、DeepSeek、SiliconFlow、Kimi / Moonshot、智谱 GLM、通义千问 Qwen、Ollama 本地、LM Studio 以及自定义 OpenAI / Anthropic / Gemini 中转站。
-   - **智能粘贴解析 + 系统密钥库加密**：支持粘贴单条 `curl` 命令或 `Base URL + Key` 自动解析协议（多域名/多密钥自动拒绝防凭据误投）；API Key 通过 **Windows DPAPI / macOS Keychain / Linux Secret Service** 加密保存，绝不明文落盘、绝不回显明文，同时兼容传统环境变量（Env）模式。
-   - **可视化协议选择 + 一键测活拉模型**：点选 `OpenAI Chat` / `Responses` / `Anthropic` / `Gemini` / `Ollama 本地`，一键探测延迟、余额与可用模型列表并点选默认旗舰模型。
-3. **动态模型发现与三种协作编排**
-   - 实时解析 `/v1/models`、`models_cache.json` 与 `agy models`，始终优先保留渠道真实旗舰型号（如 `GPT-6.3-Astra` / `Gemini 4 Neon` / `Claude 5.5 Opus`），按任务复杂度和附件体积动态决策思考强度（`low / medium / high / xhigh`）。
-   - **单次智能路由**：`auto` / `ask` / `extract` / `research` / `architecture` / `build` / `debug` / `review` / `verify` / `write`
+   - 支持 **跨协议互转**、**429 / 5xx 自动改道重试**、**本机 CLI 订阅桥接**、**虚拟 API 密钥鉴权（`sk-dai-...`）**、**模型白名单 / RPM 限流 / 两阶段原子 Token 配额预扣与结算** 及 **`GET /v1/dai/me` 自查接口**。
+3. **三端统一 Apple 液态玻璃观测台、53 周热力图与一键升级**
+   - 单源零 CDN 构建驱动 Antigravity MCP 面板、Tauri 2 桌面端与本地 Web HUD，默认桌面浅色冰白玻璃、深色 IDE 侧栏自动匹配深色曜石玻璃，完整支持 **EN/ZH 双语**、**多并发星图动画**、「**对话名 / 模型**」分离展示以及 `Chat / Gateway / Swarm` 来源筛选。
+   - 内置 SQLite Token 用量统计（`usage_stats.sqlite3`）与 **53 周全年 Token Activity 热力图**，支持只读导入 **Codex** 与 **Antigravity Gemini/Claude** 历史用量。
+   - 设置页与 `dual-ai update` / `dual-ai upgrade` 支持检测 GitHub Releases 新版本、核验 `SHA256SUMS.txt` 后一键升级并同步插件/`hooks.json`。
+4. **Magpie 风格渠道管理与持久化模型目录**
+   - 一键发现并复用本机 **Codex CLI**（绝不改动 `~/.codex/config.toml`）、**Antigravity CLI (`agy`)**（强制 `useG1Credits=false`）、**Claude Code**、**Gemini CLI**、**Ollama** 与 **LM Studio**。
+   - 内置 14 套主流预设、智能单域名 `curl`/URL 粘贴解析、系统密钥库加密（**Windows DPAPI / macOS Keychain / Linux `secret-tool`**，无明文回退）。
+   - 持久化最新模型注册表（`models_registry.json`），实时探测并保留渠道真实旗舰型号，按任务复杂度自适应路由推理等级（`low / medium / high / xhigh`）。
+5. **多种协作编排与目标驱动闭环引擎（Goal Mode L1–L4）**
+   - **单次智能路由**：`auto` / `ask` / `extract` / `research` / `architecture` / `build` / `debug` / `review` / `verify` / `write`。
    - **盲评并行讨论（`debate`）**：同一问题并行发往 2–3 个独立模型家族，彼此隔离互不透露答案。
    - **四阶段 Swarm 流水线（`swarm`）**：`PLAN → ROUTE → REVIEW → VERIFY` 多模型接力交叉校验。
-4. **安全第一的工程底线**
+   - **目标驱动闭环（`dual-ai goal` / `dual_ai_goal`）**：支持 `draft → run → verify` 多轮迭代与预算控制；`HOST_EXEC` 宿主机验证与高风险确认严格限制在用户 CLI 执行，MCP 端禁用。
+6. **双层作用域学习演化与习惯收件箱（`dual-ai memory`）**
+   - 基于 `experience_store.py` 维护项目级与全局级偏好、经验生命周期（`candidate / active / retired`）、Habit Inbox 建议与词典序路由微调。
+   - 严格权限隔离：`dual_ai_memory` MCP 工具为**只读**，所有写入/晋升/遗忘/暂停操作仅限用户 CLI 或观测台 UI，且在 `DUAL_AI_WORKER` / `DUAL_AI_HOST_EXEC` 下被拦截。
+7. **本地免登多档案、无密钥配置包与防篡改审计链（`v1.5.0`）**
+   - 独立 `identity.sqlite3`（`users` / `profiles` / `virtual_api_keys` / `quota_reservations` / `audit_logs`），默认零登录本地主账号（`local_owner` / `local-default`），顶栏一键切换工作档案，不影响历史已运行记录。
+   - 支持导出/导入脱敏 `.daiprofile.json` 跨机配置包（严禁携带密钥或可执行命令，阻断带凭据 URL，修改 `base_url` 需显式安全预检勾选），导入前自动生成快照（滚动保留 5 份），回滚仅事务还原 `profiles` 表并追加审计记录，防止借回滚重置配额或审计链。
+   - 所有关键操作写入由 `.identity_pepper` 派生的 **HMAC-SHA256 防篡改审计链**，可通过设置页「用户与密钥 → 审计」或 `dual-ai key audit` 随时校验完整性。
+8. **安全第一的工程底线**
    - **只读沙箱**：受邀协作者默认无写权限、禁止递归调度（`DUAL_AI_WORKER=1`）。
-   - **渠道 SHA-256 指纹锁**：绑定已授权端点，修改中转站 `Base URL` 需显式二次确认防密钥误投。
-   - **无明文回退**：若操作系统密钥库不可用，严格拒绝保存明文密钥（零伪加密文件）。
-   - **全链路防泄密**：附件强制项目内相对路径，拦截 `.env`/私钥/二进制与疑似密钥，所有 MCP/HUD/CLI 输出统一脱敏；本地 HUD 仅监听 `127.0.0.1` 并强制 `Host` / `Origin` + 随机随进程会话令牌校验。
+   - **网关与 HUD 防护**：仅监听 `127.0.0.1`（Windows 启用 `SO_EXCLUSIVEADDRUSE`），强制 `Host`/`Origin` 白名单校验、防简单请求 CSRF、代理头撤销零密钥豁免、请求体上限 `16 MiB`；HUD 除 `/api/health` 外强制随进程随机 `X-DualAI-Token`。
+   - **全链路防泄密**：附件强制项目内相对路径，拦截 `.env`/私钥/二进制，所有 MCP/HUD/CLI 输出统一脱敏（覆盖完整 `sk-dai-<hex>.<secret>` 格式，同时保留数字配额字段）。
 
 ---
 
@@ -92,20 +98,47 @@ dual-ai install
 # 查看所有渠道状态、动态发现模型、余额与配额
 dual-ai status
 
-# 单次智能路由复核（通过 stdin 传入任务说明）
+# 单次智能路由复核 / 盲评并行讨论 / 四阶段 Swarm 流水线
 echo "请审查鉴权模块的并发边界与单测覆盖" | dual-ai review --file src/auth.py
-
-# 多家族并行盲评
 echo "比较 SQLite WAL 与 PostgreSQL 在本场景下的权衡" | dual-ai debate
-
-# 四阶段 Swarm 多模型接力流水线
 echo "设计并评审登录接口滑动窗口限流方案" | dual-ai swarm
 
-# 管理渠道与密钥库（JSON 经 stdin 传入，密钥不进命令行历史）
+# 渠道与密钥库管理（JSON 经 stdin 传入，密钥不进命令行历史）
 dual-ai provider presets
 dual-ai provider discover --import-missing
+dual-ai provider list
 
-# 三协议本地代理网关管理（OpenAI /v1 · Gemini /v1beta · Anthropic /v1/messages）
+# 持久化模型目录、Token 统计与只读历史联动
+dual-ai models
+dual-ai models sync
+dual-ai usage stats
+dual-ai codex status
+dual-ai antigravity status
+
+# 目标驱动闭环引擎（Goal Mode L1–L4）
+dual-ai goal draft "重构解析器并补充边界测试"
+dual-ai goal list
+dual-ai goal status <goal_id>
+
+# 双层经验记忆与习惯收件箱（写操作仅限用户 CLI/UI）
+dual-ai memory stats
+dual-ai memory inbox
+dual-ai memory prefs
+
+# 本地多工作档案、脱敏配置包导出导入与快照回滚（v1.5.0）
+dual-ai profile summary
+dual-ai profile list
+dual-ai profile create --name "工作" --role work --policy balanced
+dual-ai profile export backup.daiprofile.json
+dual-ai profile preview-import backup.daiprofile.json
+dual-ai profile snapshots
+
+# 虚拟 API 密钥与 HMAC-SHA256 审计链（v1.5.0）
+dual-ai key list
+dual-ai key create --name "laptop" --rpm 60 --quota-tokens 500000 --expires-days 30
+dual-ai key audit
+
+# 三协议本地代理网关管理
 dual-ai gateway status
 dual-ai gateway start
 dual-ai gateway stop
@@ -114,12 +147,25 @@ dual-ai gateway stop
 dual-ai update --check
 dual-ai upgrade
 dual-ai upgrade --download-desktop
-dual-ai provider list
 
-# 启动本地 Web HUD 观测台 / 卸载并无损回滚宿主配置
+# 启动本地 Web HUD 观测台（默认 127.0.0.1:4299） / 卸载并无损回滚宿主配置
 dual-ai hud
 dual-ai uninstall
 ```
+
+### 公开 MCP 工具速查（共 9 个；另 24 个 App-Only 工具对模型隐藏）
+
+| MCP 工具名 | 用途 | 权限边界 |
+|---|---|---|
+| `dual_ai_open_swarm` | 打开交互式星图面板（`live` / `simulation`） | 仅 UI 打开 |
+| `dual_ai_status` | 查询渠道状态、模型目录、余额与配额 | 只读 |
+| `dual_ai_consult` | 单次智能路由邀请只读专家模型 | 受邀只读 |
+| `dual_ai_debate` | 2–3 个独立家族盲评并行讨论 | 受邀只读 |
+| `dual_ai_swarm` | 四阶段协作流水线（`PLAN → ROUTE → REVIEW → VERIFY`） | 受邀只读 |
+| `dual_ai_emit_event` | `<5ms` 实时遥测事件推送，点亮星图 | 遥测写入 |
+| `dual_ai_goal` | Goal 闭环引擎（`draft / run / status / list / cancel`） | 禁用 `HOST_EXEC` 与高风险确认 |
+| `dual_ai_memory` | 查询演化指标、习惯收件箱、偏好与经验（`stats / list / inbox / prefs`） | 严格只读 |
+| `dual_ai_whoami` | 查询当前激活本地档案名称、角色、路由策略与预算状态 | 严格只读（永不暴露密钥/审计） |
 
 ---
 
@@ -129,15 +175,16 @@ dual-ai uninstall
 git clone https://github.com/a757675586/dual-ai.git
 cd dual-ai
 
-# 1. 安装开发模式 Python 包并运行全量单测
+# 1. 安装开发模式 Python 包并运行全量单测（Windows 建议带 -B -X utf8）
 pip install -e ".[dev]"
-python -B -X utf8 -m pytest -v -p no:cacheprovider
+python -B -X utf8 -m pytest -q -p no:cacheprovider
 
 # 2. 修改前端 UI（单源三端共享）后一次重建 MCP App / Tauri Desktop / Web HUD
 cd apps/mcp-app && npm ci && npm run build
 
-# 3. 本地构建 Tauri 2 桌面端安装包（需 Rust + Cargo + tauri-cli）
-cd ../../desktop && cargo tauri build
+# 3. 运行桌面端 Rust 单测并构建 Tauri 2 安装包（需 Rust + Cargo + tauri-cli v2）
+cd ../../desktop/src-tauri && cargo test --lib
+cd .. && cargo tauri build
 ```
 
 ---

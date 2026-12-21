@@ -5,6 +5,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import threading
@@ -17,6 +18,7 @@ from dual_ai.budget import BudgetExhaustedError, BudgetLedger
 from dual_ai.events import RunEventBus, sanitize_run_id
 from dual_ai.experience_store import (
     add_candidate_lesson,
+    claim_goal_outcome_feedback,
     compute_workspace_scope,
     create_goal_run,
     finalize_goal_run,
@@ -76,13 +78,9 @@ _FORBIDDEN_VERIFY_TOKENS = (
 )
 
 _TEST_RUNNER_TOKENS = ("pytest", "unittest", "cargo", "vitest", "jest", "go test", "mocha", "npm test")
-_ZERO_TEST_PATTERNS = (
-    "collected 0 items",
-    "no tests ran",
-    "ran 0 tests",
-    "running 0 tests",
-    "0 passed in",
-    "no test files",
+_ZERO_TEST_RE = re.compile(
+    r"(?:collected\s+0\s+items|no\s+tests\s+ran|ran\s+0\s+tests|running\s+0\s+tests|(?<!\d)0\s+passed\s+in\b|no\s+test\s+files)",
+    re.IGNORECASE,
 )
 
 
@@ -366,6 +364,7 @@ class GoalEngine:
         # Build task-class-aware cross-family panel (1 top candidate per distinct family)
         # so coding/debug goals assign Codex as primary solver and Claude/Gemini as blind co-solver/critic,
         # while arch/review goals naturally promote Carbon/Opus first.
+        eff_rt_cfg, eff_goal_effort, _ = self._orch._resolve_profile_routing(None)
         ranked_candidates = select_candidates(
             task_class,
             brief,
@@ -374,8 +373,9 @@ class GoalEngine:
             leader=leader,
             current=current,
             excluded=excluded or (),
+            requested_effort=eff_goal_effort,
             allow_paid_fallback=bool(self._orch.config.get("allow_paid_fallback", False)),
-            routing_config=self._orch.config.get("routing"),
+            routing_config=eff_rt_cfg,
             scope_key=scope_key,
             experience_db_path=self._db_path,
         )
@@ -419,7 +419,13 @@ class GoalEngine:
 
         started_mono = time.monotonic()
         cancel_ev = _register_cancel_event(goal_id)
-        create_goal_run(goal_id, contract, status=GoalStatus.CONTRACTED.value, db_path=self._db_path)
+        create_goal_run(
+            goal_id,
+            contract,
+            status=GoalStatus.CONTRACTED.value,
+            scope_key=scope_key,
+            db_path=self._db_path,
+        )
         ledger = BudgetLedger(
             max_rounds=int(contract.budget["max_rounds"]),
             max_calls=int(contract.budget["max_calls"]),
@@ -656,6 +662,7 @@ class GoalEngine:
                             role="solver",
                             verified_success=None,
                             timed_out=True,
+                            scope_key=scope_key,
                             db_path=self._db_path,
                         )
                         return {"ok": False, "error": "timeout", "decision": dec}
@@ -911,8 +918,20 @@ class GoalEngine:
                     task_class=contract.task_class,
                     role="solver",
                     verified_success=None,  # Strictly weight=0 observation until HOST_EXEC verify!
+                    scope_key=scope_key,
                     db_path=self._db_path,
                 )
+            record_routing_telemetry(
+                scope_key=scope_key,
+                task_class=contract.task_class,
+                chosen_model=(latest_proposals[0]["model"] if latest_proposals else (panel[0].model if panel else "")),
+                decision_tier=(panel[0].decision_tier if panel else "default"),
+                was_override=False,
+                aborted=(final_status in (GoalStatus.BLOCKED, GoalStatus.CANCELLED)),
+                entry="goal",
+                run_id=goal_id,
+                db_path=self._db_path,
+            )
 
             # Extract at most 2 sanitized candidate lessons from recurring/resolved P0/P1 findings
             staged_lessons: list[dict[str, Any]] = []
@@ -924,6 +943,7 @@ class GoalEngine:
                         text=cand_txt,
                         goal_id=goal_id,
                         kind="antipattern",
+                        scope_key=scope_key,
                         db_path=self._db_path,
                     )
                     if lres.get("ok"):
@@ -948,6 +968,7 @@ class GoalEngine:
                 "disclosure": disclosure,
                 "budget": snap_budget,
                 "capability": cap_lvl,
+                "active_lessons_used": [str(h["id"]) for h in active_hints if h.get("id")],
                 "staged_candidate_lessons": staged_lessons,
             }
             committed_status = finalize_goal_run(
@@ -1087,8 +1108,7 @@ class GoalEngine:
         # Fail-closed against vacuous 0-test runs (e.g. `pytest -k nothing` or empty test suite)
         zero_test_detected = False
         if exit_code == 0 and any(tok in low_cmd for tok in _TEST_RUNNER_TOKENS):
-            low_out = combined_out.lower()
-            if any(pat in low_out for pat in _ZERO_TEST_PATTERNS):
+            if _ZERO_TEST_RE.search(combined_out):
                 exit_code = 5
                 zero_test_detected = True
                 combined_out = combined_out + "\n[dual-ai verify fail-closed] 检测到测试运行器执行了 0 个用例，拒绝授予 VERIFIED。"
@@ -1126,35 +1146,47 @@ class GoalEngine:
             db_path=self._db_path,
         )
 
-        # Feed verified ground truth back into model_outcomes (ONLY when VERIFIED or FAILED!)
+        # Feed verified ground truth back into model_outcomes (ONLY when VERIFIED or FAILED, once per goal,
+        # never rewarding timed-out solvers, and never polluting cross-workspace scopes!)
         if v_state in (VerifyState.VERIFIED, VerifyState.FAILED):
-            seen_models: set[tuple[str, str]] = set()
-            for step in rec.get("steps") or []:
-                if step.get("role") == "solver" and step.get("model"):
-                    key = (str(step["model"]), str(step.get("family") or ""))
-                    if key in seen_models:
-                        continue
-                    seen_models.add(key)
-                    verify_scope = compute_workspace_scope(work_dir)
-                    record_model_outcome(
-                        model=key[0],
-                        family=key[1],
-                        task_class=contract.task_class,
-                        role="solver",
-                        verified_success=(v_state == VerifyState.VERIFIED),
-                        scope_key=verify_scope,
-                        db_path=self._db_path,
-                    )
-                    record_routing_telemetry(
-                        scope_key=verify_scope,
-                        task_class=contract.task_class,
-                        chosen_model=key[0],
-                        decision_tier="capability",
-                        was_override=False,
-                        aborted=False,
-                        verified_pass=(v_state == VerifyState.VERIFIED),
-                        db_path=self._db_path,
-                    )
+            rec_scope = str(rec.get("scope_key") or "").strip()
+            work_scope = compute_workspace_scope(work_dir)
+            cross_ws_mismatch = rec_scope.startswith("ws:") and rec_scope != work_scope
+            if not cross_ws_mismatch and claim_goal_outcome_feedback(goal_id, db_path=self._db_path):
+                verify_scope = rec_scope if (rec_scope == "global" or rec_scope.startswith("ws:")) else work_scope
+                seen_models: set[tuple[str, str]] = set()
+                for step in rec.get("steps") or []:
+                    if (
+                        step.get("role") == "solver"
+                        and step.get("model")
+                        and not step.get("timed_out")
+                        and str(step.get("verdict") or "").upper() != "TIMEOUT"
+                    ):
+                        key = (str(step["model"]), str(step.get("family") or ""))
+                        if key in seen_models:
+                            continue
+                        seen_models.add(key)
+                        record_model_outcome(
+                            model=key[0],
+                            family=key[1],
+                            task_class=contract.task_class,
+                            role="solver",
+                            verified_success=(v_state == VerifyState.VERIFIED),
+                            scope_key=verify_scope,
+                            db_path=self._db_path,
+                        )
+                        record_routing_telemetry(
+                            scope_key=verify_scope,
+                            task_class=contract.task_class,
+                            chosen_model=key[0],
+                            decision_tier="capability",
+                            was_override=False,
+                            aborted=False,
+                            verified_pass=(v_state == VerifyState.VERIFIED),
+                            entry="verify",
+                            run_id=f"{goal_id}:{cid_norm}:{key[0]}",
+                            db_path=self._db_path,
+                        )
 
         disclosure = build_disclosure_envelope(
             goal_status=GoalStatus.DONE if v_state == VerifyState.VERIFIED else (GoalStatus.BLOCKED if v_state == VerifyState.FAILED else GoalStatus.PARTIAL),

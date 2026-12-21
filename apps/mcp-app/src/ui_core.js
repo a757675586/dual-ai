@@ -507,7 +507,7 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
-  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.0";
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.1";
   if (isDesktop) document.body.classList.add("is-desktop");
 
   const storedTheme = (() => {
@@ -638,6 +638,9 @@ export function mountDualAIGlassUI(bridge) {
     routeOverrideOpen: false,
     routeWhyToast: "",
     evolutionStats: null,
+    memoryFetchEpoch: 0,
+    memoryRefreshTimer: null,
+    evoDetailsOpen: false,
     memoryBanner: null,
     confirmPurgeMemory: false,
     identitySummary: null,
@@ -2405,10 +2408,12 @@ export function mountDualAIGlassUI(bridge) {
       });
       if (live) {
         requestAnimationFrame(() => spawnOrb(wireGeometry.agentToHub, { durationMs: 760, variant: "back", reverse: true }));
+        if (state.view === "settings") scheduleMemoryStatsRefresh();
       }
     } else if (ev.type === "run.error") {
       state.running = false;
       state.phase = "verify";
+      if (live && state.view === "settings") scheduleMemoryStatsRefresh();
       state.steps.push({
         id: `s-${seq}`,
         kind: "bad",
@@ -3218,6 +3223,7 @@ export function mountDualAIGlassUI(bridge) {
     expandBtn.textContent = state.expanded ? `⌃ ${t("collapse")}` : `↕ ${t("expand")}`;
 
     // Goal Convergence Strip (only visible when a Goal closed-loop run is active/replayed)
+    const idle = state.idleForced || (!state.running && !state.accts.length && !state.steps.length);
     const gs = !idle && state.goalState ? state.goalState : null;
     goalStripWrap.textContent = "";
     goalStripWrap.classList.toggle("hidden", !gs);
@@ -3568,12 +3574,7 @@ export function mountDualAIGlassUI(bridge) {
         }
       }
       if (bridge.getMemoryStats) {
-        try {
-          const ms = await bridge.getMemoryStats();
-          if (ms && ms.evolution) {
-            state.evolutionStats = ms.evolution;
-          }
-        } catch {}
+        await refreshMemoryStats({ render: false });
       }
       if (bridge.getIdentitySummary) {
         try {
@@ -4684,7 +4685,13 @@ export function mountDualAIGlassUI(bridge) {
         state.profileDraftBudgetUsd = "";
         state.identityBanner = { ok: true, text: L("已创建新工作档案。", "Created new workspace profile.") };
       } else if (act === "profile_use") {
-        state.identityBanner = { ok: true, text: L("已切换当前激活档案（将应用于新发起的任务）。", "Switched active profile for new runs.") };
+        state.identityBanner = {
+          ok: true,
+          text: L(
+            "已切换当前激活档案（路由策略与默认思考强度将应用于新任务；月预算仅作参考）。",
+            "Switched active profile (policy & default effort apply to new runs; monthly budget is display-only)."
+          ),
+        };
       } else if (act === "profile_delete") {
         state.identityBanner = { ok: true, text: L("已删除工作档案。", "Deleted profile.") };
       } else if (act === "profile_export" && res && res.bundle) {
@@ -4880,7 +4887,7 @@ export function mountDualAIGlassUI(bridge) {
           type: "number",
           min: "0",
           step: "1",
-          placeholder: L("月预算 USD（留空不限）", "Monthly USD cap (optional)"),
+          placeholder: L("参考月预算 USD（仅展示，不强制拦截）", "Reference monthly USD (display-only)"),
           value: state.profileDraftBudgetUsd,
           onInput: (e) => { state.profileDraftBudgetUsd = e.target.value; },
         });
@@ -5011,7 +5018,7 @@ export function mountDualAIGlassUI(bridge) {
                   text: [
                     p.role_preset,
                     p.routing_policy || "balanced",
-                    p.monthly_budget_usd != null ? `$${p.monthly_budget_usd}/月` : L("无预算上限", "Unlimited budget"),
+                    p.monthly_budget_usd != null ? `$${p.monthly_budget_usd}/月（参考）` : L("未设参考预算", "No reference budget"),
                   ].join(" · "),
                 }),
               ]),
@@ -5217,8 +5224,14 @@ export function mountDualAIGlassUI(bridge) {
             { class: "evo-lesson-list" },
             vkeys.map((k) => {
               const st = String(k.status || "active");
-              const limT = Number(k.quota_limit_tokens);
-              const qStr = limT >= 0 ? `${fmtCompactTokens(k.used_tokens)} / ${fmtCompactTokens(limT)}` : `${fmtCompactTokens(k.used_tokens)} / ∞`;
+              const limT =
+                k.quota_limit_tokens === null || k.quota_limit_tokens === undefined
+                  ? -1
+                  : Number(k.quota_limit_tokens);
+              const qStr =
+                Number.isFinite(limT) && limT >= 0
+                  ? `${fmtTokens(k.used_tokens)} / ${fmtTokens(limT)}`
+                  : `${fmtTokens(k.used_tokens)} / ∞`;
               const isConfirming = state.confirmRevokeKeyId === k.id;
               return el("div", { class: "evo-lesson-row" }, [
                 el("div", { class: "evo-lesson-body" }, [
@@ -5282,7 +5295,7 @@ export function mountDualAIGlassUI(bridge) {
           el("span", {
             class: `audit-chain-pill${chainOk ? "" : " broken"}`,
             text: chainOk
-              ? L(`✓ SHA-256 防篡改审计链完整（共 ${audits.length} 条）`, `✓ SHA-256 Audit Chain Intact (${audits.length})`)
+              ? L(`✓ HMAC-SHA256 防篡改审计链完整（共 ${audits.length} 条）`, `✓ HMAC-SHA256 Audit Chain Intact (${audits.length})`)
               : L("! 审计链校验异常", "! Audit Chain Integrity Error"),
           }),
         ])
@@ -5311,6 +5324,27 @@ export function mountDualAIGlassUI(bridge) {
     }
   }
 
+  async function refreshMemoryStats({ render = true } = {}) {
+    if (!bridge.getMemoryStats) return;
+    const epoch = ++state.memoryFetchEpoch;
+    try {
+      const ms = await bridge.getMemoryStats();
+      if (epoch === state.memoryFetchEpoch && ms && ms.evolution) {
+        state.evolutionStats = ms.evolution;
+        if (render && state.view === "settings") safeRenderSettings();
+      }
+    } catch {}
+  }
+
+  function scheduleMemoryStatsRefresh() {
+    if (!bridge.getMemoryStats) return;
+    if (state.memoryRefreshTimer) clearTimeout(state.memoryRefreshTimer);
+    state.memoryRefreshTimer = setTimeout(() => {
+      state.memoryRefreshTimer = null;
+      if (state.view === "settings") refreshMemoryStats({ render: true });
+    }, 350);
+  }
+
   async function triggerMemoryAction(action, lessonId = "", contradict = false, extra = null) {
     if (!bridge.memoryAction) return;
     state.busyAction = `mem-${action}`;
@@ -5319,7 +5353,10 @@ export function mountDualAIGlassUI(bridge) {
     try {
       const payload = { action, lesson_id: lessonId, contradict, ...(extra || {}) };
       const res = await bridge.memoryAction(payload);
-      if (res && res.evolution) state.evolutionStats = res.evolution;
+      if (res && res.evolution) {
+        state.memoryFetchEpoch += 1;
+        state.evolutionStats = res.evolution;
+      }
       if (res && res.ok === false) {
         state.memoryBanner = { ok: false, text: res.error || L("记忆操作失败", "Memory action failed") };
       } else {
@@ -5330,6 +5367,8 @@ export function mountDualAIGlassUI(bridge) {
           purge: L("已清空所有结构化目标、偏好与经验记录。", "Cleared all structured goal, preference & experience records."),
           apply_pref: L("已将该偏好应用到当前项目（不扩散至其他仓库）。", "Applied preference to current workspace only."),
           apply_pref_global: L("已显式提升为全局确认偏好。", "Explicitly promoted preference to Global."),
+          pin_pref: L("已将该习惯信号固定为当前项目偏好（后续同类任务优先生效）。", "Pinned observed habit as current workspace preference."),
+          pin_pref_global: L("已将该习惯信号固定为全局偏好。", "Pinned observed habit as Global preference."),
           mute_pref: L("已静默该习惯建议 30 天，不再重复打扰。", "Muted habit suggestion for 30 days."),
           forget_pref: L("已永久遗忘该条偏好规则。", "Permanently forgotten preference."),
         };
@@ -5353,9 +5392,25 @@ export function mountDualAIGlassUI(bridge) {
       highest_level: "L1",
       model_outcomes: { verified_samples: 0, observation_samples: 0, top: [] },
       lessons: { candidate: 0, active: 0, retired: 0 },
-      metrics: { total_routed: 0, override_rate_pct: 0, abort_rate_pct: 0, verified_pass1_pct: 0, verified_total: 0 },
+      metrics: {
+        total_routed: 0,
+        consult_routed_v2: 0,
+        legacy_routed_v1: 0,
+        effort_override_count: 0,
+        override_rate_pct: 0,
+        abort_rate_pct: 0,
+        verified_pass1_pct: 0,
+        verified_total: 0,
+      },
+      habit_thresholds: { min_days: 3, min_sessions: 2 },
+      habit_signals_total: 0,
+      eligible_signals_total: 0,
+      legacy_signals_total: 0,
+      habit_progress_total: 0,
+      habit_progress: [],
       habit_inbox: [],
       active_preferences: [],
+      recent_goals: [],
       candidate_lessons: [],
       active_lessons: [],
     };
@@ -5364,11 +5419,23 @@ export function mountDualAIGlassUI(bridge) {
     const learningPaused = Boolean(rt.learning_paused);
     const busy = Boolean(state.busyAction && (state.busyAction.startsWith("mem-") || state.busyAction === "runtime"));
     const mo = ev.model_outcomes || {};
+    const moTop = Array.isArray(mo.top) ? mo.top : [];
     const vSamples = safeNum(mo.verified_samples);
     const oSamples = safeNum(mo.observation_samples);
     const met = ev.metrics || {};
+    const totalRouted = safeNum(met.total_routed);
+    const consultV2 = safeNum(met.consult_routed_v2);
+    const legacyRtV1 = safeNum(met.legacy_routed_v1);
+    const thresholds = ev.habit_thresholds || {};
+    const minDays = Math.max(1, safeNum(thresholds.min_days) || 3);
+    const minSessions = Math.max(1, safeNum(thresholds.min_sessions) || 2);
+    const habitProgress = Array.isArray(ev.habit_progress) ? ev.habit_progress : [];
+    const progressTotal = safeNum(ev.habit_progress_total) || habitProgress.length;
+    const legacySignals = safeNum(ev.legacy_signals_total);
+    const totalSignals = safeNum(ev.habit_signals_total);
     const inbox = Array.isArray(ev.habit_inbox) ? ev.habit_inbox : [];
     const activePrefs = Array.isArray(ev.active_preferences) ? ev.active_preferences : [];
+    const recentGoals = Array.isArray(ev.recent_goals) ? ev.recent_goals : [];
     const cands = Array.isArray(ev.candidate_lessons) ? ev.candidate_lessons : [];
     const actives = Array.isArray(ev.active_lessons) ? ev.active_lessons : [];
     const hasData =
@@ -5378,16 +5445,23 @@ export function mountDualAIGlassUI(bridge) {
       inbox.length > 0 ||
       activePrefs.length > 0 ||
       vSamples + oSamples > 0 ||
-      safeNum(met.total_routed) > 0;
+      totalRouted > 0 ||
+      totalSignals > 0;
+
+    const headBadgeText = inbox.length
+      ? L(`收件箱 ${inbox.length}`, `Inbox ${inbox.length}`)
+      : progressTotal > 0
+        ? L(`观察中 ${progressTotal} 组`, `Observing ${progressTotal}`)
+        : totalRouted > 0
+          ? L(`已路由 ${totalRouted} 次`, `${totalRouted} routed`)
+          : "";
 
     container.appendChild(
       el("div", { class: "settings-head" }, [
         el("div", { class: "settings-head-left" }, [
           el("span", { class: "settings-title", text: L("进化与记忆", "Evolution & Memory") }),
           el("span", { class: "goal-lvl-chip", text: String(ev.highest_level || "L1") }),
-          ...(inbox.length
-            ? [el("span", { class: "habit-scope-badge", text: L(`收件箱 ${inbox.length}`, `Inbox ${inbox.length}`) })]
-            : []),
+          ...(headBadgeText ? [el("span", { class: "habit-scope-badge", text: headBadgeText })] : []),
         ]),
         el("div", { class: "action-row" }, [
           el("button", {
@@ -5437,8 +5511,8 @@ export function mountDualAIGlassUI(bridge) {
       el("div", {
         class: "evo-sub",
         text: L(
-          "双轨解耦（两层隔离：当前工作区 / 全局手动提升）· 三级字典序路由：硬约束 → 用户已确认偏好 → HOST_EXEC 实测能力分（零随机探索、零毒信号污染）",
-          "Two-track decoupled (Workspace / explicit Global) · Lexicographic routing: Hard Guards → Confirmed Preference → HOST_EXEC Capability (zero random drift)"
+          "双轨解耦（两层隔离：当前工作区 / 全局手动提升）· 三级字典序路由：硬约束 → 用户已确认偏好 → HOST_EXEC 实测能力分（观察样本权重为 0，零毒信号污染）",
+          "Two-track decoupled (Workspace / explicit Global) · Lexicographic routing: Hard Guards → Confirmed Preference → HOST_EXEC Capability (observations weight=0)"
         ),
       })
     );
@@ -5453,6 +5527,20 @@ export function mountDualAIGlassUI(bridge) {
       );
     }
 
+    const overrideVal = consultV2 > 0 ? `${safeNum(met.override_rate_pct)}%` : "—";
+    const overrideTitle =
+      consultV2 > 0
+        ? L(
+            `基于 ${consultV2} 次单路由（新口径，仅计显式指定模型）；全部入口共 ${totalRouted} 次`,
+            `Based on ${consultV2} consult routes (model overrides only); ${totalRouted} total routed`
+          )
+        : legacyRtV1 > 0
+          ? L(
+              `新口径待采集（另有 ${legacyRtV1} 条旧口径历史路由已隔离）`,
+              `Awaiting v2 consult samples (${legacyRtV1} legacy v1 records isolated)`
+            )
+          : L("暂无单路由模型覆写样本，越低表示默认推荐越贴合习惯", "No consult samples yet; lower means better alignment");
+
     const kpis = [
       {
         val: String(ev.highest_level || "L1"),
@@ -5460,19 +5548,25 @@ export function mountDualAIGlassUI(bridge) {
         title: L("L1合议 / L2契约 / L3实测 / L4经验复用", "L1 Consensus / L2 Contract / L3 Verified / L4 Reuse"),
       },
       {
-        val: safeNum(met.total_routed) > 0 ? `${safeNum(met.override_rate_pct)}%` : "—",
-        lbl: L("主动覆写率", "Override Rate"),
-        title: L(`共 ${safeNum(met.total_routed)} 次路由，越低表示默认推荐越贴合习惯`, `${safeNum(met.total_routed)} routed; lower means better alignment`),
+        val: overrideVal,
+        lbl: L("模型覆写率", "Model Override"),
+        title: overrideTitle,
       },
       {
         val: safeNum(met.verified_total) > 0 ? `${safeNum(met.verified_pass1_pct)}%` : `${vSamples}/${oSamples}`,
-        lbl: safeNum(met.verified_total) > 0 ? L("实测 Pass@1", "Verified Pass@1") : L("实测 / 仅合议", "Verified / Obs"),
-        title: L(`HOST_EXEC 实测样本 ${vSamples} 条（计入能力分），仅合议 ${oSamples} 条（weight=0）；会话中止率 ${safeNum(met.abort_rate_pct)}%`, `Verified: ${vSamples}; Obs: ${oSamples}; Abort rate: ${safeNum(met.abort_rate_pct)}%`),
+        lbl: safeNum(met.verified_total) > 0 ? L("实测 Pass@1", "Verified Pass@1") : L("实测 / 观察", "Verified / Obs"),
+        title: L(
+          `HOST_EXEC 实测 ${vSamples} 条（计入能力分），仅观察 ${oSamples} 条（权重=0，不参与打分）；中止率 ${safeNum(met.abort_rate_pct)}%`,
+          `Verified: ${vSamples} (scored); Obs: ${oSamples} (weight=0, unscored); Abort rate: ${safeNum(met.abort_rate_pct)}%`
+        ),
       },
       {
         val: `${activePrefs.length} / ${inbox.length}`,
         lbl: L("偏好 / 收件箱", "Prefs / Inbox"),
-        title: L("全局收件箱最多 3 条（需跨 ≥3 自然日且 ≥2 会话），7 天未处理自动过期", "Max 3 inbox items (≥3 days & ≥2 sessions), auto-expires in 7d"),
+        title: L(
+          `收件箱最多 3 条（需跨 ≥${minDays} 自然日且 ≥${minSessions} 会话），7 天未处理自动过期；当前观察中 ${progressTotal} 组`,
+          `Max 3 inbox items (≥${minDays}d & ≥${minSessions} sessions, 7d TTL); observing ${progressTotal} group(s)`
+        ),
       },
     ];
     container.appendChild(
@@ -5520,6 +5614,161 @@ export function mountDualAIGlassUI(bridge) {
         ]),
       ])
     );
+
+    // Compact collapsible details for in-progress habits, model outcomes & recent goals (zero clutter by default)
+    const hasDetailsContent = habitProgress.length > 0 || legacySignals > 0 || moTop.length > 0 || recentGoals.length > 0;
+    if (hasDetailsContent) {
+      const summaryParts = [];
+      if (progressTotal > 0) summaryParts.push(L(`观察中习惯 ${progressTotal} 组`, `${progressTotal} observing`));
+      if (vSamples + oSamples > 0) summaryParts.push(L(`模型记录 ${vSamples + oSamples}`, `${vSamples + oSamples} outcomes`));
+      if (recentGoals.length > 0) summaryParts.push(L(`目标 ${recentGoals.length}`, `${recentGoals.length} goals`));
+      if (!summaryParts.length && legacySignals > 0) summaryParts.push(L(`历史信号 ${legacySignals} 条`, `${legacySignals} legacy signals`));
+
+      const detailsEl = el("details", { class: "evo-details" }, [
+        el("summary", { class: "evo-details-summary" }, [
+          el("span", { text: L("学习进度与实测记录", "Learning Progress & Records") }),
+          el("span", { class: "evo-details-meta tabular", text: summaryParts.join(" · ") }),
+        ]),
+      ]);
+      if (state.evoDetailsOpen) detailsEl.open = true;
+      detailsEl.addEventListener("toggle", () => {
+        state.evoDetailsOpen = detailsEl.open;
+      });
+
+      const detailsBody = el("div", { class: "evo-details-body" });
+
+      if (habitProgress.length > 0) {
+        detailsBody.appendChild(
+          el("div", {
+            class: "gw-sub-head",
+            text: L(`正在观察的习惯信号 (${habitProgress.length}/${progressTotal})`, `Observing Habits (${habitProgress.length}/${progressTotal})`),
+          })
+        );
+        detailsBody.appendChild(
+          el(
+            "div",
+            { class: "evo-lesson-list" },
+            habitProgress.slice(0, 3).map((item) => {
+              const dCnt = safeNum(item.distinct_days);
+              const sCnt = safeNum(item.distinct_sessions);
+              const dMin = Math.max(1, safeNum(item.min_days) || minDays);
+              const sMin = Math.max(1, safeNum(item.min_sessions) || minSessions);
+              const pct = Math.max(8, Math.min(100, Math.round(Math.min(dCnt / dMin, sCnt / sMin) * 100)));
+              const effText = item.preferred_effort ? `/${item.preferred_effort}` : "";
+              return el("div", { class: "evo-lesson-row" }, [
+                el("div", { class: "evo-lesson-body" }, [
+                  el("div", { class: "evo-lesson-text" }, [
+                    el("span", {
+                      class: "habit-scope-badge",
+                      text: item.scope_kind === "global" ? L("全局", "Global") : L("当前项目", "Workspace"),
+                    }),
+                    el("span", { text: ` ${item.task_class} · ${item.chosen_model}${effText}` }),
+                  ]),
+                  el("div", { class: "evo-prog-row" }, [
+                    el("span", { class: "evo-prog-bar" }, [
+                      el("span", { class: "evo-prog-fill", style: `width:${pct}%;` }),
+                    ]),
+                    el("span", {
+                      class: "evo-lesson-meta tabular",
+                      text: L(
+                        `${dCnt}/${dMin}天 · ${sCnt}/${sMin}会话 · ${safeNum(item.signal_count)}次`,
+                        `${dCnt}/${dMin}d · ${sCnt}/${sMin} sess · ${safeNum(item.signal_count)}x`
+                      ),
+                    }),
+                  ]),
+                ]),
+                el("div", { class: "evo-lesson-actions" }, [
+                  el("button", {
+                    class: "glass-btn",
+                    type: "button",
+                    disabled: busy,
+                    title: L("跳过 3 天等待，立即固定为当前项目已确认偏好", "Pin now as confirmed preference for this workspace"),
+                    text: L("固定到本项目", "Pin Workspace"),
+                    onClick: () => triggerMemoryAction("pin_pref", item.id, false),
+                  }),
+                ]),
+              ]);
+            })
+          )
+        );
+      }
+
+      if (legacySignals > 0) {
+        detailsBody.appendChild(
+          el("div", {
+            class: "evo-legacy-note",
+            text: L(
+              `另有 ${legacySignals} 条历史旧口径信号（已安全隔离，不会自动晋升进收件箱）。`,
+              `${legacySignals} legacy v1 signal(s) isolated (never auto-promoted to inbox).`
+            ),
+          })
+        );
+      }
+
+      if (moTop.length > 0) {
+        detailsBody.appendChild(
+          el("div", {
+            class: "gw-sub-head",
+            text: L("模型实测与观察记录（Top 3）", "Model Outcomes (Top 3)"),
+          })
+        );
+        detailsBody.appendChild(
+          el(
+            "div",
+            { class: "evo-lesson-list" },
+            moTop.slice(0, 3).map((m) => {
+              const mv = safeNum(m.verified_samples);
+              const moN = safeNum(m.observation_samples);
+              const scoreText =
+                mv > 0
+                  ? L(
+                      `实测 ${mv}（胜率 ${m.win_rate_pct}%）${moN > 0 ? ` · 观察 ${moN}` : ""}`,
+                      `Verified ${mv} (${m.win_rate_pct}%)${moN > 0 ? ` · Obs ${moN}` : ""}`
+                    )
+                  : L(`观察 ${moN}（不计分）`, `Obs ${moN} (unscored)`);
+              return el("div", { class: "evo-lesson-row" }, [
+                el("div", { class: "evo-lesson-body" }, [
+                  el("div", { class: "evo-lesson-text", text: `${m.model} · ${m.task_class}` }),
+                  el("div", {
+                    class: `evo-lesson-meta tabular${mv === 0 ? " evo-obs-muted" : ""}`,
+                    text: `${m.role} · ${scoreText}`,
+                  }),
+                ]),
+              ]);
+            })
+          )
+        );
+      }
+
+      if (recentGoals.length > 0) {
+        detailsBody.appendChild(
+          el("div", {
+            class: "gw-sub-head",
+            text: L(`近期 Goal 闭环 (${recentGoals.length})`, `Recent Goals (${recentGoals.length})`),
+          })
+        );
+        detailsBody.appendChild(
+          el(
+            "div",
+            { class: "evo-lesson-list" },
+            recentGoals.slice(0, 2).map((g) =>
+              el("div", { class: "evo-lesson-row" }, [
+                el("div", { class: "evo-lesson-body" }, [
+                  el("div", { class: "evo-lesson-text", text: `${g.task_class || "goal"} · ${g.goal_id}` }),
+                  el("div", {
+                    class: "evo-lesson-meta tabular",
+                    text: `${g.capability_level || "L2"} · ${g.verify_state || "unverified"} · ${L(`${safeNum(g.rounds_used)} 轮`, `${safeNum(g.rounds_used)} rounds`)}`,
+                  }),
+                ]),
+              ])
+            )
+          )
+        );
+      }
+
+      detailsEl.appendChild(detailsBody);
+      container.appendChild(detailsEl);
+    }
 
     // v1.4.0 Low-Noise Habit Inbox (max 3 items, ≥3 days & ≥2 sessions, 7d TTL, 30d mute)
     if (inbox.length) {
@@ -5778,7 +6027,7 @@ export function mountDualAIGlassUI(bridge) {
             el("div", { class: "pref-label", text: L("网关全请求自动补全推理等级", "Auto-Inject Gateway Effort") }),
             el("div", {
               class: "pref-sub",
-              text: L("客户端未显式传 thinking/reasoning 时自动按复杂度补全，不支持自动剥离重试", "Injects native reasoning effort when omitted; preserves explicit client params"),
+              text: L("客户端未显式传 thinking/reasoning 时自动按复杂度补全，不支持时自动剥离重试", "Injects native reasoning effort when omitted; auto-strips & retries if rejected"),
             }),
           ]),
           el("button", {
@@ -7802,13 +8051,14 @@ export function mountDualAIGlassUI(bridge) {
       state.accts = [];
       state.steps = [];
       state.openSteps.clear();
-      state.goalState = p.goal_state && typeof p.goal_state === "object" ? { ...p.goal_state } : null;
+      const firstPayload = evs[0] && evs[0].payload && typeof evs[0].payload === "object" ? evs[0].payload : {};
+      state.goalState = firstPayload.goal_state && typeof firstPayload.goal_state === "object" ? { ...firstPayload.goal_state } : null;
       state.goalDrawerOpen = false;
       state.routeWhy = "";
       state.routeDecisionTier = "";
       state.routePrefId = "";
       state.routeScopeKey = "";
-      state.routeTaskClass = String(p.mode || "");
+      state.routeTaskClass = String(firstPayload.mode || "");
       state.routeOverrideOpen = false;
       state.routeWhyToast = "";
       state.running = false;
@@ -7819,7 +8069,9 @@ export function mountDualAIGlassUI(bridge) {
         if (a.state === "active") a.state = "done";
       });
       renderAll();
-    } catch {}
+    } catch (err) {
+      console.error("[DualAI] replayRun failed:", err);
+    }
   }
 
   let _returnToLiveInFlight = false;
@@ -7862,10 +8114,42 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   function renderAll() {
-    renderTopbar();
-    renderRouteCard();
-    if (state.expanded) renderExpandPane();
-    safeRenderSettings();
+    try {
+      renderTopbar();
+    } catch (err) {
+      console.error("[DualAI] renderTopbar failed:", err);
+    }
+    try {
+      renderRouteCard();
+    } catch (err) {
+      console.error("[DualAI] renderRouteCard failed:", err);
+    }
+    if (state.expanded) {
+      try {
+        renderExpandPane();
+      } catch (err) {
+        console.error("[DualAI] renderExpandPane failed:", err);
+      }
+    }
+    try {
+      safeRenderSettings();
+    } catch (err) {
+      console.error("[DualAI] safeRenderSettings failed:", err);
+    }
+  }
+
+  // Cold-start identity hydration across all 3 hosts (MCP App / Tauri Desktop / Web HUD)
+  if (bridge.getIdentitySummary) {
+    Promise.resolve()
+      .then(() => bridge.getIdentitySummary())
+      .then((idRes) => {
+        if (idRes && idRes.ok !== false) {
+          state.identitySummary = idRes;
+          renderTopbar();
+          if (state.view === "settings") safeRenderSettings();
+        }
+      })
+      .catch(() => {});
   }
 
   // Live 500ms elapsed ticker + midnight date rollover guard (paused when hidden)

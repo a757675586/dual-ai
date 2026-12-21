@@ -407,6 +407,70 @@ def _cli_default_model(
     return req or provider.default_model
 
 
+def _split_acl_model_ref(raw: str, provider_ids: set[str] | None = None) -> tuple[str, str]:
+    """Return (provider_scope, bare_model) in lowercase.
+
+    Strips leading ``models/``. If ``raw`` starts with ``<head>/<tail>`` where ``head`` is a known
+    provider ID (or looks like an explicit provider prefix), preserve ``head`` as provider scope so
+    provider-scoped allowlists like ``openai/gpt-4o`` never widen to ``openrouter/gpt-4o``.
+    """
+    s = str(raw or "").strip().lower()
+    if s.startswith("models/"):
+        s = s.split("/", 1)[1].strip()
+    if "/" in s:
+        head, tail = s.split("/", 1)
+        head = head.strip()
+        tail = tail.strip()
+        if head and tail and (not provider_ids or head in provider_ids):
+            return head, tail
+    return "", s
+
+
+def _normalize_model_id_for_acl(raw: str, provider_ids: set[str] | None = None) -> str:
+    _, bare = _split_acl_model_ref(raw, provider_ids)
+    return bare
+
+
+def _is_model_allowed_by_acl(
+    allowed_models: list[str],
+    candidate_model: str,
+    provider_ids: set[str] | None = None,
+    *,
+    candidate_provider_id: str = "",
+) -> bool:
+    if not allowed_models:
+        return True
+    cand_raw = str(candidate_model or "").strip().lower()
+    cand_prov, cand_bare = _split_acl_model_ref(candidate_model, provider_ids)
+    eff_cand_prov = str(candidate_provider_id or "").strip().lower() or cand_prov
+    if not cand_bare:
+        return False
+    for allow in allowed_models:
+        a_raw = str(allow or "").strip().lower()
+        if not a_raw:
+            continue
+        if a_raw == cand_raw:
+            return True
+        a_prov, a_bare = _split_acl_model_ref(allow, provider_ids)
+        if not a_bare:
+            continue
+        if a_prov:
+            # Provider-scoped allow entry: NEVER widen to a different provider!
+            if eff_cand_prov:
+                if eff_cand_prov == a_prov and cand_bare == a_bare:
+                    return True
+            else:
+                # Pre-ranking bare request (e.g. "gpt-4o") may proceed only if model matches;
+                # post-ranking check passes candidate_provider_id to enforce exact provider scope.
+                if cand_bare == a_bare:
+                    return True
+        else:
+            # Unscoped bare model allow entry: match normalized bare model name
+            if cand_bare == a_bare:
+                return True
+    return False
+
+
 def rank_gateway_candidates(
     *,
     protocol: str,
@@ -414,12 +478,23 @@ def rank_gateway_candidates(
     cfg: dict[str, Any],
     body: dict[str, Any] | None = None,
     registry: dict[str, Any] | None = None,
+    profile_id: str | None = None,
 ) -> list[GatewayCandidate]:
     """Select and rank enabled providers with live registry catalog, adaptive complexity & pool guard."""
     gw_cfg = cfg.get("gateway") or default_gateway_config()
     rt_cfg = cfg.get("routing") or default_routing_config()
     rt_enabled = bool(rt_cfg.get("enabled", True))
     policy = str(rt_cfg.get("policy") or "balanced").strip().lower()
+    if profile_id:
+        try:
+            from dual_ai.identity_store import get_profile_by_id
+
+            prof = get_profile_by_id(profile_id)
+            p_pol = str((prof or {}).get("routing_policy") or "").strip().lower()
+            if p_pol in ("eco", "balanced", "quality"):
+                policy = p_pol
+        except Exception:
+            pass
     pool_mode = str(rt_cfg.get("pool_mode") or "unified").strip().lower()
     low_quota_pct = float(rt_cfg.get("low_quota_threshold_pct", 15))
     allow_paid_global = bool(cfg.get("allow_paid_fallback", False))
@@ -469,7 +544,7 @@ def rank_gateway_candidates(
         if explicit_pid and p.id != explicit_pid:
             continue
         is_cli = p.kind in ("codex_cli", "antigravity_cli", "claude_cli", "gemini_cli")
-        if is_cli and not allow_cli and not explicit_pid:
+        if is_cli and not allow_cli:
             continue
         if not _provider_has_usable_credentials(p):
             continue
@@ -1473,6 +1548,12 @@ class DualAIGatewayServer:
 
     def _start_model_sync_loop(self) -> None:
         """Warmup and periodically refresh ~/.dual-ai/models_registry.json in the background."""
+        try:
+            from dual_ai.identity_store import reclaim_expired_reservations
+
+            reclaim_expired_reservations()
+        except Exception:
+            pass
         def _fetch_one(pc: ProviderConfig):
             adapter = create_adapter(pc)
             return adapter.check_status()
@@ -1864,18 +1945,27 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 stream = bool(body.get("stream", False))
 
             reservation_id = ""
+            est_req_tok = 0
+            vk_allowed_models: list[str] = []
             if principal["kind"] == "virtual_key":
-                from dual_ai.identity_store import check_rpm_limit, reserve_key_quota, settle_key_quota
+                from dual_ai.identity_store import check_rpm_limit, reserve_key_quota
 
                 vk = principal["key"]
-                allowed_models = vk.get("allowed_models") or []
-                if allowed_models and requested_model and requested_model not in allowed_models:
+                vk_allowed_models = list(vk.get("allowed_models") or [])
+                prov_ids = {
+                    p.id.lower()
+                    for p in (cfg.get("providers") or [])
+                    if isinstance(p, ProviderConfig) and p.enabled
+                }
+                gw_cfg_acl = cfg.get("gateway") or default_gateway_config()
+                eff_req_model = requested_model or str(gw_cfg_acl.get("default_model") or "").strip()
+                if vk_allowed_models and not _is_model_allowed_by_acl(vk_allowed_models, eff_req_model, prov_ids):
                     self._send_json(
                         403,
                         _format_error_envelope(
                             protocol,
                             403,
-                            f"虚拟密钥 {vk['prefix']} 未获授权访问模型：{requested_model}",
+                            f"虚拟密钥 {vk['prefix']} 未获授权访问模型：{eff_req_model or '(empty)'}",
                         ),
                     )
                     return
@@ -1902,7 +1992,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
             if self.headers.get("anthropic-beta"):
                 inbound_hdrs["anthropic-beta"] = str(self.headers.get("anthropic-beta") or "").strip()
 
-            usage_tracker = {"tokens": 0}
+            usage_tracker: dict[str, Any] = {"tokens": 0, "started": False, "out_bytes": 0}
             try:
                 self._handle_proxy_request(
                     cfg=cfg,
@@ -1914,12 +2004,20 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                     alt_sse=alt_sse,
                     inbound_headers=inbound_hdrs,
                     usage_tracker=usage_tracker,
+                    profile_id=str(principal.get("profile_id") or ""),
+                    allowed_models=vk_allowed_models,
                 )
             finally:
                 if reservation_id:
                     from dual_ai.identity_store import settle_key_quota
 
-                    settle_key_quota(reservation_id, actual_tokens=int(usage_tracker.get("tokens") or 0))
+                    recorded_tok = int(usage_tracker.get("tokens") or 0)
+                    # Fail-closed anti-bypass: if upstream streaming/dispatch started but client disconnected
+                    # before final usage arrived (or upstream omitted usage), settle conservatively against
+                    # request estimate plus forwarded output bytes.
+                    est_out_tok = max(0, int(usage_tracker.get("out_bytes") or 0) // 4)
+                    settle_tok = recorded_tok if recorded_tok > 0 else ((est_req_tok + est_out_tok) if usage_tracker.get("started") else 0)
+                    settle_key_quota(reservation_id, actual_tokens=settle_tok)
 
         def _detect_client_label(self, protocol: str) -> str:
             ua = str(self.headers.get("User-Agent") or "").lower()
@@ -1950,7 +2048,9 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
             stream: bool,
             alt_sse: bool = False,
             inbound_headers: dict[str, str] | None = None,
-            usage_tracker: dict[str, int] | None = None,
+            usage_tracker: dict[str, Any] | None = None,
+            profile_id: str = "",
+            allowed_models: list[str] | None = None,
         ) -> None:
             def _record_and_track(provider_id: str, model: str, usage: TokenUsage, *, effort: str = "", tier: str = "") -> None:
                 record_usage(provider_id=provider_id, model=model, usage=usage, source="gateway", effort=effort, tier=tier)
@@ -1970,7 +2070,31 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 cfg=cfg,
                 body=body,
                 registry=reg,
+                profile_id=profile_id or None,
             )
+            acl_list = list(allowed_models or [])
+            if acl_list:
+                prov_ids = {c.provider.id.lower() for c in candidates}
+                candidates = [
+                    c
+                    for c in candidates
+                    if _is_model_allowed_by_acl(
+                        acl_list,
+                        f"{c.provider.id}/{c.model}",
+                        prov_ids,
+                        candidate_provider_id=c.provider.id,
+                    )
+                ]
+                if not candidates:
+                    self._send_json(
+                        403,
+                        _format_error_envelope(
+                            protocol,
+                            403,
+                            f"虚拟密钥模型白名单已拦截：无允许访问的候选模型（requested={requested_model or 'auto'}）。",
+                        ),
+                    )
+                    return
             est_in_tokens = max(0, len(json.dumps(body, ensure_ascii=False)) // 6)
             run_id = f"gw_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
             client_label = self._detect_client_label(protocol)
@@ -2148,11 +2272,15 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             self.send_response(200)
                             self._send_cors_headers()
                             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                            if usage_tracker is not None:
+                                usage_tracker["started"] = True
                             self.send_header("Cache-Control", "no-cache")
                             self.send_header("Connection", "close")
                             self.close_connection = True
                             self.end_headers()
                             for ch in chunks:
+                                if usage_tracker is not None:
+                                    usage_tracker["out_bytes"] = int(usage_tracker.get("out_bytes") or 0) + len(ch)
                                 self.wfile.write(ch)
                                 self.wfile.flush()
                         else:
@@ -2324,6 +2452,8 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             self.send_header("Content-Type", ct)
                             if is_compressed:
                                 self.send_header("Content-Encoding", ce)
+                            if usage_tracker is not None:
+                                usage_tracker["started"] = True
                             self.send_header("Cache-Control", "no-cache")
                             self.send_header("Connection", "close")
                             self.close_connection = True
@@ -2335,6 +2465,8 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 if not chunk:
                                     break
                                 total_bytes += len(chunk)
+                                if usage_tracker is not None:
+                                    usage_tracker["out_bytes"] = int(usage_tracker.get("out_bytes") or 0) + len(chunk)
                                 if sse_tap is not None:
                                     sse_tap.feed(chunk)
                                 self.wfile.write(chunk)
@@ -2455,10 +2587,14 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 self.send_response(200)
                                 self._send_cors_headers()
                                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                                if usage_tracker is not None:
+                                    usage_tracker["started"] = True
                                 self.send_header("Cache-Control", "no-cache")
                                 self.send_header("Connection", "close")
                                 self.end_headers()
                                 for ch in chunks:
+                                    if usage_tracker is not None:
+                                        usage_tracker["out_bytes"] = int(usage_tracker.get("out_bytes") or 0) + len(ch)
                                     self.wfile.write(ch)
                                     self.wfile.flush()
                             else:
@@ -2574,8 +2710,6 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         payload={"duration_ms": dur_ms, "error_tag": "NET_ERR", "i18n": {"key": "gw.net_err", "provider": cand.display_name, "detail": last_error[:140]}},
                     )
                 except Exception as exc:
-                    if response_started:
-                        return
                     dur_ms = int((time.monotonic() - t0) * 1000)
                     last_status = 502
                     last_error = redact_secrets(str(exc))
@@ -2587,6 +2721,16 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         summary=f"{cand.display_name} 连接异常：{last_error[:140]}",
                         payload={"duration_ms": dur_ms, "error_tag": "NET_ERR", "i18n": {"key": "gw.net_err", "provider": cand.display_name, "detail": last_error[:140]}},
                     )
+                    if response_started:
+                        bus.emit(
+                            "run.error",
+                            phase="verify",
+                            node="hub",
+                            model=cand.model,
+                            summary=f"流式响应中途异常终止：{last_error[:140]}",
+                            payload={"error_tag": "STREAM_ERR"},
+                        )
+                        return
                 finally:
                     if up_resp is not None:
                         try:

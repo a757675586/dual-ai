@@ -591,6 +591,8 @@ def select_diverse_debate_panel(
     max_members: int = 3,
     allow_paid_fallback: bool = False,
     routing_config: dict[str, Any] | None = None,
+    scope_key: str | None = None,
+    ignore_preference: bool = False,
 ) -> list[RouteDecision]:
     """Pick 1 top candidate per distinct model family (codex, gemini, claude, custom) for blind debate."""
     all_candidates = select_candidates(
@@ -604,6 +606,8 @@ def select_diverse_debate_panel(
         requested_effort=requested_effort,
         allow_paid_fallback=allow_paid_fallback,
         routing_config=routing_config,
+        scope_key=scope_key,
+        ignore_preference=ignore_preference,
     )
     panel: list[RouteDecision] = []
     seen_families: set[str] = set()

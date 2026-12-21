@@ -7,6 +7,7 @@ import os
 import subprocess
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from dual_ai.config import default_routing_config, load_config
@@ -158,9 +159,11 @@ class DualAIOrchestrator:
             if self._persist_telemetry:
                 try:
                     rt_cfg = self.config.get("routing") or default_routing_config()
+                    raw_h = rt_cfg.get("auto_refresh_hours", 6)
+                    lease_h = float(6 if raw_h is None else raw_h)
                     merge_provider_snapshot(
                         st,
-                        lease_hours=float(rt_cfg.get("auto_refresh_hours", 6) or 6),
+                        lease_hours=lease_h,
                     )
                 except Exception:
                     pass
@@ -512,6 +515,23 @@ class DualAIOrchestrator:
         if os.environ.get("DUAL_AI_WORKER"):
             raise RuntimeError("协作者不能递归分配任务（检测到 DUAL_AI_WORKER=1）。")
 
+    def _resolve_profile_routing(self, requested_effort: str | None) -> tuple[dict[str, Any], str | None, dict[str, Any]]:
+        """Snapshot active Profile defaults (routing_policy & default_effort) without overriding explicit args."""
+        base_rt = dict(self.config.get("routing") or {}) if isinstance(self.config.get("routing"), dict) else {}
+        prof: dict[str, Any] = {}
+        try:
+            from dual_ai.identity_store import get_active_profile
+
+            prof = get_active_profile() or {}
+            p_pol = str(prof.get("routing_policy") or "").strip().lower()
+            if p_pol in ("eco", "balanced", "quality"):
+                base_rt["policy"] = p_pol
+        except Exception:
+            prof = {}
+        prof_eff = str(prof.get("default_effort") or "").strip().lower() or None
+        eff_effort = requested_effort or prof_eff
+        return base_rt, eff_effort, prof
+
     def consult(
         self,
         brief: str,
@@ -583,10 +603,15 @@ class DualAIOrchestrator:
         statuses = self.check_all_status(provider_filter=provider_filter)
         notices = list(dict.fromkeys(n for st in statuses for n in st.notices))
         roster = self._build_roster_snapshot(statuses)
-        from dual_ai.experience_store import compute_workspace_scope, record_habit_signal, record_routing_telemetry
+        from dual_ai.experience_store import (
+            compute_workspace_scope,
+            record_habit_signal,
+            record_model_outcome,
+            record_routing_telemetry,
+        )
 
         scope_key = compute_workspace_scope(cwd or os.getcwd())
-        rt_cfg = self.config.get("routing") if isinstance(self.config.get("routing"), dict) else {}
+        rt_cfg, eff_requested_effort, active_prof = self._resolve_profile_routing(requested_effort)
         candidates = select_candidates(
             resolved_mode,
             brief,
@@ -596,7 +621,7 @@ class DualAIOrchestrator:
             current=current,
             target=target,
             excluded=excluded,
-            requested_effort=requested_effort,
+            requested_effort=eff_requested_effort,
             exact_model=exact_model,
             allow_paid_fallback=bool(self.config.get("allow_paid_fallback", False)),
             routing_config=rt_cfg,
@@ -686,26 +711,48 @@ class DualAIOrchestrator:
                     timeout_cap_sec=rem_cap,
                 )
                 if self._persist_telemetry:
-                    is_manual_override = bool(target or exact_model or requested_effort)
-                    record_routing_telemetry(
-                        scope_key=scope_key,
-                        task_class=resolved_mode,
-                        chosen_model=worker_res.model,
-                        decision_tier=decision.decision_tier,
-                        was_override=is_manual_override,
-                        aborted=False,
-                        preference_id=decision.preference_id,
-                    )
-                    if is_manual_override and not bool(rt_cfg.get("learning_paused", False)):
-                        record_habit_signal(
+                    is_model_override = bool(target or exact_model)
+                    is_effort_override = bool(requested_effort)
+                    top_cand = candidates[0] if candidates else decision
+                    matched_requested = decision is top_cand
+                    tel_run_id = f"{run_id}:{uuid.uuid4().hex[:8]}" if attached else run_id
+                    try:
+                        record_routing_telemetry(
                             scope_key=scope_key,
                             task_class=resolved_mode,
-                            signal_type="manual_override",
-                            chosen_model=decision.alias or worker_res.model,
-                            chosen_effort=decision.effort if requested_effort else "",
-                            session_key=run_id,
-                            paused=bool(rt_cfg.get("learning_paused", False)),
+                            chosen_model=worker_res.model,
+                            decision_tier=decision.decision_tier,
+                            was_override=is_model_override,
+                            effort_override=is_effort_override,
+                            aborted=False,
+                            preference_id=decision.preference_id,
+                            entry="consult",
+                            run_id=tel_run_id,
                         )
+                        record_model_outcome(
+                            model=worker_res.model,
+                            family=decision.family or worker_res.alias,
+                            task_class=resolved_mode,
+                            role="reviewer" if resolved_mode in ("review", "verify") else "solver",
+                            verified_success=None,
+                            scope_key=scope_key,
+                        )
+                        if (
+                            is_model_override
+                            and matched_requested
+                            and not bool(rt_cfg.get("learning_paused", False))
+                        ):
+                            record_habit_signal(
+                                scope_key=scope_key,
+                                task_class=resolved_mode,
+                                signal_type="manual_override",
+                                chosen_model=decision.alias or worker_res.model,
+                                chosen_effort=decision.effort if requested_effort else "",
+                                session_key=run_id,
+                                paused=bool(rt_cfg.get("learning_paused", False)),
+                            )
+                    except Exception:
+                        pass
                 bus.emit(
                     "phase.changed" if attached else "run.completed",
                     phase="verify",
@@ -752,6 +799,23 @@ class DualAIOrchestrator:
                 if target or exact_model:
                     break
 
+        if self._persist_telemetry:
+            try:
+                first_cand = candidates[0] if candidates else None
+                tel_run_id = f"{run_id}:{uuid.uuid4().hex[:8]}" if attached else run_id
+                record_routing_telemetry(
+                    scope_key=scope_key,
+                    task_class=resolved_mode,
+                    chosen_model=first_cand.model if first_cand else "",
+                    decision_tier=first_cand.decision_tier if first_cand else "default",
+                    was_override=bool(target or exact_model),
+                    effort_override=bool(requested_effort),
+                    aborted=True,
+                    entry="consult",
+                    run_id=tel_run_id,
+                )
+            except Exception:
+                pass
         err_msg = "所有候选协作者均未能返回有效结果。由负责人继续，勿声称已获得复核。"
         bus.emit("run.error", phase="verify", node="hub", summary=err_msg, files=file_list)
         report.update(selected=None, error=err_msg)
@@ -816,6 +880,14 @@ class DualAIOrchestrator:
         statuses = self.check_all_status(provider_filter=provider_filter)
         notices = list(dict.fromkeys(n for st in statuses for n in st.notices))
         roster = self._build_roster_snapshot(statuses)
+        from dual_ai.experience_store import (
+            compute_workspace_scope,
+            record_model_outcome,
+            record_routing_telemetry,
+        )
+
+        scope_key = compute_workspace_scope(cwd or os.getcwd())
+        rt_cfg, eff_requested_effort, _ = self._resolve_profile_routing(requested_effort)
         panel = select_diverse_debate_panel(
             brief,
             files,
@@ -823,22 +895,34 @@ class DualAIOrchestrator:
             leader=leader,
             current=current,
             excluded=excluded,
-            requested_effort=requested_effort,
+            requested_effort=eff_requested_effort,
             max_members=max_members,
             allow_paid_fallback=bool(self.config.get("allow_paid_fallback", False)),
-            routing_config=self.config.get("routing"),
+            routing_config=rt_cfg,
+            scope_key=scope_key,
+            ignore_preference=ignore_preference,
         )
+        debate_why = (
+            f"盲评并行席位：{', '.join(f'{p.alias}({p.model}/{p.effort})' for p in panel)}"
+            if panel
+            else "未找到可用盲评席位"
+        )
+        top_debate_tier = panel[0].decision_tier if panel else "default"
         bus.emit(
             "phase.route",
             phase="route",
             node="hub",
-            summary=f"盲评并行席位：{', '.join(f'{p.alias}({p.model}/{p.effort})' for p in panel)}",
+            summary=debate_why,
             files=file_list,
             payload={
                 "roster": roster,
                 "provider_count": sum(1 for st in statuses if st.available),
                 "model_count": sum(len(st.models) for st in statuses if st.available),
                 "panel": [p.to_dict() for p in panel],
+                "route_why": debate_why,
+                "decision_tier": top_debate_tier,
+                "scope_key": scope_key,
+                "task_class": "debate",
             },
         )
         if not panel:
@@ -880,6 +964,35 @@ class DualAIOrchestrator:
                     err = redact_secrets(str(exc))
                     notices.append(f"{dec.alias}: {err}")
                     bus.emit("worker.failed", phase="review", node=dec.alias, model=dec.model, summary=err, files=file_list)
+
+        if self._persist_telemetry:
+            try:
+                primary_dec = panel[0] if panel else None
+                tel_run_id = f"{run_id}:{uuid.uuid4().hex[:8]}" if attached else run_id
+                record_routing_telemetry(
+                    scope_key=scope_key,
+                    task_class="debate",
+                    chosen_model=(primary_dec.model if primary_dec else (results[0].get("model") if results else "")),
+                    decision_tier=top_debate_tier,
+                    was_override=False,
+                    effort_override=bool(requested_effort),
+                    aborted=(not results),
+                    entry="debate",
+                    run_id=tel_run_id,
+                )
+                dec_by_key = {(d.provider_id, d.model): d for d in panel}
+                for r in results:
+                    d_match = dec_by_key.get((str(r.get("provider_id") or ""), str(r.get("model") or "")))
+                    record_model_outcome(
+                        model=str(r.get("model") or ""),
+                        family=(d_match.family if d_match else str(r.get("alias") or "")),
+                        task_class="debate",
+                        role="reviewer",
+                        verified_success=None,
+                        scope_key=scope_key,
+                    )
+            except Exception:
+                pass
 
         if not results:
             err_msg = "盲评席位全部失败。"
@@ -975,6 +1088,13 @@ class DualAIOrchestrator:
         notices = list(dict.fromkeys(n for st in statuses for n in st.notices))
         roster = self._build_roster_snapshot(statuses)
 
+        from dual_ai.experience_store import (
+            compute_workspace_scope,
+            record_model_outcome,
+            record_routing_telemetry,
+        )
+
+        scope_key = compute_workspace_scope(cwd or os.getcwd())
         # Assign distinct specialists across stages whenever multiple models are available
         stage_specs = [
             ("plan", "architecture", "拆解需求、约束条件与核心风险，输出可执行步骤清单（不超过 8 条）。"),
@@ -982,10 +1102,10 @@ class DualAIOrchestrator:
             ("review", "review", "以独立审查者身份挑刺：找出上一阶段的逻辑漏洞、并发/安全隐患与反例。"),
             ("verify", "verify", "对照原始需求与审查意见，给出最终验收清单与是否可交付的判断。"),
         ]
-        plan_stages: list[tuple[str, str, list[RouteDecision]]] = []
+        plan_stages: list[tuple[str, str, str, list[RouteDecision]]] = []
         last_alias: str | None = None
         allow_paid = bool(self.config.get("allow_paid_fallback", False))
-        rt_cfg = self.config.get("routing")
+        rt_cfg, eff_requested_effort, _ = self._resolve_profile_routing(requested_effort)
         for phase, sub_mode, directive in stage_specs:
             # Prefer a different model from the immediately preceding stage for true cross-checking!
             stage_excluded = list(excluded) + ([last_alias] if last_alias else [])
@@ -997,9 +1117,11 @@ class DualAIOrchestrator:
                 leader=leader,
                 current=current,
                 excluded=stage_excluded,
-                requested_effort=requested_effort,
+                requested_effort=eff_requested_effort,
                 allow_paid_fallback=allow_paid,
                 routing_config=rt_cfg,
+                scope_key=scope_key,
+                ignore_preference=ignore_preference,
             )
             if not cands:
                 cands = select_candidates(
@@ -1010,25 +1132,37 @@ class DualAIOrchestrator:
                     leader=leader,
                     current=current,
                     excluded=excluded,
-                    requested_effort=requested_effort,
+                    requested_effort=eff_requested_effort,
                     allow_paid_fallback=allow_paid,
                     routing_config=rt_cfg,
+                    scope_key=scope_key,
+                    ignore_preference=ignore_preference,
                 )
             if cands:
-                plan_stages.append((phase, directive, cands))
+                plan_stages.append((phase, sub_mode, directive, cands))
                 last_alias = cands[0].alias
 
+        swarm_why = (
+            "Swarm 编排链：" + " → ".join(f"{ph.upper()}:{cs[0].alias}({cs[0].model})" for ph, _, _, cs in plan_stages)
+            if plan_stages
+            else "无可用协作者"
+        )
+        top_swarm_tier = plan_stages[0][3][0].decision_tier if plan_stages else "default"
         bus.emit(
             "phase.route",
             phase="route",
             node="hub",
-            summary="Swarm 编排链：" + " → ".join(f"{ph.upper()}:{cs[0].alias}({cs[0].model})" for ph, _, cs in plan_stages),
+            summary=swarm_why,
             files=file_list,
             payload={
                 "roster": roster,
                 "provider_count": sum(1 for st in statuses if st.available),
                 "model_count": sum(len(st.models) for st in statuses if st.available),
-                "stages": [{"phase": ph, **cs[0].to_dict()} for ph, _, cs in plan_stages],
+                "stages": [{"phase": ph, **cs[0].to_dict()} for ph, _, _, cs in plan_stages],
+                "route_why": swarm_why,
+                "decision_tier": top_swarm_tier,
+                "scope_key": scope_key,
+                "task_class": "swarm",
             },
         )
         if not plan_stages:
@@ -1042,14 +1176,15 @@ class DualAIOrchestrator:
                 "leader": leader,
                 "mode": "swarm",
                 "dry_run": True,
-                "stages": [{"phase": ph, **cs[0].to_dict()} for ph, _, cs in plan_stages],
+                "stages": [{"phase": ph, **cs[0].to_dict()} for ph, _, _, cs in plan_stages],
                 "notices": notices,
             }
 
         stage_outputs: list[dict[str, Any]] = []
+        stage_obs: list[tuple[str, str, str, str]] = []
         accumulated = ""
         failed_stage: dict[str, Any] | None = None
-        for phase, directive, stage_cands in plan_stages:
+        for phase, sub_mode, directive, stage_cands in plan_stages:
             prompt = _build_worker_prompt(
                 leader,
                 phase,
@@ -1074,6 +1209,7 @@ class DualAIOrchestrator:
                         timeout_cap_sec=timeout_cap_sec,
                     )
                     stage_outputs.append(res.to_dict())
+                    stage_obs.append((res.model, decision.family or res.alias, sub_mode, phase))
                     accumulated += f"\n\n### Stage {phase.upper()} ({res.alias} / {res.model}):\n{res.response[:4000]}"
                     stage_ok = True
                     break
@@ -1089,6 +1225,33 @@ class DualAIOrchestrator:
             if not stage_ok:
                 failed_stage = {"phase": phase, "alias": last_dec.alias, "model": last_dec.model, "error": last_err}
                 break
+
+        if self._persist_telemetry:
+            try:
+                first_mdl = stage_outputs[0]["model"] if stage_outputs else (plan_stages[0][3][0].model if plan_stages else "")
+                tel_run_id = f"{run_id}:{uuid.uuid4().hex[:8]}" if attached else run_id
+                record_routing_telemetry(
+                    scope_key=scope_key,
+                    task_class="swarm",
+                    chosen_model=str(first_mdl),
+                    decision_tier=top_swarm_tier,
+                    was_override=False,
+                    effort_override=bool(requested_effort),
+                    aborted=(failed_stage is not None),
+                    entry="swarm",
+                    run_id=tel_run_id,
+                )
+                for mdl, fam, smode, ph in stage_obs:
+                    record_model_outcome(
+                        model=mdl,
+                        family=fam,
+                        task_class=smode,
+                        role=ph,
+                        verified_success=None,
+                        scope_key=scope_key,
+                    )
+            except Exception:
+                pass
 
         if failed_stage is not None:
             err_msg = f"Swarm 流水线在阶段 {failed_stage['phase']} ({failed_stage['alias']}) 失败：{failed_stage['error']}"

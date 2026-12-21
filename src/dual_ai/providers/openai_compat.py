@@ -15,7 +15,7 @@ from dual_ai.providers.base import (
     resolve_provider_api_key,
     safe_http_json,
 )
-from dual_ai.security import LOCAL_HOSTS, SecurityError, validate_endpoint, verify_provider_binding
+from dual_ai.security import LOCAL_HOSTS, SecurityError, redact_secrets, validate_endpoint, verify_provider_binding
 from dual_ai.sse_tap import extract_usage_from_json, is_param_rejection_400
 from dual_ai.types import InvokeResult, ProviderConfig, ProviderStatus
 
@@ -56,9 +56,18 @@ class OpenAICompatAdapter(ProviderAdapter):
             status, body, _ = safe_http_json("GET", base_url, "/v1/models", headers=headers, timeout_sec=10)
             if status in (401, 403):
                 raise ProviderUnavailable(f"{self.provider_id} API 密钥鉴权失败 ({status})。")
-            if status != 200 or not isinstance(body, dict):
+            if status in (404, 405):
+                # Host is reachable, but relay does not expose /v1/models (allow configured fallback_model)
                 return None
+            if status == 429:
+                raise ProviderUnavailable(f"{self.provider_id} 探测受限流 (429)。")
+            if status >= 500:
+                raise ProviderUnavailable(f"{self.provider_id} 上游服务异常 (HTTP {status})。")
+            if status != 200 or not isinstance(body, dict):
+                raise ProviderUnavailable(f"{self.provider_id} /v1/models 返回非预期响应 (HTTP {status})。")
             items = body.get("data") or body.get("models") or []
+            if not isinstance(items, list):
+                raise ProviderUnavailable(f"{self.provider_id} /v1/models 返回结构异常（缺少模型列表）。")
             ids = {
                 str(item.get("id") or item.get("slug") or "").strip()
                 for item in items
@@ -67,11 +76,11 @@ class OpenAICompatAdapter(ProviderAdapter):
             ids.discard("")
             return ids or None
         except SecurityError as exc:
-            raise ProviderUnavailable(str(exc)) from None
+            raise ProviderUnavailable(redact_secrets(str(exc))) from None
         except ProviderUnavailable:
             raise
-        except Exception:
-            return None
+        except Exception as exc:
+            raise ProviderUnavailable(f"{self.provider_id} 无法连接或探测超时：{redact_secrets(str(exc))}") from None
 
     def _fetch_balance(self, base_url: str, headers: dict[str, str]) -> float | None:
         usage_path = self.config.usage_path.strip()

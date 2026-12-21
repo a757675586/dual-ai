@@ -14,7 +14,7 @@ from dual_ai.providers.base import (
     resolve_provider_api_key,
     safe_http_json,
 )
-from dual_ai.security import LOCAL_HOSTS, SecurityError, validate_endpoint, verify_provider_binding
+from dual_ai.security import LOCAL_HOSTS, SecurityError, redact_secrets, validate_endpoint, verify_provider_binding
 from dual_ai.sse_tap import extract_usage_from_json, is_param_rejection_400
 from dual_ai.types import InvokeResult, ProviderConfig, ProviderStatus
 
@@ -71,10 +71,19 @@ class GeminiAPIAdapter(ProviderAdapter):
             status, body, _ = safe_http_json("GET", base_url, "/v1beta/models", headers=headers, timeout_sec=10)
             if status in (401, 403):
                 raise ProviderUnavailable(f"{self.provider_id} API 密钥鉴权失败 ({status})。")
-            if status != 200 or not isinstance(body, dict):
+            if status in (404, 405):
                 return None
+            if status == 429:
+                raise ProviderUnavailable(f"{self.provider_id} 探测受限流 (429)。")
+            if status >= 500:
+                raise ProviderUnavailable(f"{self.provider_id} 上游服务异常 (HTTP {status})。")
+            if status != 200 or not isinstance(body, dict):
+                raise ProviderUnavailable(f"{self.provider_id} /v1beta/models 返回非预期响应 (HTTP {status})。")
+            models_raw = body.get("models")
+            if models_raw is not None and not isinstance(models_raw, list):
+                raise ProviderUnavailable(f"{self.provider_id} /v1beta/models 返回结构异常。")
             ids: set[str] = set()
-            for item in body.get("models") or ():
+            for item in models_raw or ():
                 if not isinstance(item, dict):
                     continue
                 methods = item.get("supportedGenerationMethods") or ()
@@ -86,11 +95,11 @@ class GeminiAPIAdapter(ProviderAdapter):
                     ids.add(slug)
             return ids or None
         except SecurityError as exc:
-            raise ProviderUnavailable(str(exc)) from None
+            raise ProviderUnavailable(redact_secrets(str(exc))) from None
         except ProviderUnavailable:
             raise
-        except Exception:
-            return None
+        except Exception as exc:
+            raise ProviderUnavailable(f"{self.provider_id} 无法连接或探测超时：{redact_secrets(str(exc))}") from None
 
     def check_status(self) -> ProviderStatus:
         t0 = time.monotonic()

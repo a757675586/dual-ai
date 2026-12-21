@@ -1096,8 +1096,7 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
         return response
 
     if event_name == "PreToolUse":
-        if not bool(sync_cfg.get("track_tools", True)):
-            return response
+        track_tools = bool(sync_cfg.get("track_tools", True))
         tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         tool_name = str(tool_call.get("name") or "").strip().lower()
         tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
@@ -1202,6 +1201,11 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
                 if hud_enabled:
                     for ev in pending_hud_events:
                         post_hud_event(ev)
+                return response
+
+            if not track_tools:
+                sessions[conv_id] = existing
+                _save_sessions_unlocked(sessions_path, sessions)
                 return response
 
             stage_key, stage_label, phase_name = _TOOL_STAGE_MAP.get(tool_name, ("tool", "工具执行", "route"))

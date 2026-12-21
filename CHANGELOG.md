@@ -1,5 +1,97 @@
 # Changelog
 
+## v1.5.1 — Evolution Hardening, Full-Repo Audit & Multi-Model Security Fixes
+
+### Highlights
+- **UI Crash Fixes, Cold-Start Hydration & Honest Copy (`apps/mcp-app/src/ui_core.js`, `apps/mcp-app/src/glass.css`, `desktop/src-tauri/src/lib.rs`)**:
+  - Fixed silent `ReferenceError` crashes in token formatting (`fmtCompactTokens` → `fmtTokens`), `renderExpandPane()` (undefined `idle`), and `replayRun()` (undefined `p` swallowed by empty `catch {}`), and added per-panel `try/catch` isolation in `renderAll()`.
+  - Hydrated active Profile on cold start via `bridge.getIdentitySummary()` across MCP App, Desktop, and Web HUD instead of hardcoding `"个人"`.
+  - Fixed misleading/inverted copy: audit badge now reads `HMAC-SHA256 防篡改审计链完整`, auto-effort subtitle reads `不支持时自动剥离重试`, and Profile budget/switch hints clearly state monthly USD budget is display-only; desktop `profile_create` now forwards `--token-limit`.
+- **Evolution & Memory v3 Hardening (`src/dual_ai/experience_store.py`, `src/dual_ai/orchestrator.py`, `src/dual_ai/router.py`, `src/dual_ai/goal_engine.py`)**:
+  - Added v2 → v3 schema migration with strict bitwise anti-echo-chamber isolation of `observation_samples`, `_writes_allowed()` guards on retries/finalization, 3-key habit aggregation (`list_habit_progress` / `pin_habit_progress`), and `claim_goal_outcome_feedback`.
+  - Wired `pin_pref` / `pin_pref_global` across CLI, HUD server, MCP App-only endpoints, Tauri Rust bridge, and a collapsible progress panel in Settings.
+  - Wired active Profile `routing_policy` and `default_effort` into `consult` / `debate` / `swarm` / `goal` (strictly subordinate to explicit arguments and workspace preferences), fixed `auto_refresh_hours` `0 or 6` bug, persisted Goal `active_lessons_used`, and refreshed `lessons.last_used_ts` so L4 is reachable.
+  - Fixed Goal `verify_criterion` timed-out solver attribution, cross-workspace isolation, and `_ZERO_TEST_RE` false positives (e.g. `"10 passed in"`).
+- **Gateway Virtual-Key Security, Billing & Lease Idempotency (`src/dual_ai/gateway.py`, `src/dual_ai/identity_store.py`)**:
+  - Added provider-scoped ACL normalization (`_split_acl_model_ref` / `_is_model_allowed_by_acl`): blocks empty `model` bypasses, prevents `openai/gpt-4o` from widening to `openrouter/gpt-4o`, and re-checks ACL post-ranking for every candidate including failover hops.
+  - Enforced `allow_cli_bridge=False` against explicit `codex/...` prefixes and applied bound virtual-key `profile_id` routing policies.
+  - Closed SSE disconnect/missing-usage free-riding by tracking `usage_tracker["started"]` and forwarded `out_bytes` across all 3 streaming paths, settling conservatively against `est_req_tok + out_bytes // 4`, and emitting `worker.failed` + `run.error` on mid-stream exceptions.
+  - Added expired-lease reclamation on gateway startup and `list_virtual_keys()` using zero-reserved tombstones (`tokens=0, expires_ts=-1`, 24h retention) so late `settle_key_quota()` commits `used_tokens` without double-releasing `reserved_tokens`.
+  - Made `create_virtual_key()` fail-closed on non-negative `quota_limit_usd` (directing users to `quota_limit_tokens`).
+- **Honest Provider Probing, Safe Bundle Origin Checks & Watchers (`src/dual_ai/providers/`, `src/dual_ai/profile_bundle.py`, `src/dual_ai/hooks.py`, `src/dual_ai/provider_store.py`, `src/dual_ai/model_registry.py`)**:
+  - `_fetch_models` now raises redacted `ProviderUnavailable` on connection failures, timeouts, `429`, `5xx`, or non-JSON HTML responses; only HTTP `404`/`405` degrades to fallback models.
+  - `profile_bundle.py` preserves all allowed provider fields on update, refuses import when `config.json` is corrupted, detaches local Vault `secret_ref` (`reauth_required_providers`) on normalized origin `(scheme, idna_host, port)` changes (including port swaps and `https → http` downgrades), and immediately refreshes `bind_http_provider()`.
+  - Narrowed `sync.track_tools=False` so subagent linking and `/dual-ai` handoff merge still work; `discover_local_providers` respects `dismissed_providers`; `upsert_provider` preserves `pin_flagship`/`pin_fast`; `is_registry_stale` honors `refresh_hours <= 0`.
+- **Tests & Documentation**:
+  - Added `tests/test_evolution_pipeline_hardening.py` (7 tests) and `tests/test_fake_feature_audit_fixes.py` (8 tests); full suite now **94/94 pytest**, **3/3 Rust**, **54/54 Python 3.10 AST clean**.
+  - Updated `CHANGELOG.md`, `README.md`, and `README_EN.md` to cover `v1.3.0`–`v1.5.1`.
+
+## v1.5.0 — Local-First User Profiles, Safe Bundles, Virtual API Keys & Keyed HMAC Audit Chain
+
+### Highlights
+- **Local-First Multi-Profile Identity (`src/dual_ai/identity_store.py`)**:
+  - Added an isolated `identity.sqlite3` store (`users`, `profiles`, `virtual_api_keys`, `quota_reservations`, `audit_logs`) with zero-login local owner default (`local_owner` / `local-default`).
+  - Added top-bar quick profile switcher, Settings **Users & Keys** card (`Profiles / Keys / Audit` tabs), `dual-ai profile` CLI (`summary|list|active|create|use|delete|export|preview-import|import|snapshots|rollback`), and read-only `dual_ai_whoami` MCP tool.
+- **Secret-Free Cross-Machine Profile Bundles (`src/dual_ai/profile_bundle.py`)**:
+  - Supports exporting and importing `.daiprofile.json` bundles with strict secret/command exclusion, URL credential blocking (`user:pass@`, `?key=`), two-step safety preview (`base_url_changes` require explicit confirmation), and automatic pre-import snapshots (5-slot rolling history).
+  - Snapshot rollback restores only the `profiles` table transactionally (`restore_profiles_table_only()`) and appends a `profile.rollback` audit event so quotas and audit history cannot be reset by rollback.
+- **Tri-Protocol Virtual API Keys & Two-Phase Atomic Quotas (`src/dual_ai/gateway.py`)**:
+  - Issues hashed-only `sk-dai-...` virtual API keys (plaintext shown strictly once at creation) with model allowlists, RPM rate limits, monthly token quotas, expiration, revocation, and `GET /v1/dai/me` self-inspection across OpenAI, Gemini, and Anthropic gateway endpoints.
+  - Enforces two-phase token quota reservation & settlement (`reserve_key_quota` / `settle_key_quota`) on the loopback gateway, plus `Host` allowlisting, `Origin` + `application/json` CSRF guards, and proxy-header revocation of zero-key loopback exemption.
+- **Keyed HMAC-SHA256 Tamper-Evident Audit Chain & Redaction Fixes**:
+  - Chains audit entries with `.identity_pepper`-derived `HMAC-SHA256` and deterministic integer millisecond timestamps, verifiable via `dual-ai key audit` and the Settings **Audit** tab.
+  - Fixed `redact_obj()` in `src/dual_ai/security.py` so numeric quota fields (e.g., `monthly_token_limit`, `used_tokens`) are preserved instead of masked as `[REDACTED]`, and extended redaction regex to cover full dotted `sk-dai-<hex>.<secret>` keys (`727db54`).
+
+## v1.4.0 — Two-Layer Scoped Learning, Lexicographic Routing & Habit Inbox
+
+### Highlights
+- **Structured Experience Memory & Habit Inbox (`src/dual_ai/experience_store.py`)**:
+  - Introduced two-layer scoped preference learning (project vs. global), lesson lifecycle (`candidate` / `active` / `retired`), Habit Inbox suggestions, and lexicographic routing adjustments.
+  - Added `dual-ai memory` CLI (`stats|list|inbox|prefs|promote|retire|purge|apply_pref|apply_pref_global|mute_pref|forget_pref|record_override|record_ignore|pause|resume`) with privilege isolation blocking all mutations inside `DUAL_AI_WORKER` / `DUAL_AI_HOST_EXEC`.
+  - Added strictly read-only `dual_ai_memory` MCP tool (`stats|list|inbox|prefs`) plus App-only management endpoints (`dual_ai_app_memory_stats` / `dual_ai_app_memory_action`) and Settings UI integration (`b720f6e` fixed `apply_runtime_settings` call in CLI).
+
+## v1.3.0 — Goal-Directed Closed-Loop Multi-Model Engine (L1–L4)
+
+### Highlights
+- **Goal Mode Closed-Loop Engine (`src/dual_ai/goal_contract.py`, `src/dual_ai/goal_engine.py`)**:
+  - Added multi-round `draft → solve → verify` goal orchestration (L1–L4) with configurable rounds, token budget, solver count, and host-side verification boundaries (`HOST_EXEC`).
+  - Added `dual-ai goal` CLI (`run|draft|verify|status|list|cancel`) and `dual_ai_goal` MCP tool (high-risk confirmation and `verify` host execution remain CLI-only).
+  - Removed backslash inside f-string in goal engine for Python 3.10 compatibility (`040d16f`).
+
+## v1.2.5 — MCP Tool Schema Redaction Fix & Faster Release CI
+
+### Highlights
+- Bypassed secret redaction on static MCP `tools/list` JSON schemas (`c49ef35`) so schema fields containing key-like property names remain intact.
+- Switched CI/Release desktop build to prebuilt `tauri-cli v2` via `taiki-e/install-action` (`ddf7c03`).
+
+## v1.2.4 — Full-Stack UX Polish, Concurrency Lifecycle & Token Reliability
+
+### Highlights
+- Refined multi-session concurrency lifecycle handling, token accounting reliability, and shared UI responsiveness across MCP App, Tauri Desktop, and Web HUD (`2b386e3`).
+
+## v1.2.3 — Subagent Keepalive, Live Heartbeat & Read-Only Antigravity Usage Sync
+
+### Highlights
+- Added subagent keepalive, live heartbeat updates, and official sidebar title syncing (`666fe38`).
+- Added read-only Antigravity Gemini/Claude token usage import and `dual-ai antigravity` CLI (`status|import-history|sync-titles`).
+
+## v1.2.2 — 53-Week Full-Year Heatmap & Zero-Touch Codex Linkage
+
+### Highlights
+- Upgraded Token Activity to a full 53-week annual heatmap with real chat title and model rollups (`d161073`).
+- Added zero-touch read-only Codex linkage and `dual-ai codex` CLI (`status|import-history`).
+
+## v1.2.1 — Codex-Style Token Activity Heatmap, Dialog/Model Split & CSS Guardrails
+
+### Highlights
+- Added Codex-style Token Activity heatmap, separated conversation title from model display, tightened narrow-pane CSS overflow guardrails, and hardened full-stack UI interactions (`572807b`).
+
+## v1.2.0 — Persistent Model Registry, Adaptive Reasoning Router & SQLite Token Usage
+
+### Highlights
+- Added persistent latest-model registry (`models_registry.json`, `dual-ai models` / `models sync`), adaptive reasoning effort routing, and SQLite token usage tracking (`usage_stats.sqlite3`, `dual-ai usage`) (`627b1ab`).
+- Added concurrent parallel star-map animations for multi-session runs (`2d3ebb1`), full EN/ZH i18n parity with concise timeline & macOS-style scrollbars (`9cd2191`), SHA-256 updater filename space-normalization fix (`682b0fd`), and desktop FIPS 180-4 SHA-256 & safe-open unit tests (`21eaedd`).
+
 ## v1.1.0 — Everyday Gemini Sync, Tri-Protocol Local Proxy Gateway & Verified Online Upgrade
 
 ### Highlights

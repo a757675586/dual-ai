@@ -592,6 +592,8 @@ TOOLS: list[dict[str, Any]] = [
                         "purge",
                         "apply_pref",
                         "apply_pref_global",
+                        "pin_pref",
+                        "pin_pref_global",
                         "mute_pref",
                         "forget_pref",
                         "record_override",
@@ -1748,6 +1750,7 @@ def handle_mcp_request(
                     forget_user_method,
                     get_evolution_stats,
                     mute_habit_candidate,
+                    pin_habit_progress,
                     promote_lesson,
                     purge_experience_store,
                     record_habit_signal,
@@ -1770,6 +1773,10 @@ def handle_mcp_request(
                     if not lid:
                         raise ValueError(f"{act} 需要 lesson_id (method_id)")
                     res = apply_habit_candidate(lid, target_scope="global" if act == "apply_pref_global" else "workspace")
+                elif act in ("pin_pref", "pin_pref_global"):
+                    if not lid:
+                        raise ValueError(f"{act} 需要 lesson_id (progress_id)")
+                    res = pin_habit_progress(lid, target_scope="global" if act == "pin_pref_global" else "workspace")
                 elif act == "mute_pref":
                     if not lid:
                         raise ValueError("mute_pref 需要 lesson_id (method_id)")

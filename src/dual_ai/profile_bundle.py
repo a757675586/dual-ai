@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 from dual_ai import __version__
 from dual_ai.config import (
+    bind_http_provider,
     cross_process_lock,
     get_config_path,
     get_dual_ai_home,
@@ -327,55 +328,107 @@ def import_profile_bundle(
             created_profiles.append(pid)
 
     raw_provs = bundle.get("providers") or []
+    reauth_required: list[str] = []
     if raw_provs:
         c_path = config_path or get_config_path()
         lock_path = c_path.parent / "config.lock"
+        http_kinds = ("openai_compat", "anthropic_compat", "gemini_api")
         with cross_process_lock(lock_path):
             cfg = load_config(c_path)
-            if not cfg.get("corrupted"):
-                by_id = {p.id: p for p in (cfg.get("providers") or []) if isinstance(p, ProviderConfig)}
-                for raw_pr in raw_provs:
-                    if not isinstance(raw_pr, dict):
-                        continue
-                    pr_id = str(raw_pr.get("id") or "").strip()
-                    pr_kind = str(raw_pr.get("kind") or "").strip()
-                    if not pr_id or not pr_kind:
-                        continue
-                    # Never overwrite existing local CLI providers or local vault secret_refs!
-                    if pr_id in by_id:
-                        ex = by_id[pr_id]
-                        if raw_pr.get("base_url") and confirm_base_url_changes:
-                            ex.base_url = str(raw_pr["base_url"]).strip()
-                        if raw_pr.get("default_model"):
-                            ex.default_model = str(raw_pr["default_model"]).strip()
-                        if isinstance(raw_pr.get("model_allowlist"), list):
-                            ex.model_allowlist = [str(m).strip() for m in raw_pr["model_allowlist"] if str(m).strip()]
-                        imported_providers.append(pr_id)
-                    else:
-                        new_p = ProviderConfig(
-                            id=pr_id,
-                            kind=pr_kind,
-                            enabled=bool(raw_pr.get("enabled", True)),
-                            display_name=str(raw_pr.get("display_name") or pr_id),
-                            family=str(raw_pr.get("family") or ""),
-                            auth_mode=str(raw_pr.get("auth_mode") or "auto"),
-                            base_url=str(raw_pr.get("base_url") or ""),
-                            api_key_env=str(raw_pr.get("api_key_env") or ""),
-                            wire_api=str(raw_pr.get("wire_api") or "chat_completions"),
-                            default_model=str(raw_pr.get("default_model") or ""),
-                            model_allowlist=[str(m).strip() for m in (raw_pr.get("model_allowlist") or []) if str(m).strip()],
-                            priority=int(raw_pr.get("priority") or 50),
-                        )
-                        by_id[pr_id] = new_p
-                        imported_providers.append(pr_id)
-                cfg["providers"] = list(by_id.values())
-                save_config(cfg, c_path)
+            if cfg.get("corrupted"):
+                return {
+                    "ok": False,
+                    "error": f"本机 config.json 已损坏，拒绝导入渠道配置：{cfg.get('config_error') or ''}",
+                    "snapshot_id": snap_id,
+                }
+            by_id = {p.id: p for p in (cfg.get("providers") or []) if isinstance(p, ProviderConfig)}
+            for raw_pr in raw_provs:
+                if not isinstance(raw_pr, dict):
+                    continue
+                pr_id = str(raw_pr.get("id") or "").strip()
+                pr_kind = str(raw_pr.get("kind") or "").strip()
+                if not pr_id or not pr_kind:
+                    continue
+                # Never overwrite existing local CLI providers or local vault secret_refs!
+                if pr_id in by_id:
+                    ex = by_id[pr_id]
+                    if "enabled" in raw_pr:
+                        ex.enabled = bool(raw_pr["enabled"])
+                    if raw_pr.get("display_name"):
+                        ex.display_name = str(raw_pr["display_name"]).strip()[:64]
+                    if raw_pr.get("family"):
+                        ex.family = str(raw_pr["family"]).strip().lower()[:32]
+                    if raw_pr.get("auth_mode") and ex.kind not in ("codex_cli", "antigravity_cli", "claude_cli", "gemini_cli"):
+                        ex.auth_mode = str(raw_pr["auth_mode"]).strip().lower()[:32]
+                    if "api_key_env" in raw_pr and not ex.secret_ref:
+                        ex.api_key_env = str(raw_pr.get("api_key_env") or "").strip()
+                    if raw_pr.get("wire_api"):
+                        ex.wire_api = str(raw_pr["wire_api"]).strip()
+                    if raw_pr.get("default_model"):
+                        ex.default_model = str(raw_pr["default_model"]).strip()
+                    if isinstance(raw_pr.get("model_allowlist"), list):
+                        ex.model_allowlist = [str(m).strip() for m in raw_pr["model_allowlist"] if str(m).strip()]
+                    if "priority" in raw_pr:
+                        try:
+                            ex.priority = max(1, min(999, int(raw_pr["priority"])))
+                        except (TypeError, ValueError):
+                            pass
+                    if raw_pr.get("base_url") and confirm_base_url_changes:
+                        def _norm_origin(u: str) -> tuple[str, str, int | None]:
+                            sp = urlsplit(str(u or "").strip())
+                            sch = (sp.scheme or "").lower()
+                            host = (sp.hostname or "").strip().lower().rstrip(".")
+                            if host:
+                                try:
+                                    host = host.encode("idna").decode("ascii").lower()
+                                except Exception:
+                                    pass
+                            port = sp.port
+                            if port is None:
+                                port = 443 if sch == "https" else (80 if sch == "http" else None)
+                            return (sch, host, port)
+
+                        old_origin = _norm_origin(ex.base_url)
+                        new_url = str(raw_pr["base_url"]).strip()
+                        new_origin = _norm_origin(new_url)
+                        ex.base_url = new_url
+                        # Safety invariant (Codex + Opus P0/P1): if scheme, host, or port changed while bound to an old
+                        # local vault key (including https->http downgrade or port swap), detach secret_ref so old key
+                        # is never sent to the new origin before explicit re-authorization!
+                        if old_origin[1] and new_origin[1] and old_origin != new_origin and ex.secret_ref:
+                            ex.secret_ref = ""
+                            reauth_required.append(pr_id)
+                        if ex.kind in http_kinds and ex.base_url:
+                            bind_http_provider(ex)
+                    imported_providers.append(pr_id)
+                else:
+                    new_p = ProviderConfig(
+                        id=pr_id,
+                        kind=pr_kind,
+                        enabled=bool(raw_pr.get("enabled", True)),
+                        display_name=str(raw_pr.get("display_name") or pr_id),
+                        family=str(raw_pr.get("family") or ""),
+                        auth_mode=str(raw_pr.get("auth_mode") or "auto"),
+                        base_url=str(raw_pr.get("base_url") or ""),
+                        api_key_env=str(raw_pr.get("api_key_env") or ""),
+                        wire_api=str(raw_pr.get("wire_api") or "chat_completions"),
+                        default_model=str(raw_pr.get("default_model") or ""),
+                        model_allowlist=[str(m).strip() for m in (raw_pr.get("model_allowlist") or []) if str(m).strip()],
+                        priority=int(raw_pr.get("priority") or 50),
+                    )
+                    if new_p.kind in http_kinds and new_p.base_url:
+                        bind_http_provider(new_p)
+                    by_id[pr_id] = new_p
+                    imported_providers.append(pr_id)
+            cfg["providers"] = list(by_id.values())
+            save_config(cfg, c_path)
 
     return {
         "ok": True,
         "snapshot_id": snap_id,
         "created_profiles": created_profiles,
         "imported_providers": imported_providers,
+        "reauth_required_providers": reauth_required,
     }
 
 

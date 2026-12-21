@@ -602,6 +602,7 @@ def _handle_memory(argv: list[str]) -> int:
             list_habit_inbox,
             list_lessons,
             mute_habit_candidate,
+            pin_habit_progress,
             promote_lesson,
             purge_experience_store,
             record_habit_signal,
@@ -626,6 +627,8 @@ def _handle_memory(argv: list[str]) -> int:
                 "purge",
                 "apply_pref",
                 "apply_pref_global",
+                "pin_pref",
+                "pin_pref_global",
                 "mute_pref",
                 "forget_pref",
                 "record_override",
@@ -691,6 +694,14 @@ def _handle_memory(argv: list[str]) -> int:
                 return 2
             t_scope = "global" if (opts.action == "apply_pref_global" or opts.to_global) else "workspace"
             res = apply_habit_candidate(opts.target_id, target_scope=t_scope)
+            _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
+            return 0 if res.get("ok") else 1
+        if opts.action in ("pin_pref", "pin_pref_global"):
+            if not opts.target_id:
+                _print_json({"ok": False, "error": "请提供 progress_id"})
+                return 2
+            t_scope = "global" if (opts.action == "pin_pref_global" or opts.to_global) else "workspace"
+            res = pin_habit_progress(opts.target_id, target_scope=t_scope)
             _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
             return 0 if res.get("ok") else 1
         if opts.action == "mute_pref":

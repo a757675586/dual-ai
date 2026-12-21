@@ -669,6 +669,7 @@ def _make_handler(broker: HudBroker, html_template: str):
                         forget_user_method,
                         get_evolution_stats,
                         mute_habit_candidate,
+                        pin_habit_progress,
                         promote_lesson,
                         purge_experience_store,
                         record_habit_signal,
@@ -685,6 +686,8 @@ def _make_handler(broker: HudBroker, html_template: str):
                         res = purge_experience_store()
                     elif act in ("apply_pref", "apply_pref_global"):
                         res = apply_habit_candidate(lid, target_scope="global" if act == "apply_pref_global" else "workspace")
+                    elif act in ("pin_pref", "pin_pref_global"):
+                        res = pin_habit_progress(lid, target_scope="global" if act == "pin_pref_global" else "workspace")
                     elif act == "mute_pref":
                         res = mute_habit_candidate(lid, mute_days=30)
                     elif act == "forget_pref":

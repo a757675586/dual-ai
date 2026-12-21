@@ -317,7 +317,10 @@ def is_registry_stale(
     """Return True if registry is empty, missing enabled providers, or past auto_refresh_hours."""
     reg = registry if isinstance(registry, dict) else load_registry(path)
     routing = cfg.get("routing") or default_routing_config()
-    refresh_hours = float(routing.get("auto_refresh_hours", 6))
+    raw_hours = routing.get("auto_refresh_hours", 6)
+    refresh_hours = float(6 if raw_hours is None else raw_hours)
+    if refresh_hours <= 0:
+        return False
     now = time.time()
     updated = float(reg.get("updated_ts") or 0.0)
     if updated <= 0:
@@ -330,8 +333,6 @@ def is_registry_stale(
     reg_provs = reg.get("providers") or {}
     if any(pid and pid not in reg_provs for pid in enabled_ids):
         return True
-    if refresh_hours <= 0:
-        return False
     lease = float(reg.get("next_refresh_lease_ts") or 0.0)
     if lease > now and (now - updated) < refresh_hours * 3600.0:
         return False
