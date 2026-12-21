@@ -37,7 +37,7 @@ FORBIDDEN_ENV_VARS = frozenset({
 SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?-----END [\w ]*PRIVATE KEY-----"),
     re.compile(r"-----BEGIN [\w ]*PRIVATE KEY-----"),
-    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{32,}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{30,})"),
+    re.compile(r"\b(?:sk-dai-[0-9a-fA-F]{6,16}\.[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{32,}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{30,})"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE),
     re.compile(r"(?<=[?&]key=)[^&\s\"']{8,}", re.IGNORECASE),
     re.compile(
@@ -109,6 +109,7 @@ _SAFE_META_KEYS = frozenset({
     "key_source",
     "has_key",
     "has_auth_token",
+    "has_monthly_token_limit",
 })
 
 _NUMERIC_USAGE_TOKEN_KEYS = frozenset({
@@ -136,6 +137,16 @@ _NUMERIC_USAGE_TOKEN_KEYS = frozenset({
     "today_reasoning",
     "today_cached",
     "estimated_input_tokens",
+    "used_tokens",
+    "reserved_tokens",
+    "tokens_used",
+    "est_tokens",
+    "actual_tokens",
+})
+
+_NUMERIC_QUOTA_LIMIT_TOKEN_KEYS = frozenset({
+    "monthly_token_limit",
+    "quota_limit_tokens",
 })
 
 
@@ -169,6 +180,14 @@ def redact_obj(obj: Any, *, _depth: int = 0) -> Any:
                     and not isinstance(v, bool)
                     and (isinstance(v, int) or math.isfinite(v))
                     and 0 <= v <= 1_000_000_000_000
+                ):
+                    out[safe_k] = v
+                elif (
+                    key_low in _NUMERIC_QUOTA_LIMIT_TOKEN_KEYS
+                    and isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and (isinstance(v, int) or math.isfinite(v))
+                    and (v == -1 or 0 <= v <= 1_000_000_000_000)
                 ):
                     out[safe_k] = v
                 else:

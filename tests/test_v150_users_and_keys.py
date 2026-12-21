@@ -392,3 +392,20 @@ def test_v150_codex_opus_p0_rollback_preserves_quotas_and_audit_and_blocks_url_c
     conn.close()
     assert verify_audit_chain(db_path=db)["valid"] is False
 
+    # 4. redact_obj MUST preserve numeric token quotas (-1 / ints) while redacting full sk-dai- secrets!
+    from dual_ai.security import redact_obj, redact_secrets
+
+    redacted_summary = redact_obj(summ)
+    assert redacted_summary["active_profile"]["monthly_token_limit"] == -1
+    redacted_vk = next(k for k in redacted_summary["virtual_keys"] if k["id"] == kid)
+    assert redacted_vk["quota_limit_tokens"] == 5000
+    assert redacted_vk["used_tokens"] == 750
+    assert redacted_vk["reserved_tokens"] == 0
+    assert redacted_vk["prefix"].startswith("sk-dai-")
+    assert redact_secrets(kres["plaintext_key"]) == "[REDACTED]"
+    assert redact_obj({"leaked": kres["plaintext_key"], "prefix": redacted_vk["prefix"]}) == {
+        "leaked": "[REDACTED]",
+        "prefix": redacted_vk["prefix"],
+    }
+
+
