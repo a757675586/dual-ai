@@ -182,7 +182,8 @@ class ReviewFinding:
     critic_model: str = ""
 
     def fingerprint(self) -> str:
-        raw = f"{self.criterion_id.upper()}|{self.category.lower()}|{self.severity.upper()}|{re.sub(r'[^a-z0-9\u4e00-\u9fff]+', '', self.claim.lower())[:48]}"
+        norm_claim = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", self.claim.lower())[:48]
+        raw = f"{self.criterion_id.upper()}|{self.category.lower()}|{self.severity.upper()}|{norm_claim}"
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
     def to_dict(self) -> dict[str, Any]:
