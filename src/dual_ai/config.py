@@ -249,6 +249,7 @@ def default_routing_config() -> dict[str, Any]:
         "auto_refresh_hours": 6,  # 0 (manual only) .. 168
         "gateway_auto_effort": True,  # auto-inject effort on gateway requests when client omits reasoning params
         "inject_stream_options": True,  # inject stream_options.include_usage on OpenAI chat streaming
+        "feedback_mode": "shadow",  # "shadow" (observe only, default) | "active" (bounded ±20% verified boost) | "off"
     }
 
 
@@ -315,6 +316,9 @@ def _sanitize_routing_config(raw: Any) -> dict[str, Any]:
         pool_mode = str(raw.get("pool_mode") or rt["pool_mode"]).strip().lower()
         if pool_mode in ("unified", "subscription_first", "subscription_only"):
             rt["pool_mode"] = pool_mode
+        fb_mode = str(raw.get("feedback_mode") or rt["feedback_mode"]).strip().lower()
+        if fb_mode in ("shadow", "active", "off"):
+            rt["feedback_mode"] = fb_mode
         if "low_quota_threshold_pct" in raw:
             try:
                 pct = int(raw["low_quota_threshold_pct"])

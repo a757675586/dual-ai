@@ -107,7 +107,7 @@ fn cli_timeout_for_args(args: &[&str]) -> Duration {
     let second = args.get(1).copied().unwrap_or("");
     if matches!(
         first,
-        "auto" | "consult" | "debate" | "swarm" | "upgrade" | "build" | "debug" | "review" | "verify" | "research" | "architecture"
+        "auto" | "consult" | "debate" | "swarm" | "goal" | "upgrade" | "build" | "debug" | "review" | "verify" | "research" | "architecture"
     ) || (first == "update" && matches!(second, "--apply" | "--download-desktop"))
         || matches!(second, "sync" | "discover" | "test" | "import-history")
     {
@@ -1269,6 +1269,38 @@ async fn import_codex_history() -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn get_memory_stats() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_dual_ai_cli_json(&["memory", "stats"], None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn memory_action(action: String, lesson_id: Option<String>, contradict: Option<bool>) -> Result<Value, String> {
+    let act = action.trim().to_ascii_lowercase();
+    if !matches!(act.as_str(), "promote" | "retire" | "purge") {
+        return Err(format!("Unsupported memory action: {act}"));
+    }
+    let lid = lesson_id.unwrap_or_default().trim().to_string();
+    let is_contra = contradict.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut owned: Vec<String> = vec!["memory".into(), act.clone()];
+        if matches!(act.as_str(), "promote" | "retire") {
+            owned.push(lid);
+            if act == "retire" && is_contra {
+                owned.push("--contradict".into());
+            }
+        }
+        let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+        run_dual_ai_cli_json(&refs, None, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn get_antigravity_status() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         run_dual_ai_cli_json(&["antigravity", "status"], None, false)
@@ -1758,6 +1790,8 @@ pub fn run() {
             import_codex_history,
             get_antigravity_status,
             import_antigravity_history,
+            get_memory_stats,
+            memory_action,
             open_downloaded_installer,
             reveal_in_folder,
             open_release_url,

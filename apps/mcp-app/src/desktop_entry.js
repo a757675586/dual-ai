@@ -94,6 +94,16 @@ const ui = mountDualAIGlassUI({
   async importAntigravityHistory() {
     return invoke("import_antigravity_history");
   },
+  async getMemoryStats() {
+    return invoke("get_memory_stats");
+  },
+  async memoryAction(payload) {
+    return invoke("memory_action", {
+      action: String((payload && payload.action) || ""),
+      lessonId: payload && payload.lesson_id ? String(payload.lesson_id) : null,
+      contradict: Boolean(payload && payload.contradict),
+    });
+  },
   async openDownloadedInstaller(path, expectedSha256) {
     return invoke("open_downloaded_installer", { path, expectedSha256 });
   },

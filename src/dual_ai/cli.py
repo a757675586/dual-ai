@@ -37,7 +37,7 @@ from dual_ai.usage_store import get_usage_summary, reset_usage
 
 KNOWN_ALIASES = (*sorted(ALIAS_FAMILY.keys()), "codex")
 WORKFLOW_MODES = ("auto", "status", "debate", "swarm", *ROUTES.keys())
-MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models", "usage", "codex", "antigravity")
+MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models", "usage", "codex", "antigravity", "goal", "memory")
 
 
 def _ensure_utf8_stdio() -> None:
@@ -483,6 +483,171 @@ def _handle_antigravity(argv: list[str]) -> int:
         return 1
 
 
+def _handle_goal(argv: list[str], *, default_leader: str = "cli") -> int:
+    try:
+        from dual_ai.experience_store import list_goal_runs
+        from dual_ai.goal_engine import signal_goal_cancel
+
+        parser = argparse.ArgumentParser(
+            prog="dual-ai goal",
+            description="Goal 目标驱动多模型闭环引擎（契约 -> 异构盲解 -> 跨家族对抗审查 -> 有界修正 -> HOST_EXEC 实测验证）。",
+        )
+        parser.add_argument("action", nargs="?", default="run", choices=("run", "draft", "verify", "status", "list", "cancel"))
+        parser.add_argument("target_arg", nargs="?", default="", help="目标描述（run/draft）或 goal_id（verify/status/cancel）")
+        parser.add_argument("--brief", default="", help="目标描述（等价于位置参数或 stdin）")
+        parser.add_argument("--file", action="append", default=[], help="项目内只读参考文件")
+        parser.add_argument("--criterion", default="", help="verify 绑定的验收项 ID（如 C2）")
+        parser.add_argument("--command", default="", help="verify 执行的本机验证命令（HOST_EXEC）")
+        parser.add_argument("--rounds", type=int, default=2, help="最大迭代轮数（1-4，默认 2）")
+        parser.add_argument("--max-tokens", type=int, default=48000, help="硬 Token 预算上限")
+        parser.add_argument("--solvers", type=int, default=2, help="首轮异构求解家族数（1-2，默认 2）")
+        parser.add_argument("--current", default="", help="当前负责人别名（排除自审）")
+        parser.add_argument("--leader", default=default_leader, help="调用入口标识")
+        parser.add_argument("--yes", action="store_true", help="跳过低风险歧义确认（高风险仍强制确认）")
+        parser.add_argument("--confirm-high-risk", action="store_true", help="显式确认高风险目标")
+        parser.add_argument("--ask", action="store_true", help="强制先返回澄清契约")
+        parser.add_argument("--dry-run", action="store_true", help="仅预演契约与路由，不发起外部调用")
+        parser.add_argument("--no-hud", action="store_true", help="禁用星图实时推送")
+        parser.add_argument("--run-id", default="", help="复用既有星图 run_id")
+        opts = parser.parse_args(argv)
+
+        if opts.action == "list":
+            _print_json({"ok": True, "goals": list_goal_runs(limit=20)})
+            return 0
+        if opts.action == "cancel":
+            gid = opts.target_arg.strip()
+            if not gid:
+                _print_json({"ok": False, "error": "请提供要取消的 goal_id"})
+                return 2
+            res = signal_goal_cancel(gid)
+            _print_json(redact_obj(res))
+            return 0 if res.get("ok") else 1
+
+        cfg = load_config()
+        orch = DualAIOrchestrator(cfg)
+        if opts.action == "status":
+            gid = opts.target_arg.strip()
+            if not gid:
+                _print_json({"ok": False, "error": "请提供要查询的 goal_id"})
+                return 2
+            res = orch.goal_status(gid, cwd=os.getcwd())
+            _print_json(redact_obj(res))
+            return 0 if res.get("ok") else 1
+        if opts.action == "verify":
+            if os.environ.get("DUAL_AI_HOST_EXEC") or os.environ.get("DUAL_AI_WORKER"):
+                _print_json({"ok": False, "error": "安全隔离：禁止在协作者或 HOST_EXEC 子进程内嵌套执行 goal verify。"})
+                return 1
+            gid = opts.target_arg.strip()
+            if not gid or not opts.criterion or not opts.command:
+                _print_json({"ok": False, "error": "verify 需要提供 <goal_id> --criterion <C_ID> --command <CMD>"})
+                return 2
+            res = orch.goal_verify(gid, criterion_id=opts.criterion, command=opts.command, cwd=os.getcwd())
+            _print_json(redact_obj(res))
+            return 0 if res.get("ok") else 1
+
+        brief = (opts.brief or opts.target_arg or "").strip()
+        if not brief and not sys.stdin.isatty():
+            brief = sys.stdin.read().strip()
+        if not brief:
+            _print_json({"ok": False, "error": "请提供目标描述（--brief、位置参数或 stdin）"})
+            return 2
+
+        if opts.action == "draft":
+            res = orch.goal_draft(
+                brief,
+                files=opts.file,
+                max_rounds=opts.rounds,
+                max_tokens=opts.max_tokens,
+                solvers=opts.solvers,
+                yes=opts.yes,
+                confirm_high_risk=opts.confirm_high_risk,
+                force_ask=opts.ask,
+            )
+            _print_json(redact_obj(res))
+            return 0
+
+        res = orch.goal_run(
+            brief,
+            files=opts.file,
+            leader=opts.leader,
+            current=opts.current or None,
+            max_rounds=opts.rounds,
+            max_tokens=opts.max_tokens,
+            solvers=opts.solvers,
+            yes=opts.yes,
+            confirm_high_risk=opts.confirm_high_risk,
+            force_ask=opts.ask,
+            dry_run=opts.dry_run,
+            emit_hud=not opts.no_hud,
+            run_id=opts.run_id or None,
+            cwd=os.getcwd(),
+        )
+        _print_json(redact_obj(res))
+        return 0 if res.get("ok") else 1
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+
+
+def _handle_memory(argv: list[str]) -> int:
+    try:
+        from dual_ai.experience_store import (
+            get_evolution_stats,
+            list_lessons,
+            promote_lesson,
+            purge_experience_store,
+            retire_lesson,
+        )
+
+        parser = argparse.ArgumentParser(
+            prog="dual-ai memory",
+            description="管理结构化经验记忆与实测路由反馈（仅用户可信本地入口可批准/停用/清空）。",
+        )
+        parser.add_argument("action", nargs="?", default="stats", choices=("stats", "list", "promote", "retire", "purge"))
+        parser.add_argument("target_id", nargs="?", default="", help="经验条目 ID（promote/retire）")
+        parser.add_argument("--status", default="", choices=("", "candidate", "active", "retired"))
+        parser.add_argument("--contradict", action="store_true", help="停用时同时记录反证计数")
+        opts = parser.parse_args(argv)
+
+        if opts.action == "stats":
+            _print_json({"ok": True, "evolution": redact_obj(get_evolution_stats())})
+            return 0
+        if opts.action == "list":
+            _print_json({"ok": True, "lessons": redact_obj(list_lessons(status=opts.status or None, limit=50))})
+            return 0
+        if opts.action in ("promote", "retire", "purge"):
+            if os.environ.get("DUAL_AI_WORKER") or os.environ.get("DUAL_AI_HOST_EXEC"):
+                _print_json(
+                    {
+                        "ok": False,
+                        "error": "安全隔离：禁止在协作者（DUAL_AI_WORKER）或 HOST_EXEC 验证子进程中修改经验库（promote/retire/purge）。",
+                    }
+                )
+                return 1
+        if opts.action == "promote":
+            if not opts.target_id:
+                _print_json({"ok": False, "error": "请提供 lesson_id"})
+                return 2
+            res = promote_lesson(opts.target_id)
+            _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
+            return 0 if res.get("ok") else 1
+        if opts.action == "retire":
+            if not opts.target_id:
+                _print_json({"ok": False, "error": "请提供 lesson_id"})
+                return 2
+            res = retire_lesson(opts.target_id, contradict=opts.contradict)
+            _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
+            return 0 if res.get("ok") else 1
+        if opts.action == "purge":
+            res = purge_experience_store()
+            _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
+            return 0 if res.get("ok") else 1
+        return 1
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+
+
 def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
     _ensure_utf8_stdio()
     if os.environ.get("DUAL_AI_WORKER"):
@@ -540,6 +705,10 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             sys.exit(_handle_codex(rest))
         if sub == "antigravity":
             sys.exit(_handle_antigravity(rest))
+        if sub == "goal":
+            sys.exit(_handle_goal(rest, default_leader=default_leader))
+        if sub == "memory":
+            sys.exit(_handle_memory(rest))
         if sub == "mcp":
             from dual_ai.mcp_server import serve_mcp_stdio
 

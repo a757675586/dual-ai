@@ -331,6 +331,8 @@ class RouteDecision:
     display_name: str = ""
     complexity_score: int | None = None
     complexity_factors: list[str] = field(default_factory=list)
+    shadow_delta: float = 0.0
+    feedback_mode: str = "shadow"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

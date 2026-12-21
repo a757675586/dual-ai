@@ -105,6 +105,12 @@ const ui = mountDualAIGlassUI({
   async importAntigravityHistory() {
     return apiPost("/api/antigravity/import-history", {});
   },
+  async getMemoryStats() {
+    return apiGet("/api/memory/stats");
+  },
+  async memoryAction(payload) {
+    return apiPost("/api/memory/action", payload || {});
+  },
 });
 
 window.__DUAL_AI_UI__ = ui;

@@ -1082,3 +1082,36 @@ class DualAIOrchestrator:
             "stages": stage_outputs,
             "notices": notices,
         }
+
+    # ---- Goal-Directed Closed-Loop Engine (v1.3.0) ----
+
+    def goal_draft(self, brief: str, **kwargs: Any) -> dict[str, Any]:
+        from dual_ai.goal_engine import GoalEngine
+
+        return GoalEngine(self).draft(brief, **kwargs)
+
+    def goal_run(self, brief: str, **kwargs: Any) -> dict[str, Any]:
+        from dual_ai.goal_engine import GoalEngine
+
+        return GoalEngine(self).run(brief, **kwargs)
+
+    def goal_verify(self, goal_id: str, *, criterion_id: str, command: str, cwd: str | None = None, timeout_sec: int = 120) -> dict[str, Any]:
+        from dual_ai.goal_engine import GoalEngine
+
+        return GoalEngine(self).verify_criterion(
+            goal_id,
+            criterion_id=criterion_id,
+            command=command,
+            cwd=cwd,
+            timeout_sec=timeout_sec,
+        )
+
+    def goal_status(self, goal_id: str, *, cwd: str | None = None) -> dict[str, Any]:
+        from dual_ai.goal_engine import GoalEngine
+
+        return GoalEngine(self).status(goal_id, cwd=cwd)
+
+    def goal_cancel(self, goal_id: str) -> dict[str, Any]:
+        from dual_ai.goal_engine import signal_goal_cancel
+
+        return signal_goal_cancel(goal_id)

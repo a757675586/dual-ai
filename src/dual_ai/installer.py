@@ -100,7 +100,8 @@ $router = {router_rel_expr}
 ### 支持模式
 - 单次智能路由：`auto` / `ask` / `extract` / `research` / `architecture` / `build` / `debug` / `review` / `verify` / `write`
 - 多模型协作：`debate`（多家族并行盲评）、`swarm`（`PLAN → ROUTE → REVIEW → VERIFY` 多节点接力流水线）
-- 状态与可视化：`status`（查看所有 CLI/中转站/OAuth 发现模型与余量）、`hud`（手动拉起/置顶悬浮星图）
+- **Goal 目标闭环（v1.3.0 通往自主智能 L1→L4）**：`dual-ai goal` / `dual_ai_goal`（冻结可证伪目标契约 → 2 轴歧义/风险门控 → 跨家族盲解与对抗审查 → 预算有界定向修正 → `action="verify"` 本机 `HOST_EXEC` 实测绑定 `tree_digest`；负责人转述时**必须原样保留** `must_disclose`，绝不将 `UNVERIFIED` 合议夸大为已通过测试！）
+- 状态、记忆与可视化：`status`（查看所有发现模型与余量）、`memory`（只读查看结构化经验与实测路由样本，批准/停用仅限本地 CLI 或 UI）、`hud`（手动拉起/置顶悬浮星图）
 {extra_mcp_note}
 ### 动态选型与安全约定
 - 自动发现最新可用模型，按任务复杂度和附件体积动态调整思考强度（`low`/`medium`/`high`/`xhigh`），不改写 `~/.codex/config.toml`。

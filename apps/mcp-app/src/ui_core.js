@@ -507,7 +507,7 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
-  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.2.5";
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.3.0";
   if (isDesktop) document.body.classList.add("is-desktop");
 
   const storedTheme = (() => {
@@ -628,6 +628,11 @@ export function mountDualAIGlassUI(bridge) {
     gwTokenRevealedPlain: false,
     lastScrolledSessionId: "",
     lastSessionsUserScrollMs: 0,
+    goalState: null,
+    goalDrawerOpen: false,
+    evolutionStats: null,
+    memoryBanner: null,
+    confirmPurgeMemory: false,
     usageGroup: "model", // "model" | "provider"
     usageSource: "all", // "all" | "antigravity" | "codex" | "dual"
     usageYear: null, // null (rolling 53w) | 2026 | ...
@@ -1400,6 +1405,7 @@ export function mountDualAIGlassUI(bridge) {
     },
   });
   const sessionsBar = el("div", { class: "rt-sessions" }, [sessionsBadge, sessionsList, sessionsAutoBtn]);
+  const goalStripWrap = el("div", { class: "goal-strip-wrap hidden" });
 
   const rtCard = el("section", { class: "rt-card" }, [
     el("div", { class: "rt-head" }, [
@@ -1410,6 +1416,7 @@ export function mountDualAIGlassUI(bridge) {
       el("div", { class: "rt-head-right" }, [rtTimer, clearBtn, expandBtn]),
     ]),
     sessionsBar,
+    goalStripWrap,
     stageEl,
     emptySlot,
     logWrap,
@@ -2087,6 +2094,8 @@ export function mountDualAIGlassUI(bridge) {
       state.accts = [];
       state.steps = [];
       state.openSteps.clear();
+      state.goalState = p.goal_state && typeof p.goal_state === "object" ? { ...p.goal_state } : null;
+      state.goalDrawerOpen = false;
       if (Array.isArray(p.roster) && p.roster.length) state.status.roster = p.roster;
       if (typeof p.provider_count === "number") state.status.provider_count = p.provider_count;
       if (typeof p.model_count === "number") state.status.model_count = p.model_count;
@@ -2115,6 +2124,12 @@ export function mountDualAIGlassUI(bridge) {
     if (typeof p.provider_count === "number") state.status.provider_count = p.provider_count;
     if (typeof p.model_count === "number") state.status.model_count = p.model_count;
 
+    if (p.goal_state && typeof p.goal_state === "object") {
+      state.goalState = { ...(state.goalState || {}), ...p.goal_state };
+      if (state.goalState.verify_state === "failed" || safeNum(state.goalState.dissent_count) > 0) {
+        state.goalDrawerOpen = true;
+      }
+    }
     if (ev.type === "phase.route") {
       if (p.upgrade_source) state.source = String(p.upgrade_source);
       if (p.upgrade_mode) state.mode = String(p.upgrade_mode);
@@ -2589,6 +2604,122 @@ export function mountDualAIGlassUI(bridge) {
 
     expandBtn.textContent = state.expanded ? `⌃ ${t("collapse")}` : `↕ ${t("expand")}`;
 
+    // Goal Convergence Strip (only visible when a Goal closed-loop run is active/replayed)
+    const gs = !idle && state.goalState ? state.goalState : null;
+    goalStripWrap.textContent = "";
+    goalStripWrap.classList.toggle("hidden", !gs);
+    if (gs) {
+      const crits = Array.isArray(gs.criteria) ? gs.criteria : [];
+      const verifiedCritCount = crits.filter((c) => String(c.state || "").toLowerCase() === "verified").length;
+      const vState = String(gs.verify_state || "unverified").toLowerCase();
+      const vLabels = {
+        verified: crits.length > 0
+          ? L(`✓ 已实测 ${verifiedCritCount}/${crits.length}`, `✓ VERIFIED ${verifiedCritCount}/${crits.length}`)
+          : L("✓ 已实测", "✓ VERIFIED"),
+        partial: crits.length > 0
+          ? L(`◐ 部分实测 ${verifiedCritCount}/${crits.length}`, `◐ PARTIAL ${verifiedCritCount}/${crits.length}`)
+          : L("◐ 部分实测", "◐ PARTIAL"),
+        attested: L("◌ 外部声明", "◌ ATTESTED"),
+        stale: L("↻ 证据过期", "↻ STALE"),
+        failed: L("! 实测失败", "! FAILED"),
+        unverified: L("◌ 仅合议·未实测", "◌ UNVERIFIED"),
+      };
+      const bObj = gs.budget || {};
+      const remPct = typeof bObj.remaining_pct === "number" ? Math.round(bObj.remaining_pct) : null;
+      const roundTxt = gs.round ? `R${gs.round}/${gs.max_rounds || 2}` : "";
+      const dissentCnt = safeNum(gs.dissent_count);
+      const headRow = el(
+        "div",
+        {
+          class: "goal-strip-head",
+          role: "button",
+          tabindex: "0",
+          onClick: () => {
+            state.goalDrawerOpen = !state.goalDrawerOpen;
+            renderRouteCard();
+          },
+          onKeydown: (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              state.goalDrawerOpen = !state.goalDrawerOpen;
+              renderRouteCard();
+            }
+          },
+        },
+        [
+          el("div", { class: "goal-strip-left" }, [
+            el("span", {
+              class: "goal-lvl-chip",
+              text: `${gs.capability_level || "L2"}${gs.capability_label ? ` · ${gs.capability_label}` : ""}`,
+            }),
+            el("span", {
+              class: "verify-chip",
+              dataset: { v: vState },
+              text: vLabels[vState] || vLabels.unverified,
+            }),
+          ]),
+          el("div", { class: "goal-strip-right tabular" }, [
+            roundTxt ? el("span", { text: roundTxt }) : null,
+            dissentCnt > 0 ? el("span", { text: L(`分歧 ${dissentCnt}`, `Dissent ${dissentCnt}`) }) : null,
+            remPct !== null ? el("span", { text: L(`余 ${remPct}%`, `${remPct}% left`) }) : null,
+            el("span", { text: state.goalDrawerOpen ? "⌃" : "⌄" }),
+          ]),
+        ]
+      );
+      goalStripWrap.appendChild(headRow);
+      if (crits.length) {
+        goalStripWrap.appendChild(
+          el(
+            "div",
+            { class: "goal-seg-bar" },
+            crits.map((c) => {
+              const cs = String(c.state || "unverified").toLowerCase();
+              return el("span", {
+                class: "goal-seg",
+                dataset: { s: cs },
+                title: `${c.id} (${c.severity || "P0"}): ${c.desc || ""} [${cs.toUpperCase()}]`,
+              });
+            })
+          )
+        );
+      }
+      if (state.goalDrawerOpen) {
+        const drawer = el("div", { class: "goal-drawer" });
+        crits.forEach((c) => {
+          const cs = String(c.state || "unverified").toLowerCase();
+          const ico = cs === "verified" ? "✓" : cs === "failed" ? "!" : cs === "stale" ? "↻" : "◌";
+          drawer.appendChild(
+            el("div", { class: "goal-crit-row" }, [
+              el("span", { class: "goal-crit-id tabular", text: `${ico} ${c.id}` }),
+              el("span", { class: "goal-crit-desc", text: c.desc || "" }),
+            ])
+          );
+        });
+        if (vState !== "verified") {
+          drawer.appendChild(
+            el("div", { class: "goal-dissent-box" }, [
+              el("strong", { text: L("透明披露：", "Disclosure:") }),
+              el("span", {
+                text: L(
+                  "当前结论尚未通过本地终端 HOST_EXEC 实测验证；请在宿主终端执行 dual-ai goal verify 完成实测闭环。",
+                  "Not yet verified by trusted local HOST_EXEC; run `dual-ai goal verify` locally to close the loop."
+                ),
+              }),
+            ])
+          );
+        }
+        if (Array.isArray(gs.dissents) && gs.dissents.length) {
+          drawer.appendChild(
+            el("div", { class: "goal-dissent-box" }, [
+              el("strong", { text: L("保留分歧：", "Preserved Dissent:") }),
+              el("span", { text: gs.dissents.join(" · ") }),
+            ])
+          );
+        }
+        goalStripWrap.appendChild(drawer);
+      }
+    }
+
     // Stage Topology
     stageEl.className = "rt-stage " + (idle ? "is-idle" : "is-active");
     const activeRunMeta = state.activeRuns.find((r) => r.run_id === state.runId) || null;
@@ -2894,6 +3025,122 @@ export function mountDualAIGlassUI(bridge) {
     const prevHistList = expandBody.querySelector(".history-list");
     const prevHistScroll = prevHistList ? prevHistList.scrollTop : 0;
     expandBtn.textContent = state.expanded ? `⌃ ${t("collapse")}` : `↕ ${t("expand")}`;
+
+    // Goal Convergence Strip (only visible when a Goal closed-loop run is active/replayed)
+    const gs = !idle && state.goalState ? state.goalState : null;
+    goalStripWrap.textContent = "";
+    goalStripWrap.classList.toggle("hidden", !gs);
+    if (gs) {
+      const crits = Array.isArray(gs.criteria) ? gs.criteria : [];
+      const verifiedCritCount = crits.filter((c) => String(c.state || "").toLowerCase() === "verified").length;
+      const vState = String(gs.verify_state || "unverified").toLowerCase();
+      const vLabels = {
+        verified: crits.length > 0
+          ? L(`✓ 已实测 ${verifiedCritCount}/${crits.length}`, `✓ VERIFIED ${verifiedCritCount}/${crits.length}`)
+          : L("✓ 已实测", "✓ VERIFIED"),
+        partial: crits.length > 0
+          ? L(`◐ 部分实测 ${verifiedCritCount}/${crits.length}`, `◐ PARTIAL ${verifiedCritCount}/${crits.length}`)
+          : L("◐ 部分实测", "◐ PARTIAL"),
+        attested: L("◌ 外部声明", "◌ ATTESTED"),
+        stale: L("↻ 证据过期", "↻ STALE"),
+        failed: L("! 实测失败", "! FAILED"),
+        unverified: L("◌ 仅合议·未实测", "◌ UNVERIFIED"),
+      };
+      const bObj = gs.budget || {};
+      const remPct = typeof bObj.remaining_pct === "number" ? Math.round(bObj.remaining_pct) : null;
+      const roundTxt = gs.round ? `R${gs.round}/${gs.max_rounds || 2}` : "";
+      const dissentCnt = safeNum(gs.dissent_count);
+      const headRow = el(
+        "div",
+        {
+          class: "goal-strip-head",
+          role: "button",
+          tabindex: "0",
+          onClick: () => {
+            state.goalDrawerOpen = !state.goalDrawerOpen;
+            renderRouteCard();
+          },
+          onKeydown: (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              state.goalDrawerOpen = !state.goalDrawerOpen;
+              renderRouteCard();
+            }
+          },
+        },
+        [
+          el("div", { class: "goal-strip-left" }, [
+            el("span", {
+              class: "goal-lvl-chip",
+              text: `${gs.capability_level || "L2"}${gs.capability_label ? ` · ${gs.capability_label}` : ""}`,
+            }),
+            el("span", {
+              class: "verify-chip",
+              dataset: { v: vState },
+              text: vLabels[vState] || vLabels.unverified,
+            }),
+          ]),
+          el("div", { class: "goal-strip-right tabular" }, [
+            roundTxt ? el("span", { text: roundTxt }) : null,
+            dissentCnt > 0 ? el("span", { text: L(`分歧 ${dissentCnt}`, `Dissent ${dissentCnt}`) }) : null,
+            remPct !== null ? el("span", { text: L(`余 ${remPct}%`, `${remPct}% left`) }) : null,
+            el("span", { text: state.goalDrawerOpen ? "⌃" : "⌄" }),
+          ]),
+        ]
+      );
+      goalStripWrap.appendChild(headRow);
+      if (crits.length) {
+        goalStripWrap.appendChild(
+          el(
+            "div",
+            { class: "goal-seg-bar" },
+            crits.map((c) => {
+              const cs = String(c.state || "unverified").toLowerCase();
+              return el("span", {
+                class: "goal-seg",
+                dataset: { s: cs },
+                title: `${c.id} (${c.severity || "P0"}): ${c.desc || ""} [${cs.toUpperCase()}]`,
+              });
+            })
+          )
+        );
+      }
+      if (state.goalDrawerOpen) {
+        const drawer = el("div", { class: "goal-drawer" });
+        crits.forEach((c) => {
+          const cs = String(c.state || "unverified").toLowerCase();
+          const ico = cs === "verified" ? "✓" : cs === "failed" ? "!" : cs === "stale" ? "↻" : "◌";
+          drawer.appendChild(
+            el("div", { class: "goal-crit-row" }, [
+              el("span", { class: "goal-crit-id tabular", text: `${ico} ${c.id}` }),
+              el("span", { class: "goal-crit-desc", text: c.desc || "" }),
+            ])
+          );
+        });
+        if (vState !== "verified") {
+          drawer.appendChild(
+            el("div", { class: "goal-dissent-box" }, [
+              el("strong", { text: L("透明披露：", "Disclosure:") }),
+              el("span", {
+                text: L(
+                  "当前结论尚未通过本地终端 HOST_EXEC 实测验证；请在宿主终端执行 dual-ai goal verify 完成实测闭环。",
+                  "Not yet verified by trusted local HOST_EXEC; run `dual-ai goal verify` locally to close the loop."
+                ),
+              }),
+            ])
+          );
+        }
+        if (Array.isArray(gs.dissents) && gs.dissents.length) {
+          drawer.appendChild(
+            el("div", { class: "goal-dissent-box" }, [
+              el("strong", { text: L("保留分歧：", "Preserved Dissent:") }),
+              el("span", { text: gs.dissents.join(" · ") }),
+            ])
+          );
+        }
+        goalStripWrap.appendChild(drawer);
+      }
+    }
     rtCard.classList.toggle("is-expanded", state.expanded);
     expandPane.classList.toggle("open", state.expanded);
     if (!state.expanded) return;
@@ -3127,6 +3374,14 @@ export function mountDualAIGlassUI(bridge) {
           }
         }
       }
+      if (bridge.getMemoryStats) {
+        try {
+          const ms = await bridge.getMemoryStats();
+          if (ms && ms.evolution) {
+            state.evolutionStats = ms.evolution;
+          }
+        } catch {}
+      }
       if (forceRefresh) {
         state.providerBanner = { ok: true, text: L("已刷新所有渠道状态、余量与模型目录。", "Refreshed all provider statuses, quotas, and model catalogs.") };
       }
@@ -3224,6 +3479,11 @@ export function mountDualAIGlassUI(bridge) {
       const routingCard = el("div", { class: "settings-card js-routing-card" });
       renderSmartRoutingCard(routingCard);
       settingsView.appendChild(routingCard);
+
+      // Card 2.5: Goal Evolution & Structured Memory (L1->L4, Verified-only feedback, User-approved lessons)
+      const memCard = el("div", { class: "settings-card js-memory-card" });
+      renderEvolutionMemoryCard(memCard);
+      settingsView.appendChild(memCard);
 
       // Card 3: Codex Desktop-style Token Usage Statistics
       const usageCard = el("div", { class: "settings-card js-usage-card" });
@@ -4187,6 +4447,257 @@ export function mountDualAIGlassUI(bridge) {
     } finally {
       state.busyAction = "";
       if (state.view === "settings") safeRenderSettings();
+    }
+  }
+
+  async function triggerMemoryAction(action, lessonId = "", contradict = false) {
+    if (!bridge.memoryAction) return;
+    state.busyAction = `mem-${action}`;
+    state.memoryBanner = null;
+    renderSettings();
+    try {
+      const res = await bridge.memoryAction({ action, lesson_id: lessonId, contradict });
+      if (res && res.evolution) state.evolutionStats = res.evolution;
+      if (res && res.ok === false) {
+        state.memoryBanner = { ok: false, text: res.error || L("记忆操作失败", "Memory action failed") };
+      } else {
+        state.confirmPurgeMemory = false;
+        const msgMap = {
+          promote: L("已批准该条结构化经验，后续同类 Goal 任务将作为围栏参考注入。", "Approved lesson for future bounded untrusted_hint retrieval."),
+          retire: L("已停用/驳回该条经验。", "Retired lesson."),
+          purge: L("已清空所有结构化目标与经验记录。", "Cleared all structured goal & experience records."),
+        };
+        state.memoryBanner = { ok: true, text: msgMap[action] || L("操作已完成。", "Done.") };
+      }
+    } catch (err) {
+      state.memoryBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+    } finally {
+      state.busyAction = "";
+      if (state.view === "settings") safeRenderSettings();
+    }
+  }
+
+  function renderEvolutionMemoryCard(container) {
+    const ev = state.evolutionStats || {
+      total_goals: 0,
+      verified_goals: 0,
+      unverified_goals: 0,
+      verified_rate_pct: 0,
+      avg_rounds: 0,
+      highest_level: "L1",
+      model_outcomes: { verified_samples: 0, observation_samples: 0, top: [] },
+      lessons: { candidate: 0, active: 0, retired: 0 },
+      candidate_lessons: [],
+      active_lessons: [],
+    };
+    const rt = (state.runtime && state.runtime.routing) || {};
+    const fbMode = String(rt.feedback_mode || "shadow").toLowerCase();
+    const busy = Boolean(state.busyAction && (state.busyAction.startsWith("mem-") || state.busyAction === "runtime"));
+    const mo = ev.model_outcomes || {};
+    const vSamples = safeNum(mo.verified_samples);
+    const oSamples = safeNum(mo.observation_samples);
+    const cands = Array.isArray(ev.candidate_lessons) ? ev.candidate_lessons : [];
+    const actives = Array.isArray(ev.active_lessons) ? ev.active_lessons : [];
+    const hasData = safeNum(ev.total_goals) > 0 || cands.length > 0 || actives.length > 0 || vSamples + oSamples > 0;
+
+    container.appendChild(
+      el("div", { class: "settings-head" }, [
+        el("div", { class: "settings-head-left" }, [
+          el("span", { class: "settings-title", text: L("进化与记忆", "Evolution & Memory") }),
+          el("span", { class: "goal-lvl-chip", text: String(ev.highest_level || "L1") }),
+        ]),
+        el("div", { class: "action-row" }, [
+          ...(state.confirmPurgeMemory
+            ? [
+                el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: busy,
+                  text: L("取消", "Cancel"),
+                  onClick: () => {
+                    state.confirmPurgeMemory = false;
+                    renderSettings();
+                  },
+                }),
+                el("button", {
+                  class: "glass-btn danger",
+                  type: "button",
+                  disabled: busy,
+                  text: L("确认清空记忆", "Confirm Purge"),
+                  onClick: () => triggerMemoryAction("purge"),
+                }),
+              ]
+            : [
+                el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: !hasData || busy,
+                  text: L("清空", "Purge"),
+                  onClick: () => {
+                    state.confirmPurgeMemory = true;
+                    renderSettings();
+                  },
+                }),
+              ]),
+        ]),
+      ])
+    );
+
+    container.appendChild(
+      el("div", {
+        class: "evo-sub",
+        text: L(
+          "Goal 闭环路线：L1 多模型合议 → L2 契约对抗 → L3 HOST_EXEC 实测闭环 → L4 经验复用（仅实测样本计入路由权重，防假共识回音室）",
+          "Goal closed-loop ladder: L1 Consensus → L2 Contracted Debate → L3 HOST_EXEC Verified → L4 Verified Reuse (only HOST_EXEC samples train routing)"
+        ),
+      })
+    );
+
+    if (state.memoryBanner) {
+      container.appendChild(
+        el("div", {
+          class: `notice-banner ${state.memoryBanner.ok ? "ok" : "err"}`,
+          "aria-live": "polite",
+          text: state.memoryBanner.text,
+        })
+      );
+    }
+
+    const kpis = [
+      {
+        val: String(ev.highest_level || "L1"),
+        lbl: L("当前阶梯", "Ladder Tier"),
+        title: L("L1合议 / L2契约 / L3实测 / L4经验复用", "L1 Consensus / L2 Contract / L3 Verified / L4 Reuse"),
+      },
+      {
+        val: safeNum(ev.total_goals) > 0 ? `${safeNum(ev.verified_rate_pct)}%` : "—",
+        lbl: L("实测闭环率", "Verified Rate"),
+        title: L(`已实测 ${safeNum(ev.verified_goals)} / 总计 ${safeNum(ev.total_goals)} 次 Goal`, `${safeNum(ev.verified_goals)} verified / ${safeNum(ev.total_goals)} goals`),
+      },
+      {
+        val: `${vSamples} / ${oSamples}`,
+        lbl: L("实测 / 仅合议", "Verified / Obs"),
+        title: L(`路由实绩样本：HOST_EXEC 实测 ${vSamples} 条（计入权重），仅合议 ${oSamples} 条（weight=0 不计入）`, `Verified samples: ${vSamples} (weighted); Consensus-only observations: ${oSamples} (weight=0)`),
+      },
+      {
+        val: `${actives.length} / ${cands.length}`,
+        lbl: L("生效 / 待审经验", "Active / Pending"),
+        title: L("所有经验需经用户明确批准才可生效，LLM 仅可只读查询", "Lessons require explicit user approval; LLMs have read-only access"),
+      },
+    ];
+    container.appendChild(
+      el(
+        "div",
+        { class: "evo-kpi-strip" },
+        kpis.map((k) =>
+          el("div", { class: "cdx-kpi", title: k.title }, [
+            el("div", { class: "cdx-kpi-val tabular", text: k.val }),
+            el("div", { class: "cdx-kpi-lbl", text: k.lbl }),
+          ])
+        )
+      )
+    );
+
+    // Verified-Only Router Feedback Mode selector (defaults to Shadow)
+    container.appendChild(
+      el("div", { class: "pref-grid", style: "margin-top:10px;" }, [
+        el("div", { class: "pref-row" }, [
+          el("div", { class: "pref-text" }, [
+            el("div", { class: "pref-label", text: L("实测路由反馈模式", "Verified Routing Feedback") }),
+            el("div", {
+              class: "pref-sub",
+              text: L(
+                "仅当 HOST_EXEC 实测样本 ≥ 5 时生效，幅度钳制 ±20% 且永不越过额度与付费护栏。",
+                "Requires ≥5 HOST_EXEC verified samples; clamped to ±20% after all hard billing/quota guards."
+              ),
+            }),
+          ]),
+          el("div", { class: "seg-bar" }, [
+            ...[
+              ["shadow", L("影子观察", "Shadow")],
+              ["active", L("实验启用", "Active")],
+              ["off", L("关闭", "Off")],
+            ].map(([k, lbl]) =>
+              el("button", {
+                class: "seg-btn" + (fbMode === k ? " active" : ""),
+                type: "button",
+                disabled: busy,
+                text: lbl,
+                onClick: () => saveRuntimePatch({ routing: { feedback_mode: k } }, { bannerKey: "memoryBanner" }),
+              })
+            ),
+          ]),
+        ]),
+      ])
+    );
+
+    // Pending Candidate Lessons (explicit user approval gate!)
+    if (cands.length) {
+      container.appendChild(el("div", { class: "gw-sub-head", text: L(`待审核候选经验 (${cands.length})`, `Pending Candidate Lessons (${cands.length})`) }));
+      container.appendChild(
+        el(
+          "div",
+          { class: "evo-lesson-list" },
+          cands.slice(0, 8).map((item) =>
+            el("div", { class: "evo-lesson-row" }, [
+              el("div", { class: "evo-lesson-body" }, [
+                el("div", { class: "evo-lesson-text", text: item.text }),
+                el("div", {
+                  class: "evo-lesson-meta tabular",
+                  text: `${item.task_class} · ${item.kind} · ${L(`支持 ${item.support}`, `support ${item.support}`)}`,
+                }),
+              ]),
+              el("div", { class: "evo-lesson-actions" }, [
+                el("button", {
+                  class: "glass-btn primary",
+                  type: "button",
+                  disabled: busy,
+                  text: L("批准", "Approve"),
+                  onClick: () => triggerMemoryAction("promote", item.id, false),
+                }),
+                el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: busy,
+                  text: L("驳回", "Reject"),
+                  onClick: () => triggerMemoryAction("retire", item.id, true),
+                }),
+              ]),
+            ])
+          )
+        )
+      );
+    }
+
+    // Active Approved Lessons
+    if (actives.length) {
+      container.appendChild(el("div", { class: "gw-sub-head", text: L(`已生效经验 (${actives.length})`, `Active Verified Lessons (${actives.length})`) }));
+      container.appendChild(
+        el(
+          "div",
+          { class: "evo-lesson-list" },
+          actives.slice(0, 8).map((item) =>
+            el("div", { class: "evo-lesson-row" }, [
+              el("div", { class: "evo-lesson-body" }, [
+                el("div", { class: "evo-lesson-text", text: item.text }),
+                el("div", {
+                  class: "evo-lesson-meta tabular",
+                  text: `${item.task_class} · ${item.kind} · ${L(`支持 ${item.support}`, `support ${item.support}`)}`,
+                }),
+              ]),
+              el("div", { class: "evo-lesson-actions" }, [
+                el("button", {
+                  class: "glass-btn",
+                  type: "button",
+                  disabled: busy,
+                  text: L("停用", "Retire"),
+                  onClick: () => triggerMemoryAction("retire", item.id, false),
+                }),
+              ]),
+            ])
+          )
+        )
+      );
     }
   }
 
@@ -6306,6 +6817,8 @@ export function mountDualAIGlassUI(bridge) {
       state.accts = [];
       state.steps = [];
       state.openSteps.clear();
+      state.goalState = p.goal_state && typeof p.goal_state === "object" ? { ...p.goal_state } : null;
+      state.goalDrawerOpen = false;
       state.running = false;
       evs.forEach((ev) => applyEvent(ev, { live: false, updateLiveCursor: false }));
       // Explicitly lock running=false AFTER applying replay events so unclosed history never spins forever

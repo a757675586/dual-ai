@@ -514,6 +514,86 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": APP_ONLY_META,
     },
     {
+        "name": "dual_ai_goal",
+        "description": (
+            "Goal-directed closed-loop multi-model engine (v1.3.0): compiles a falsifiable GoalContract, "
+            "runs 2-axis ambiguity/risk gating, blind cross-family solving & adversarial critique, "
+            "and bounded delta revisions. High-risk confirmation and HOST_EXEC verification are strictly "
+            "host-CLI-only (never self-approved or executed via model MCP)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["draft", "run", "status", "list", "cancel"],
+                    "default": "run",
+                },
+                "brief": {"type": "string", "description": "Goal statement (required for draft/run)."},
+                "goal_id": {"type": "string", "description": "Goal ID (required for status/cancel)."},
+                "cwd": {"type": "string", "description": "Optional working directory for tree_digest."},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "criteria": {"type": "array", "items": {"type": "object"}},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "non_goals": {"type": "array", "items": {"type": "string"}},
+                "max_rounds": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
+                "max_tokens": {"type": "integer", "minimum": 4000, "maximum": 240000, "default": 48000},
+                "solvers": {"type": "integer", "minimum": 1, "maximum": 2, "default": 2},
+                "yes": {"type": "boolean", "default": False},
+                "force_ask": {"type": "boolean", "default": False},
+                "current": {"type": "string"},
+                "leader": {"type": "string"},
+                "run_id": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": False},
+                "allow_paid": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": INLINE_META,
+    },
+    {
+        "name": "dual_ai_memory",
+        "description": (
+            "Read-only access to Dual AI Swarm structured evolution metrics and verified lessons. "
+            "Mutations (promote/retire/purge) are strictly blocked from LLM tools and require trusted user CLI/UI."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["stats", "list"], "default": "stats"},
+                "status": {"type": "string", "enum": ["candidate", "active", "retired"]},
+                "task_class": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": INLINE_META,
+    },
+    {
+        "name": "dual_ai_app_memory_stats",
+        "description": "App-only: inspect Goal evolution metrics, candidate/active lessons, and verified routing sample breakdown.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "dual_ai_app_memory_action",
+        "description": "App-only: user-trusted mutation on structured lessons (promote/retire/purge) or routing feedback mode.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["promote", "retire", "purge"]},
+                "lesson_id": {"type": "string"},
+                "contradict": {"type": "boolean", "default": False},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
         "name": "dual_ai_app_import_antigravity_history",
         "description": "App-only: explicitly and idempotently import historical Antigravity transcript.jsonl Gemini/Claude tokens.",
         "inputSchema": {
@@ -539,6 +619,9 @@ _FAST_APP_TOOLS = frozenset(
         "dual_ai_app_usage_reset",
         "dual_ai_app_codex_status",
         "dual_ai_app_antigravity_status",
+        "dual_ai_memory",
+        "dual_ai_app_memory_stats",
+        "dual_ai_app_memory_action",
     }
 )
 
@@ -982,7 +1065,7 @@ def handle_mcp_request(
                     }
                 )
 
-            if name in ("dual_ai_consult", "dual_ai_debate", "dual_ai_swarm") and _is_recursive_worker_call():
+            if name in ("dual_ai_consult", "dual_ai_debate", "dual_ai_swarm", "dual_ai_goal") and _is_recursive_worker_call():
                 msg_text = "检测到递归协作者调用（DUAL_AI_WORKER=1 / CALL_DEPTH>=1），已阻断以防止死循环。"
                 return ok(
                     {
@@ -1421,6 +1504,176 @@ def handle_mcp_request(
                         "content": [{"type": "text", "text": f"antigravity transcripts={alink.get('transcript_files_count', 0)}"}],
                         "structuredContent": {"ok": True, "antigravity_linkage": alink},
                         "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_goal":
+                from dual_ai.experience_store import list_goal_runs
+
+                act = str(args_copy.get("action") or "run").strip().lower()
+                if act == "list":
+                    res = redact_obj({"ok": True, "goals": list_goal_runs(limit=20)})
+                elif act == "cancel":
+                    gid = str(args_copy.get("goal_id") or "").strip()
+                    if not gid:
+                        raise ValueError("action=cancel 需要 goal_id")
+                    res = redact_obj(orch.goal_cancel(gid))
+                elif act == "status":
+                    gid = str(args_copy.get("goal_id") or "").strip()
+                    if not gid:
+                        raise ValueError("action=status 需要 goal_id")
+                    res = redact_obj(orch.goal_status(gid, cwd=args_copy.get("cwd") or None))
+                elif act == "verify":
+                    # P0 Security Boundary: models MUST NEVER directly trigger HOST_EXEC commands
+                    # or self-mint VERIFIED badges via model-visible MCP RPC.
+                    gid = str(args_copy.get("goal_id") or "").strip()
+                    cid = str(args_copy.get("criterion_id") or "C1").strip().upper()
+                    cmd = str(args_copy.get("command") or "").strip()
+                    res = redact_obj(
+                        {
+                            "ok": False,
+                            "status": "NEEDS_HOST_EXEC",
+                            "verify_state": "unverified",
+                            "goal_id": gid,
+                            "criterion_id": cid,
+                            "error": (
+                                "安全隔离：HOST_EXEC 实测验证仅允许由用户在可信宿主终端运行 "
+                                "dual-ai goal verify，禁止模型经由 MCP 直接执行验证命令或自授 VERIFIED 状态。"
+                            ),
+                            "suggested_cli": f'dual-ai goal verify {gid or "<goal_id>"} --criterion {cid} --cmd "{cmd or "<command>"}"',
+                        }
+                    )
+                elif act == "draft":
+                    if args_copy.get("confirm_high_risk"):
+                        raise SecurityError(
+                            "安全隔离：confirm_high_risk 仅允许由用户在本地 CLI 确认传入，禁止模型经 MCP 自行放行高风险目标。"
+                        )
+                    brief = str(args_copy.get("brief") or "").strip()
+                    if not brief:
+                        raise ValueError("action=draft 需要 brief")
+                    res = redact_obj(
+                        orch.goal_draft(
+                            brief,
+                            files=args_copy.get("files") or [],
+                            criteria=args_copy.get("criteria"),
+                            constraints=args_copy.get("constraints"),
+                            non_goals=args_copy.get("non_goals"),
+                            max_rounds=int(args_copy.get("max_rounds") or 2),
+                            max_tokens=int(args_copy.get("max_tokens") or 48000),
+                            solvers=int(args_copy.get("solvers") or 2),
+                            yes=bool(args_copy.get("yes", False)),
+                            confirm_high_risk=False,
+                            force_ask=bool(args_copy.get("force_ask", False)),
+                        )
+                    )
+                elif act == "run":
+                    if args_copy.get("confirm_high_risk"):
+                        raise SecurityError(
+                            "安全隔离：confirm_high_risk 仅允许由用户在本地 CLI 确认传入，禁止模型经 MCP 自行放行高风险目标。"
+                        )
+                    brief = str(args_copy.get("brief") or "").strip()
+                    if not brief:
+                        raise ValueError("action=run 需要 brief")
+                    res = redact_obj(
+                        orch.goal_run(
+                            brief,
+                            files=args_copy.get("files") or [],
+                            criteria=args_copy.get("criteria"),
+                            constraints=args_copy.get("constraints"),
+                            non_goals=args_copy.get("non_goals"),
+                            leader=eff_leader,
+                            current=eff_current,
+                            max_rounds=int(args_copy.get("max_rounds") or 2),
+                            max_tokens=int(args_copy.get("max_tokens") or 48000),
+                            solvers=int(args_copy.get("solvers") or 2),
+                            yes=bool(args_copy.get("yes", False)),
+                            confirm_high_risk=False,
+                            force_ask=bool(args_copy.get("force_ask", False)),
+                            dry_run=bool(args_copy.get("dry_run", False)),
+                            run_id=args_copy.get("run_id") or None,
+                            cwd=args_copy.get("cwd") or None,
+                        )
+                    )
+                else:
+                    raise ValueError(f"Unsupported dual_ai_goal action: {act}")
+                headline = str(res.get("headline") or f"goal {act}: {'ok' if res.get('ok') else 'error'}")
+                body_txt = headline + "\n" + json.dumps(res, ensure_ascii=False, indent=2)
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": body_txt}],
+                        "structuredContent": res,
+                        "isError": not bool(res.get("ok", True)),
+                    }
+                )
+
+            if name == "dual_ai_memory":
+                from dual_ai.experience_store import get_evolution_stats, list_lessons
+
+                act = str(args_copy.get("action") or "stats").strip().lower()
+                if act not in ("stats", "list"):
+                    raise SecurityError("安全隔离：模型可见工具 dual_ai_memory 仅允许只读查询（stats/list），禁止自主批准或清空经验。")
+                if act == "list":
+                    res = redact_obj(
+                        {
+                            "ok": True,
+                            "lessons": list_lessons(
+                                status=args_copy.get("status") or None,
+                                task_class=args_copy.get("task_class") or None,
+                                limit=30,
+                            ),
+                        }
+                    )
+                else:
+                    res = redact_obj({"ok": True, "evolution": get_evolution_stats()})
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+                        "structuredContent": res,
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_memory_stats":
+                from dual_ai.experience_store import get_evolution_stats
+
+                ev = redact_obj(get_evolution_stats())
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"goals={ev.get('total_goals', 0)} level={ev.get('highest_level', 'L1')}"}],
+                        "structuredContent": {"ok": True, "evolution": ev},
+                        "isError": False,
+                    }
+                )
+
+            if name == "dual_ai_app_memory_action":
+                from dual_ai.experience_store import (
+                    get_evolution_stats,
+                    promote_lesson,
+                    purge_experience_store,
+                    retire_lesson,
+                )
+
+                act = str(args_copy.get("action") or "").strip().lower()
+                lid = str(args_copy.get("lesson_id") or "").strip()
+                if act == "promote":
+                    if not lid:
+                        raise ValueError("promote 需要 lesson_id")
+                    res = promote_lesson(lid)
+                elif act == "retire":
+                    if not lid:
+                        raise ValueError("retire 需要 lesson_id")
+                    res = retire_lesson(lid, contradict=bool(args_copy.get("contradict", False)))
+                elif act == "purge":
+                    res = purge_experience_store()
+                else:
+                    raise ValueError(f"Unknown memory action: {act}")
+                ev = redact_obj(get_evolution_stats())
+                out = redact_obj({**res, "evolution": ev})
+                return ok(
+                    {
+                        "content": [{"type": "text", "text": f"memory {act}: {'ok' if out.get('ok') else 'error'}"}],
+                        "structuredContent": out,
+                        "isError": not bool(out.get("ok", True)),
                     }
                 )
 

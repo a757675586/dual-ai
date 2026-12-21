@@ -420,6 +420,12 @@ def _make_handler(broker: HudBroker, html_template: str):
                 self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "antigravity_linkage": get_antigravity_usage_status()}))
                 return
 
+            if path == "/api/memory/stats":
+                from dual_ai.experience_store import get_evolution_stats
+
+                self._send_json(HTTPStatus.OK, redact_obj({"ok": True, "evolution": get_evolution_stats()}))
+                return
+
             if path == "/events":
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -644,6 +650,31 @@ def _make_handler(broker: HudBroker, html_template: str):
                             }
                         ),
                     )
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
+                return
+
+            if path == "/api/memory/action":
+                try:
+                    from dual_ai.experience_store import (
+                        get_evolution_stats,
+                        promote_lesson,
+                        purge_experience_store,
+                        retire_lesson,
+                    )
+
+                    act = str(body.get("action") or "").strip().lower()
+                    lid = str(body.get("lesson_id") or "").strip()
+                    if act == "promote":
+                        res = promote_lesson(lid)
+                    elif act == "retire":
+                        res = retire_lesson(lid, contradict=bool(body.get("contradict", False)))
+                    elif act == "purge":
+                        res = purge_experience_store()
+                    else:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unknown memory action: {act}"})
+                        return
+                    self._send_json(HTTPStatus.OK, redact_obj({**res, "evolution": get_evolution_stats()}))
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
                 return

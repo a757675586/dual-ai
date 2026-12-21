@@ -333,7 +333,7 @@ def select_candidates(
 
     non_model_hosts = {"antigravity", "cli", "hud", "mcp"}
     leader_block = None if leader in non_model_hosts else leader
-    blocked = {b for b in (*excluded, current, leader_block) if b}
+    blocked = {b for b in (*(excluded or ()), current, leader_block) if b}
     # Determine current caller's model family so cross-family collaborators (e.g. Codex/Claude when Gemini leads)
     # are strictly preferred over same-family peers on independent review/architecture/debate/verify tasks.
     current_family = ""
@@ -438,24 +438,44 @@ def select_candidates(
             latency_bucket = 1 if (st.latency_ms is not None and st.latency_ms > 5000) else 0
             neg_ver = tuple(-x for x in (cap.version_key or (0,)))
 
+            # Verified-only posterior feedback (shadow mode logs delta without altering ranking;
+            # active mode applies bounded [-0.20, +0.20] nudge strictly AFTER hard billing/quota/family constraints!)
+            fb_mode = str((routing_config or {}).get("feedback_mode") or "shadow").strip().lower()
+            if fb_mode not in ("shadow", "active", "off"):
+                fb_mode = "shadow"
+            shadow_delta = 0.0
+            if fb_mode != "off":
+                try:
+                    from dual_ai.experience_store import compute_feedback_adjustment
+
+                    adj = compute_feedback_adjustment(model=model_id, task_class=mode, role="solver")
+                    shadow_delta = float(adj.get("delta") or 0.0)
+                except Exception:
+                    shadow_delta = 0.0
+            # In active mode, a strong verified posterior (+0.20) can nudge tie-breaking / preferred order within same tier,
+            # while NEVER violating paid_penalty, quota_bucket, or same_family_penalty!
+            active_rank_score = round(idx - (shadow_delta * 5.0), 4) if fb_mode == "active" else float(idx)
+
             canonical_alias = cap.alias if cap.alias in ROLE_META else alias
             meta = ROLE_META.get(canonical_alias, {"tag": ROUTES.get(mode, ROUTES["ask"])[2]})
             decisions.append(
                 (
-                    (paid_penalty, quota_bucket, same_family_penalty, idx, latency_bucket, cap.priority, st.priority, neg_ver),
+                    (paid_penalty, quota_bucket, same_family_penalty, active_rank_score, latency_bucket, cap.priority, st.priority, neg_ver),
                     RouteDecision(
                         alias=canonical_alias,
                         provider_id=provider_id,
                         model=model_id,
                         effort=effort,
                         tier=eff_tier,
-                        reason=eff_reason,
+                        reason=eff_reason + (f"+fb({shadow_delta:+.2f})" if fb_mode == "active" and shadow_delta != 0.0 else ""),
                         clamped=clamped,
                         family=cap.family,
                         role_tag=meta.get("tag", "COLLAB"),
                         display_name=cap.display_name or model_id,
                         complexity_score=assessment.score,
                         complexity_factors=list(assessment.factors),
+                        shadow_delta=shadow_delta,
+                        feedback_mode=fb_mode,
                     ),
                 )
             )
