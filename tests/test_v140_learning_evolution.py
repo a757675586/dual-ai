@@ -300,7 +300,12 @@ def test_v140_privilege_separation_and_honest_acceptance_metrics(monkeypatch, tm
     })
     assert ok_inbox["result"]["isError"] is False
 
-    # 3. CLI mutating preference actions blocked under DUAL_AI_HOST_EXEC=1
+    # 3. CLI read-only stats/inbox/prefs succeed; mutating preference actions blocked under DUAL_AI_HOST_EXEC=1
+    for ok_cmd in (["memory", "stats"], ["memory", "inbox"], ["memory", "prefs"]):
+        with pytest.raises(SystemExit) as ex_ok:
+            cli_main(ok_cmd)
+        assert ex_ok.value.code == 0
+
     monkeypatch.setenv("DUAL_AI_HOST_EXEC", "1")
     with pytest.raises(SystemExit) as ex:
         cli_main(["memory", "apply_pref", "pref_123"])

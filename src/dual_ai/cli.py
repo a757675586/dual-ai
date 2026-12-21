@@ -591,7 +591,8 @@ def _handle_goal(argv: list[str], *, default_leader: str = "cli") -> int:
 
 def _handle_memory(argv: list[str]) -> int:
     try:
-        from dual_ai.config import load_config, update_runtime_settings
+        from dual_ai.config import load_config
+        from dual_ai.gateway import apply_runtime_settings
         from dual_ai.experience_store import (
             apply_habit_candidate,
             compute_workspace_scope,
@@ -724,7 +725,7 @@ def _handle_memory(argv: list[str]) -> int:
             return 0 if res.get("ok") else 1
         if opts.action in ("pause", "resume"):
             new_paused = opts.action == "pause"
-            update_runtime_settings(routing={"learning_paused": new_paused})
+            apply_runtime_settings({"routing": {"learning_paused": new_paused}})
             _print_json({"ok": True, "learning_paused": new_paused, "evolution": redact_obj(get_evolution_stats())})
             return 0
         return 1
