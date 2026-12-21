@@ -41,7 +41,6 @@ jobs:
           path: dist/*
 
   build-desktop:
-    needs: verify-and-pack-python
     strategy:
       fail-fast: false
       matrix:
