@@ -5438,6 +5438,19 @@ export function mountDualAIGlassUI(bridge) {
     const recentGoals = Array.isArray(ev.recent_goals) ? ev.recent_goals : [];
     const cands = Array.isArray(ev.candidate_lessons) ? ev.candidate_lessons : [];
     const actives = Array.isArray(ev.active_lessons) ? ev.active_lessons : [];
+    const shadowPreviews = Array.isArray(ev.shadow_previews) ? ev.shadow_previews : [];
+    const nextStepHints = Array.isArray(ev.next_step_hints) ? ev.next_step_hints : [];
+    const formatScopeChip = (item) => {
+      const isGlobal = item && (item.scope_kind === "global" || item.scope_key === "global");
+      const labelZh = (item && item.scope_label) || (isGlobal ? "全局" : "当前项目");
+      const labelEn = (item && item.scope_label_en) || (isGlobal ? "Global" : "Workspace");
+      const isOther = !isGlobal && item && item.is_current_workspace === false;
+      return el("span", {
+        class: "habit-scope-badge" + (isOther ? " other" : ""),
+        title: item && item.scope_key ? String(item.scope_key) : "",
+        text: L(labelZh, labelEn),
+      });
+    };
     const hasData =
       safeNum(ev.total_goals) > 0 ||
       cands.length > 0 ||
@@ -5615,6 +5628,85 @@ export function mountDualAIGlassUI(bridge) {
       ])
     );
 
+    // Next-Step Evolution Guidance + Shadow Routing Preview (shows concrete delta before enabling active mode)
+    const readyShadow = shadowPreviews.filter((sp) => sp && sp.ready);
+    const verifyCmdSample = 'dual-ai memory verify-run --cmd "pytest -q"';
+    const previewChildren = [];
+    if (nextStepHints.length > 0) {
+      previewChildren.push(
+        el("div", {
+          class: "evo-guide-line",
+          text: String(nextStepHints[0]),
+        })
+      );
+    }
+    if (shadowPreviews.length > 0) {
+      previewChildren.push(
+        el(
+          "div",
+          { class: "evo-shadow-list" },
+          shadowPreviews.slice(0, 3).map((sp) => {
+            const sign = safeNum(sp.delta_pct) >= 0 ? "+" : "";
+            const impactText = sp.ready
+              ? L(
+                  `${safeNum(sp.verified_samples)}次实测 · 胜率 ${sp.win_rate_pct}% → ${fbMode === "active" ? "已生效" : "若启用"} ${sign}${sp.delta_pct}%`,
+                  `${safeNum(sp.verified_samples)} verified · ${sp.win_rate_pct}% → ${fbMode === "active" ? "active" : "if enabled"} ${sign}${sp.delta_pct}%`
+                )
+              : L(
+                  `实测 ${safeNum(sp.verified_samples)}/${safeNum(sp.min_verified_samples) || 5} · 再完成 ${safeNum(sp.remaining_samples)} 次解锁 ±20% 路由预览`,
+                  `Verified ${safeNum(sp.verified_samples)}/${safeNum(sp.min_verified_samples) || 5} · ${safeNum(sp.remaining_samples)} more to unlock ±20%`
+                );
+            return el("div", { class: "evo-shadow-item" }, [
+              el("div", { class: "evo-shadow-left" }, [
+                formatScopeChip(sp),
+                el("span", { class: "evo-shadow-name", text: ` ${sp.task_class} · ${sp.model}` }),
+              ]),
+              el("span", { class: "evo-shadow-delta tabular" + (sp.ready ? " ready" : ""), text: impactText }),
+            ]);
+          })
+        )
+      );
+      if (readyShadow.length > 0 && fbMode === "shadow") {
+        previewChildren.push(
+          el("div", { class: "evo-shadow-cta" }, [
+            el("button", {
+              class: "glass-btn primary",
+              type: "button",
+              disabled: busy,
+              text: L("预览满意 · 切换为实验启用", "Looks good · Switch to Active"),
+              onClick: () => saveRuntimePatch({ routing: { feedback_mode: "active" } }, { bannerKey: "memoryBanner" }),
+            }),
+          ])
+        );
+      }
+    } else {
+      previewChildren.push(
+        el("div", { class: "evo-verify-tip" }, [
+          el("span", {
+            class: "evo-verify-tip-text",
+            text: L(
+              "实测样本 0/5 · 日常协作跑完本机测试后可执行下方命令沉淀真实实测分并推进 L3：",
+              "Verified 0/5 · Run after everyday /dual-ai tasks to record real HOST_EXEC outcomes (L3):"
+            ),
+          }),
+          el("button", {
+            class: "glass-btn evo-copy-cmd",
+            type: "button",
+            text: L("复制验收命令", "Copy Verify Command"),
+            title: verifyCmdSample,
+            onClick: () =>
+              copyTextFeedback("evo-verify-cmd", verifyCmdSample, {
+                bannerKey: "memoryBanner",
+                okText: L(`已复制日常实测命令：${verifyCmdSample}`, `Copied verify command: ${verifyCmdSample}`),
+              }),
+          }),
+        ])
+      );
+    }
+    if (previewChildren.length > 0) {
+      container.appendChild(el("div", { class: "evo-shadow-box" }, previewChildren));
+    }
+
     // Compact collapsible details for in-progress habits, model outcomes & recent goals (zero clutter by default)
     const hasDetailsContent = habitProgress.length > 0 || legacySignals > 0 || moTop.length > 0 || recentGoals.length > 0;
     if (hasDetailsContent) {
@@ -5653,15 +5745,21 @@ export function mountDualAIGlassUI(bridge) {
               const sCnt = safeNum(item.distinct_sessions);
               const dMin = Math.max(1, safeNum(item.min_days) || minDays);
               const sMin = Math.max(1, safeNum(item.min_sessions) || minSessions);
+              const remD = Math.max(0, dMin - dCnt);
+              const remS = Math.max(0, sMin - sCnt);
+              const remHint =
+                remD === 0 && remS === 0
+                  ? L("已达标，待晋升", "Ready for inbox")
+                  : L(
+                      `还差 ${[remD > 0 ? `${remD}天` : "", remS > 0 ? `${remS}会话` : ""].filter(Boolean).join("+")}进收件箱`,
+                      `${[remD > 0 ? `${remD}d` : "", remS > 0 ? `${remS} sess` : ""].filter(Boolean).join("+")} left`
+                    );
               const pct = Math.max(8, Math.min(100, Math.round(Math.min(dCnt / dMin, sCnt / sMin) * 100)));
               const effText = item.preferred_effort ? `/${item.preferred_effort}` : "";
               return el("div", { class: "evo-lesson-row" }, [
                 el("div", { class: "evo-lesson-body" }, [
                   el("div", { class: "evo-lesson-text" }, [
-                    el("span", {
-                      class: "habit-scope-badge",
-                      text: item.scope_kind === "global" ? L("全局", "Global") : L("当前项目", "Workspace"),
-                    }),
+                    formatScopeChip(item),
                     el("span", { text: ` ${item.task_class} · ${item.chosen_model}${effText}` }),
                   ]),
                   el("div", { class: "evo-prog-row" }, [
@@ -5671,8 +5769,8 @@ export function mountDualAIGlassUI(bridge) {
                     el("span", {
                       class: "evo-lesson-meta tabular",
                       text: L(
-                        `${dCnt}/${dMin}天 · ${sCnt}/${sMin}会话 · ${safeNum(item.signal_count)}次`,
-                        `${dCnt}/${dMin}d · ${sCnt}/${sMin} sess · ${safeNum(item.signal_count)}x`
+                        `${dCnt}/${dMin}天 · ${sCnt}/${sMin}会话 · ${remHint}`,
+                        `${dCnt}/${dMin}d · ${sCnt}/${sMin} sess · ${remHint}`
                       ),
                     }),
                   ]),
@@ -5682,8 +5780,8 @@ export function mountDualAIGlassUI(bridge) {
                     class: "glass-btn",
                     type: "button",
                     disabled: busy,
-                    title: L("跳过 3 天等待，立即固定为当前项目已确认偏好", "Pin now as confirmed preference for this workspace"),
-                    text: L("固定到本项目", "Pin Workspace"),
+                    title: L("跳过 3 天等待，立即固定为该项目已确认偏好", "Pin now as confirmed preference for this workspace"),
+                    text: item.is_current_workspace === false ? L("固定到该项目", "Pin Project") : L("固定到本项目", "Pin Workspace"),
                     onClick: () => triggerMemoryAction("pin_pref", item.id, false),
                   }),
                 ]),
@@ -5728,7 +5826,10 @@ export function mountDualAIGlassUI(bridge) {
                   : L(`观察 ${moN}（不计分）`, `Obs ${moN} (unscored)`);
               return el("div", { class: "evo-lesson-row" }, [
                 el("div", { class: "evo-lesson-body" }, [
-                  el("div", { class: "evo-lesson-text", text: `${m.model} · ${m.task_class}` }),
+                  el("div", { class: "evo-lesson-text" }, [
+                    formatScopeChip(m),
+                    el("span", { text: ` ${m.model} · ${m.task_class}` }),
+                  ]),
                   el("div", {
                     class: `evo-lesson-meta tabular${mv === 0 ? " evo-obs-muted" : ""}`,
                     text: `${m.role} · ${scoreText}`,
@@ -5839,10 +5940,7 @@ export function mountDualAIGlassUI(bridge) {
             el("div", { class: "evo-lesson-row" }, [
               el("div", { class: "evo-lesson-body" }, [
                 el("div", { class: "evo-lesson-text" }, [
-                  el("span", {
-                    class: "habit-scope-badge",
-                    text: item.scope_kind === "global" ? L("全局", "Global") : L("当前项目", "Workspace"),
-                  }),
+                  formatScopeChip(item),
                   el("span", { text: ` ${item.title || `${item.task_class} → ${item.preferred_model}`}` }),
                 ]),
                 el("div", {

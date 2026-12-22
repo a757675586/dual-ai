@@ -109,6 +109,92 @@ def _get_or_create_scope_salt(home_dir: Path | None = None) -> str:
         return val
 
 
+_SCOPE_LABELS_LOCK = threading.Lock()
+_SCOPE_LABELS_CACHE: dict[str, dict[str, str]] = {}
+
+
+def _scope_labels_path(home_dir: Path | None = None) -> Path:
+    return (home_dir or get_dual_ai_home()) / "scope_labels.json"
+
+
+def _load_scope_labels(*, home_dir: Path | None = None) -> dict[str, str]:
+    p = _scope_labels_path(home_dir)
+    key = str(p.resolve())
+    with _SCOPE_LABELS_LOCK:
+        if p.is_file():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, dict):
+                    cleaned = {str(k): str(v)[:32] for k, v in raw.items() if str(k).startswith("ws:") and str(v).strip()}
+                    _SCOPE_LABELS_CACHE[key] = cleaned
+                    return dict(cleaned)
+            except Exception:
+                pass
+        return dict(_SCOPE_LABELS_CACHE.get(key) or {})
+
+
+def _register_scope_label(scope_key: str, label: str, *, home_dir: Path | None = None) -> None:
+    """Persist only the sanitized folder basename (never full path) for UI workspace distinction."""
+    if not _writes_allowed() or not scope_key.startswith("ws:"):
+        return
+    clean = redact_secrets(str(label or "").strip()).replace("\\", "/").rsplit("/", 1)[-1][:32].strip()
+    if not clean or "[REDACTED]" in clean or contains_secret(clean):
+        return
+    p = _scope_labels_path(home_dir)
+    cache_key = str(p.resolve())
+    with _SCOPE_LABELS_LOCK:
+        cur = dict(_SCOPE_LABELS_CACHE.get(cache_key) or {})
+        if not cur and p.is_file():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, dict):
+                    cur = {str(k): str(v)[:32] for k, v in raw.items() if str(k).startswith("ws:") and str(v).strip()}
+            except Exception:
+                cur = {}
+        if cur.get(scope_key) == clean:
+            return
+        cur[scope_key] = clean
+        # Bound map size to 64 entries
+        if len(cur) > 64:
+            for old_k in list(cur.keys())[:-64]:
+                cur.pop(old_k, None)
+        _SCOPE_LABELS_CACHE[cache_key] = cur
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(p)
+        except Exception:
+            pass
+
+
+def format_scope_label(
+    scope_key: str,
+    *,
+    current_scope_key: str = "",
+    home_dir: Path | None = None,
+    labels: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    sk = str(scope_key or "global").strip() or "global"
+    if sk == "global":
+        return {"scope_label": "全局", "scope_label_en": "Global", "is_current_workspace": False}
+    lmap = labels if labels is not None else _load_scope_labels(home_dir=home_dir)
+    name = str(lmap.get(sk) or "").strip()
+    short_id = sk[3:7] if sk.startswith("ws:") and len(sk) >= 7 else sk[:6]
+    is_cur = bool(current_scope_key and sk == current_scope_key)
+    if is_cur:
+        return {
+            "scope_label": f"当前 · {name}" if name else f"当前项目 #{short_id}",
+            "scope_label_en": f"Current · {name}" if name else f"Current #{short_id}",
+            "is_current_workspace": True,
+        }
+    return {
+        "scope_label": f"项目 · {name}" if name else f"其他项目 #{short_id}",
+        "scope_label_en": f"Project · {name}" if name else f"Other #{short_id}",
+        "is_current_workspace": False,
+    }
+
+
 def compute_workspace_scope(cwd: str | Path | None = None, *, home_dir: Path | None = None) -> str:
     """Compute privacy-preserving salted workspace scope key ('ws:<16hex>') or 'global'."""
     if not cwd:
@@ -119,9 +205,12 @@ def compute_workspace_scope(cwd: str | Path | None = None, *, home_dir: Path | N
     if raw_str == "global" or (raw_str.startswith("ws:") and len(raw_str) == 19):
         return raw_str
     try:
-        norm = str(Path(raw_str).resolve()).replace("\\", "/")
+        resolved = Path(raw_str).resolve()
+        norm = str(resolved).replace("\\", "/")
+        basename = resolved.name
     except OSError:
         norm = raw_str.replace("\\", "/")
+        basename = norm.rstrip("/").rsplit("/", 1)[-1]
     if os.name == "nt":
         norm = norm.lower()
     norm = norm.rstrip("/")
@@ -131,7 +220,10 @@ def compute_workspace_scope(cwd: str | Path | None = None, *, home_dir: Path | N
     if not salt:
         return "global"
     digest = hashlib.sha256(f"{salt}|{norm}".encode("utf-8")).hexdigest()[:16]
-    return f"ws:{digest}"
+    sk = f"ws:{digest}"
+    if basename:
+        _register_scope_label(sk, basename, home_dir=home_dir)
+    return sk
 
 
 def normalize_scope_key(scope_key: str | None) -> str:
@@ -2424,6 +2516,191 @@ def record_routing_telemetry(
         return False
 
 
+def record_everyday_verified_outcome(
+    *,
+    model: str,
+    task_class: str,
+    passed: bool,
+    family: str = "",
+    role: str = "solver",
+    scope_key: str = "",
+    run_id: str = "",
+    verify_cmd: str = "",
+    exit_code: int = 0,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Record a genuine local HOST_EXEC verified outcome from everyday /dual-ai usage (idempotent on run_id)."""
+    if not _writes_allowed():
+        return {"ok": False, "error": "安全隔离：当前受限上下文禁止写入实测结果。"}
+    mdl = str(model or "").strip()[:120]
+    if not mdl:
+        return {"ok": False, "error": "缺少模型名称（model）。"}
+    tc = str(task_class or "auto").strip().lower()[:32] or "auto"
+    rl = str(role or "solver").strip().lower()[:24]
+    if rl not in ("solver", "reviewer"):
+        rl = "solver"
+    fam = str(family or "").strip().lower()[:32]
+    if not fam:
+        low_m = mdl.lower()
+        if any(k in low_m for k in ("gpt", "codex", "o1", "o3", "o4")):
+            fam = "codex"
+        elif any(k in low_m for k in ("claude", "opus", "sonnet", "haiku")):
+            fam = "claude"
+        elif any(k in low_m for k in ("gemini", "neon", "carbon", "hydrogen")):
+            fam = "gemini"
+        else:
+            fam = "custom"
+    sk = normalize_scope_key(scope_key) if scope_key else compute_workspace_scope(os.getcwd())
+    rid = str(run_id or "").strip()[:80]
+    path = db_path or get_experience_db_path()
+
+    if rid:
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = _connect(path, read_only=True)
+            exists = conn.execute(
+                "SELECT 1 FROM routing_telemetry WHERE run_id = ? AND entry = 'verify' LIMIT 1",
+                (rid,),
+            ).fetchone()
+            if exists:
+                return {
+                    "ok": True,
+                    "already_recorded": True,
+                    "run_id": rid,
+                    "model": mdl,
+                    "task_class": tc,
+                    "scope_key": sk,
+                    "passed": bool(passed),
+                }
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    ok_out = record_model_outcome(
+        model=mdl,
+        family=fam,
+        task_class=tc,
+        role=rl,
+        verified_success=bool(passed),
+        scope_key=sk,
+        db_path=path,
+    )
+    record_routing_telemetry(
+        scope_key=sk,
+        task_class=tc,
+        chosen_model=mdl,
+        decision_tier="verified",
+        was_override=False,
+        aborted=False,
+        verified_pass=bool(passed),
+        entry="verify",
+        run_id=rid,
+        db_path=path,
+    )
+    return {
+        "ok": bool(ok_out),
+        "already_recorded": False,
+        "run_id": rid,
+        "model": mdl,
+        "family": fam,
+        "task_class": tc,
+        "role": rl,
+        "scope_key": sk,
+        "passed": bool(passed),
+        "exit_code": int(exit_code),
+        "verify_cmd": redact_secrets(str(verify_cmd or ""))[:160],
+    }
+
+
+def list_shadow_routing_previews(
+    *,
+    scope_key: str | None = None,
+    current_scope_key: str = "",
+    min_verified_samples: int = 5,
+    limit: int = 5,
+    db_path: Path | None = None,
+    home_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Compute human-readable shadow routing previews for every model with HOST_EXEC verified samples."""
+    path = db_path or get_experience_db_path()
+    eff_scope = normalize_scope_key(scope_key) if scope_key else None
+    labels = _load_scope_labels(home_dir=home_dir)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect(path, read_only=True)
+        if eff_scope:
+            rows = conn.execute(
+                """
+                SELECT scope_key, model, family, task_class, role, alpha, beta, verified_samples
+                FROM model_outcomes
+                WHERE verified_samples > 0 AND scope_key IN (?, 'global')
+                ORDER BY verified_samples DESC, updated_ts DESC
+                LIMIT 30
+                """,
+                (eff_scope,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT scope_key, model, family, task_class, role, alpha, beta, verified_samples
+                FROM model_outcomes
+                WHERE verified_samples > 0
+                ORDER BY verified_samples DESC, updated_ts DESC
+                LIMIT 30
+                """
+            ).fetchall()
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        sk, mdl, fam, tc, rl = str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4])
+        alpha, beta, v_n = float(r[5]), float(r[6]), int(r[7] or 0)
+        adj = compute_feedback_adjustment(
+            model=mdl,
+            task_class=tc,
+            role=rl,
+            scope_key=sk,
+            min_verified_samples=min_verified_samples,
+            db_path=path,
+        )
+        delta = float(adj.get("delta") or 0.0)
+        ready = v_n >= min_verified_samples
+        sl = format_scope_label(sk, current_scope_key=current_scope_key, labels=labels)
+        items.append(
+            {
+                "scope_key": sk,
+                **sl,
+                "model": mdl,
+                "family": fam,
+                "task_class": tc,
+                "role": rl,
+                "verified_samples": v_n,
+                "min_verified_samples": min_verified_samples,
+                "remaining_samples": max(0, min_verified_samples - v_n),
+                "ready": ready,
+                "win_rate_pct": round((alpha / max(1.0, alpha + beta)) * 100.0, 1),
+                "delta": round(delta, 4),
+                "delta_pct": round(delta * 100.0, 1),
+            }
+        )
+    items.sort(key=lambda x: (1 if x["ready"] else 0, abs(x["delta"]), x["verified_samples"]), reverse=True)
+    return items[: max(1, int(limit))]
+
+
 def purge_experience_store(*, db_path: Path | None = None) -> dict[str, Any]:
     """Trusted user-only action: clear all tables cleanly inside a transaction."""
     if not _writes_allowed():
@@ -2603,8 +2880,88 @@ def get_evolution_stats(*, scope_key: str | None = None, db_path: Path | None = 
         lvl_row = conn.execute(
             "SELECT capability_level FROM goal_runs ORDER BY CASE capability_level WHEN 'L4' THEN 4 WHEN 'L3' THEN 3 WHEN 'L2' THEN 2 ELSE 1 END DESC LIMIT 1"
         ).fetchone()
-        highest_lvl = str(lvl_row[0]) if lvl_row else ("L4" if les_counts["active"] > 0 and ver_g > 0 else ("L3" if ver_g > 0 else ("L2" if total_g > 0 else "L1")))
+        mo_ver_total = int(mo_row[1] or 0) if mo_row else 0
+        has_verified_evidence = ver_g > 0 or mo_ver_total > 0
+        rank_map = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
+        inferred_lvl = (
+            "L4"
+            if (les_counts["active"] > 0 and has_verified_evidence)
+            else ("L3" if has_verified_evidence else ("L2" if total_g > 0 else "L1"))
+        )
+        goal_lvl = str(lvl_row[0]) if lvl_row else "L1"
+        highest_lvl = goal_lvl if rank_map.get(goal_lvl, 1) >= rank_map.get(inferred_lvl, 1) else inferred_lvl
+
+        cur_ws_scope = compute_workspace_scope(os.getcwd(), home_dir=path.parent if db_path is not None else None)
+        labels = _load_scope_labels(home_dir=path.parent if db_path is not None else None)
+        cur_ws_meta = format_scope_label(cur_ws_scope, current_scope_key=cur_ws_scope, labels=labels)
+
         prog = list_habit_progress(scope_key=eff_scope, limit=5, db_path=path)
+        for p_item in prog["items"]:
+            p_item.update(format_scope_label(str(p_item.get("scope_key") or "global"), current_scope_key=cur_ws_scope, labels=labels))
+        inbox_items = list_habit_inbox(scope_key=eff_scope, db_path=path)
+        for ib in inbox_items:
+            ib.update(format_scope_label(str(ib.get("scope_key") or "global"), current_scope_key=cur_ws_scope, labels=labels))
+        pref_items = list_active_preferences(scope_key=eff_scope, db_path=path)
+        for pf in pref_items:
+            pf.update(format_scope_label(str(pf.get("scope_key") or "global"), current_scope_key=cur_ws_scope, labels=labels))
+        shadow_previews = list_shadow_routing_previews(
+            scope_key=eff_scope,
+            current_scope_key=cur_ws_scope,
+            limit=5,
+            db_path=path,
+            home_dir=path.parent if db_path is not None else None,
+        )
+
+        top_models_out = []
+        for r in mo_top:
+            sl = format_scope_label(str(r[9]), current_scope_key=cur_ws_scope, labels=labels)
+            top_models_out.append(
+                {
+                    "model": str(r[0]),
+                    "family": str(r[1]),
+                    "task_class": str(r[2]),
+                    "role": str(r[3]),
+                    "win_rate_pct": round((float(r[4]) / max(1.0, float(r[4]) + float(r[5]))) * 100.0, 1)
+                    if int(r[6]) > 0
+                    else None,
+                    "verified_samples": int(r[6]),
+                    "observation_samples": int(r[7]),
+                    "timeouts": int(r[8]),
+                    "scope_key": str(r[9]),
+                    **sl,
+                }
+            )
+
+        next_hints: list[str] = []
+        if inbox_items:
+            next_hints.append(f"习惯收件箱有 {len(inbox_items)} 条已达标建议等待你一键确认生效。")
+        elif prog["items"]:
+            first_p = prog["items"][0]
+            rem_d = max(0, int(first_p["min_days"]) - int(first_p["distinct_days"]))
+            rem_s = max(0, int(first_p["min_sessions"]) - int(first_p["distinct_sessions"]))
+            parts = []
+            if rem_d > 0:
+                parts.append(f"{rem_d} 天")
+            if rem_s > 0:
+                parts.append(f"{rem_s} 次会话")
+            need_txt = "、".join(parts) if parts else "即将"
+            next_hints.append(
+                f"习惯「{first_p['task_class']} · {first_p['chosen_model']}」还差 {need_txt} 自动进收件箱（也可直接点「固定到本项目」立即生效）。"
+            )
+        ready_prev = [sp for sp in shadow_previews if sp.get("ready")]
+        if ready_prev:
+            sp0 = ready_prev[0]
+            sign = "+" if sp0["delta_pct"] >= 0 else ""
+            next_hints.append(
+                f"影子预览已就绪：{sp0['task_class']} · {sp0['model']}（{sp0['verified_samples']} 次实测）切换「实验启用」后权重 {sign}{sp0['delta_pct']}%。"
+            )
+        elif shadow_previews:
+            sp0 = shadow_previews[0]
+            next_hints.append(
+                f"实测进度：{sp0['task_class']} · {sp0['model']} 已有 {sp0['verified_samples']}/5 次本机实测，还差 {sp0['remaining_samples']} 次解锁 ±20% 自动能力加权。"
+            )
+        else:
+            next_hints.append("日常任务完成后运行 `dual-ai memory verify-run --cmd \"pytest -q\"` 即可沉淀真实 HOST_EXEC 实测样本并推进至 L3。")
 
         return {
             "total_goals": total_g,
@@ -2616,27 +2973,16 @@ def get_evolution_stats(*, scope_key: str | None = None, db_path: Path | None = 
             "avg_exec_criteria_ratio_pct": avg_exec,
             "highest_level": highest_lvl,
             "scope_key": eff_scope or "global",
+            "current_workspace_scope": cur_ws_scope,
+            "current_workspace_label": cur_ws_meta["scope_label"],
             "model_outcomes": {
                 "total_models": int(mo_row[0] or 0) if mo_row else 0,
-                "verified_samples": int(mo_row[1] or 0) if mo_row else 0,
+                "verified_samples": mo_ver_total,
                 "observation_samples": int(mo_row[2] or 0) if mo_row else 0,
-                "top": [
-                    {
-                        "model": str(r[0]),
-                        "family": str(r[1]),
-                        "task_class": str(r[2]),
-                        "role": str(r[3]),
-                        "win_rate_pct": round((float(r[4]) / max(1.0, float(r[4]) + float(r[5]))) * 100.0, 1)
-                        if int(r[6]) > 0
-                        else None,
-                        "verified_samples": int(r[6]),
-                        "observation_samples": int(r[7]),
-                        "timeouts": int(r[8]),
-                        "scope_key": str(r[9]),
-                    }
-                    for r in mo_top
-                ],
+                "top": top_models_out,
             },
+            "shadow_previews": shadow_previews,
+            "next_step_hints": next_hints,
             "lessons": les_counts,
             "metrics": {
                 "total_routed": rt_total,
@@ -2659,8 +3005,8 @@ def get_evolution_stats(*, scope_key: str | None = None, db_path: Path | None = 
             "legacy_signals_total": int(prog["legacy_signals_total"]),
             "habit_progress_total": int(prog["habit_progress_total"]),
             "habit_progress": prog["items"],
-            "habit_inbox": list_habit_inbox(scope_key=eff_scope, db_path=path),
-            "active_preferences": list_active_preferences(scope_key=eff_scope, db_path=path),
+            "habit_inbox": inbox_items,
+            "active_preferences": pref_items,
             "recent_goals": list_goal_runs(limit=10, db_path=path),
             "candidate_lessons": list_lessons(status="candidate", limit=20, db_path=path),
             "active_lessons": list_lessons(status="active", limit=20, db_path=path),

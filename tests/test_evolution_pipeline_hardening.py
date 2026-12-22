@@ -547,3 +547,83 @@ def test_p1_codex_audit_fixes_verify_attribution_idempotency_cross_ws_and_zero_t
     assert adj_to["verified_samples"] == 0  # Timed-out solver NEVER rewarded!
 
 
+def test_evolution_ux_workspace_labels_everyday_verify_run_and_shadow_previews(monkeypatch, tmp_path: Path):
+    """Covers the 3 evolution UX improvements:
+    1. Distinct workspace labels (never two identical '当前项目' rows for different workspaces);
+    2. Everyday HOST_EXEC verify-run outcome recording (idempotent, blocked in worker/HOST_EXEC, advances ladder to L3);
+    3. Shadow routing previews showing exact ±20% impact once verified_samples >= 5.
+    """
+    from dual_ai.experience_store import (
+        list_shadow_routing_previews,
+        record_everyday_verified_outcome,
+    )
+
+    monkeypatch.setenv("DUAL_AI_HOME", str(tmp_path / "dual_home"))
+    db = tmp_path / "dual_home" / "experience.sqlite3"
+    ws_alpha = tmp_path / "project-alpha"
+    ws_beta = tmp_path / "project-beta"
+    ws_alpha.mkdir()
+    ws_beta.mkdir()
+    sk_a = compute_workspace_scope(ws_alpha)
+    sk_b = compute_workspace_scope(ws_beta)
+
+    # Record habit signals in two different workspaces
+    monkeypatch.chdir(ws_alpha)
+    assert record_habit_signal(scope_key=sk_a, task_class="review", signal_type="manual_override", chosen_model="codex", session_key="s1", db_path=db)["ok"]
+    assert record_habit_signal(scope_key=sk_b, task_class="review", signal_type="manual_override", chosen_model="codex", session_key="s2", db_path=db)["ok"]
+
+    st_before = get_evolution_stats(db_path=db)
+    labels_by_scope = {item["scope_key"]: item for item in st_before["habit_progress"]}
+    assert labels_by_scope[sk_a]["is_current_workspace"] is True
+    assert "project-alpha" in labels_by_scope[sk_a]["scope_label"]
+    assert labels_by_scope[sk_b]["is_current_workspace"] is False
+    assert "project-beta" in labels_by_scope[sk_b]["scope_label"]
+    assert labels_by_scope[sk_a]["scope_label"] != labels_by_scope[sk_b]["scope_label"]
+
+    # Worker / HOST_EXEC privilege guard blocks everyday verified writes
+    monkeypatch.setenv("DUAL_AI_HOST_EXEC", "1")
+    blocked = record_everyday_verified_outcome(model="gpt-6.3-astra", task_class="review", passed=True, scope_key=sk_a, run_id="r_block", db_path=db)
+    assert blocked["ok"] is False
+    monkeypatch.delenv("DUAL_AI_HOST_EXEC", raising=False)
+
+    # Record 5 genuine everyday verified passes (plus 1 duplicate run_id -> must stay idempotent at 5!)
+    for idx in range(5):
+        r = record_everyday_verified_outcome(
+            model="gpt-6.3-astra",
+            task_class="review",
+            passed=True,
+            role="solver",
+            scope_key=sk_a,
+            run_id=f"everyday_run_{idx}",
+            verify_cmd="pytest -q",
+            exit_code=0,
+            db_path=db,
+        )
+        assert r["ok"] is True and r["already_recorded"] is False
+
+    dup = record_everyday_verified_outcome(
+        model="gpt-6.3-astra",
+        task_class="review",
+        passed=True,
+        role="solver",
+        scope_key=sk_a,
+        run_id="everyday_run_0",
+        db_path=db,
+    )
+    assert dup["ok"] is True and dup["already_recorded"] is True
+
+    # Ladder advances to L3 on verified evidence and shadow preview exposes positive delta_pct!
+    st_after = get_evolution_stats(db_path=db)
+    assert st_after["highest_level"] == "L3"
+    assert st_after["model_outcomes"]["verified_samples"] == 5
+    previews = list_shadow_routing_previews(current_scope_key=sk_a, db_path=db)
+    assert len(previews) >= 1
+    sp = previews[0]
+    assert sp["model"] == "gpt-6.3-astra"
+    assert sp["verified_samples"] == 5
+    assert sp["ready"] is True
+    assert sp["delta_pct"] > 0
+    assert any("影子预览已就绪" in h for h in st_after["next_step_hints"])
+
+
+

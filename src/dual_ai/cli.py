@@ -642,6 +642,7 @@ def _handle_memory(argv: list[str]) -> int:
             pin_habit_progress,
             promote_lesson,
             purge_experience_store,
+            record_everyday_verified_outcome,
             record_habit_signal,
             retire_lesson,
         )
@@ -670,6 +671,7 @@ def _handle_memory(argv: list[str]) -> int:
                 "forget_pref",
                 "record_override",
                 "record_ignore",
+                "verify-run",
                 "pause",
                 "resume",
             ),
@@ -678,10 +680,14 @@ def _handle_memory(argv: list[str]) -> int:
         parser.add_argument("--status", default="", choices=("", "candidate", "active", "retired"))
         parser.add_argument("--contradict", action="store_true", help="停用时同时记录反证计数")
         parser.add_argument("--global", dest="to_global", action="store_true", help="显式提升至全局偏好")
-        parser.add_argument("--task-class", default="auto", help="任务类型（record_override/record_ignore）")
-        parser.add_argument("--model", default="", help="目标模型/别名（record_override/record_ignore）")
+        parser.add_argument("--task-class", default="auto", help="任务类型（record_override/record_ignore/verify-run）")
+        parser.add_argument("--model", default="", help="目标模型/别名（record_override/record_ignore/verify-run）")
         parser.add_argument("--effort", default="", help="思考强度（record_override）")
         parser.add_argument("--scope", default="", help="作用域键（ws:... 或 global）")
+        parser.add_argument("--cmd", default="", help="本机实测验收命令（verify-run，如 pytest -q）")
+        parser.add_argument("--run-id", default="", help="关联的日常运行 ID（verify-run，留空自动匹配最近协作）")
+        parser.add_argument("--role", default="solver", choices=("solver", "reviewer"), help="归因角色（verify-run）")
+        parser.add_argument("--timeout", type=int, default=120, help="本机验收命令超时时间（秒）")
         opts = parser.parse_args(argv)
 
         if opts.action == "stats":
@@ -770,6 +776,76 @@ def _handle_memory(argv: list[str]) -> int:
                 paused=paused,
             )
             _print_json(redact_obj({**res, "evolution": get_evolution_stats()}))
+            return 0 if res.get("ok") else 1
+        if opts.action == "verify-run":
+            cmd_str = str(opts.cmd or "").strip()
+            if not cmd_str:
+                _print_json({"ok": False, "error": "请通过 --cmd 提供本机验收命令（例如 --cmd \"pytest -q\"）。"})
+                return 2
+            mdl = str(opts.model or "").strip()
+            tc = str(opts.task_class or "auto").strip()
+            rid = str(opts.run_id or "").strip()
+            # Auto-fill from the latest completed /dual-ai run if model or run_id was omitted
+            if not mdl or not rid:
+                try:
+                    from dual_ai.events import list_run_history, load_run_events
+
+                    for h in list_run_history(limit=8):
+                        if str(h.get("source") or "") != "dual":
+                            continue
+                        cand_rid = str(h.get("run_id") or "")
+                        if not rid and cand_rid:
+                            rid = cand_rid
+                        if not mdl and cand_rid:
+                            for ev in reversed(load_run_events(cand_rid)):
+                                m_ev = str(ev.get("model") or "").strip()
+                                if m_ev:
+                                    mdl = m_ev
+                                    break
+                        if tc == "auto" and h.get("mode"):
+                            tc = str(h.get("mode") or "auto")
+                        if mdl and rid:
+                            break
+                except Exception:
+                    pass
+            if not mdl:
+                _print_json({"ok": False, "error": "未能自动识别最近协作模型，请通过 --model 显式指定模型名。"})
+                return 2
+            import subprocess as _sp
+
+            host_env = dict(os.environ)
+            host_env["DUAL_AI_HOST_EXEC"] = "1"
+            try:
+                proc = _sp.run(
+                    cmd_str,
+                    shell=True,
+                    cwd=os.getcwd(),
+                    env=host_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=max(5, int(opts.timeout or 120)),
+                )
+                rc = int(proc.returncode)
+                passed = rc == 0
+                tail_out = redact_secrets(((proc.stdout or "") + "\n" + (proc.stderr or "")).strip())[-300:]
+            except _sp.TimeoutExpired:
+                rc = 124
+                passed = False
+                tail_out = "验收命令执行超时。"
+            sk = opts.scope.strip() or compute_workspace_scope(os.getcwd())
+            res = record_everyday_verified_outcome(
+                model=mdl,
+                task_class=tc,
+                passed=passed,
+                role=opts.role,
+                scope_key=sk,
+                run_id=rid,
+                verify_cmd=cmd_str,
+                exit_code=rc,
+            )
+            _print_json(redact_obj({**res, "output_tail": tail_out, "evolution": get_evolution_stats()}))
             return 0 if res.get("ok") else 1
         if opts.action in ("pause", "resume"):
             new_paused = opts.action == "pause"
