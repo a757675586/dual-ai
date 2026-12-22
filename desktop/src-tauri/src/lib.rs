@@ -45,6 +45,7 @@ struct AppState {
     autostart_enabled: AtomicBool,
     autostart_menu: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
     verified_installer: Mutex<Option<VerifiedInstaller>>,
+    installer_launching: AtomicBool,
 }
 
 #[cfg(target_os = "windows")]
@@ -61,46 +62,81 @@ struct WinSystemTime {
 }
 
 #[cfg(target_os = "windows")]
+#[repr(C)]
+struct ShellExecuteInfoW {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: isize,
+    lp_verb: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show: i32,
+    h_inst_app: isize,
+    lp_id_list: *mut std::ffi::c_void,
+    lp_class: *const u16,
+    hkey_class: isize,
+    dw_hot_key: u32,
+    h_icon_or_monitor: isize,
+    h_process: isize,
+}
+
+#[cfg(target_os = "windows")]
 #[link(name = "shell32")]
 extern "system" {
-    fn ShellExecuteW(
-        hwnd: isize,
-        lp_operation: *const u16,
-        lp_file: *const u16,
-        lp_parameters: *const u16,
-        lp_directory: *const u16,
-        n_show_cmd: i32,
-    ) -> isize;
+    fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn to_wide_null_os(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(target_os = "windows")]
 fn to_wide_null(s: &str) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    to_wide_null_os(std::ffi::OsStr::new(s))
 }
 
 #[cfg(target_os = "windows")]
 fn windows_shell_execute(file: &Path, params: Option<&str>) -> Result<(), String> {
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
     let op_w = to_wide_null("open");
-    let file_w = to_wide_null(&file.to_string_lossy());
+    let file_w = to_wide_null_os(file.as_os_str());
     let params_w = params.map(to_wide_null);
-    let dir_w = file.parent().map(|p| to_wide_null(&p.to_string_lossy()));
-    let ret = unsafe {
-        ShellExecuteW(
-            0,
-            op_w.as_ptr(),
-            file_w.as_ptr(),
-            params_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-            dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-            1, // SW_SHOWNORMAL
-        )
+    let dir_w = file.parent().map(|p| to_wide_null_os(p.as_os_str()));
+    let mut sei = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+        hwnd: 0,
+        lp_verb: op_w.as_ptr(),
+        lp_file: file_w.as_ptr(),
+        lp_parameters: params_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+        lp_directory: dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+        n_show: 1, // SW_SHOWNORMAL
+        h_inst_app: 0,
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: 0,
+        dw_hot_key: 0,
+        h_icon_or_monitor: 0,
+        h_process: 0,
     };
-    if ret > 32 {
-        Ok(())
-    } else if ret == 5 || ret == 1223 {
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok != 0 {
+        if sei.h_process != 0 {
+            unsafe {
+                CloseHandle(sei.h_process);
+            }
+        }
+        return Ok(());
+    }
+    let err_code = unsafe { GetLastError() };
+    if err_code == 1223 || err_code == 5 {
         Err("安装程序启动已被取消或拒绝提权，当前应用保持运行。".into())
     } else {
-        Err(format!("通过系统 ShellExecuteW 启动安装程序失败（错误码 {ret}）。"))
+        Err(format!("通过系统 ShellExecuteExW 启动安装程序失败（Win32 错误码 {err_code}）。"))
     }
 }
 
@@ -138,9 +174,12 @@ fn private_updates_dir() -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
 extern "system" {
     fn GetLocalTime(lp_system_time: *mut WinSystemTime);
     fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    fn GetLastError() -> u32;
+    fn CloseHandle(h_object: isize) -> i32;
 }
 
 #[cfg(target_os = "windows")]
@@ -181,10 +220,23 @@ fn local_today_ymd() -> String {
 
 #[cfg(not(target_os = "windows"))]
 fn local_today_ymd() -> String {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(30) && !cached.is_empty() {
+                return cached.clone();
+            }
+        }
+    }
     if let Ok(out) = Command::new("date").arg("+%Y-%m-%d").output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if s.len() == 10 {
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = Some((Instant::now(), s.clone()));
+                }
                 return s;
             }
         }
@@ -1277,11 +1329,16 @@ async fn save_runtime_settings(args: Value) -> Result<Value, String> {
 
 #[tauri::command]
 async fn gateway_action(action: String) -> Result<Value, String> {
-    let cli_act = match action.as_str() {
-        "generate_token" => "generate-token",
-        "get_token" => "get-token",
-        "install_hooks" => "install-hooks",
-        other => other,
+    let cli_act = match action.trim() {
+        "status" => "status",
+        "start" => "start",
+        "ensure" => "ensure",
+        "stop" => "stop",
+        "restart" => "restart",
+        "generate_token" | "generate-token" => "generate-token",
+        "get_token" | "get-token" => "get-token",
+        "install_hooks" | "install-hooks" => "install-hooks",
+        other => return Err(format!("不支持的网关操作：{other}")),
     }
     .to_string();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1318,24 +1375,55 @@ async fn check_for_update(force: Option<bool>) -> Result<Value, String> {
 #[tauri::command]
 async fn run_upgrade(app: AppHandle, target: String) -> Result<Value, String> {
     let tgt = target.trim().to_ascii_lowercase();
+    if !matches!(tgt.as_str(), "engine" | "apply" | "desktop" | "sync_local" | "all") {
+        return Err(format!("不支持的升级目标：{target}"));
+    }
     let desk_ver = env!("CARGO_PKG_VERSION").to_string();
     let flavor = detect_desktop_flavor().to_string();
     let updates_dir = private_updates_dir();
+
+    // Immediately invalidate any stale VerifiedInstaller BEFORE starting a new desktop download
+    // so an error/abort can NEVER leave an older installer armed for launch!
+    if tgt == "desktop" {
+        let state = app.state::<Arc<AppState>>();
+        if let Ok(mut guard) = state.verified_installer.lock() {
+            *guard = None;
+        };
+    }
+
+    let tgt_for_cli = tgt.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         let mut args: Vec<String> = vec!["upgrade".into()];
-        if tgt == "desktop" {
-            let _ = fs::create_dir_all(&updates_dir);
-            args.push("--download-desktop".into());
-            args.push("--desktop-version".into());
-            args.push(desk_ver);
-            args.push("--desktop-flavor".into());
-            args.push(flavor);
-            args.push("--download-dir".into());
-            args.push(updates_dir.to_string_lossy().to_string());
-        } else if tgt == "sync_local" {
-            args.push("--sync-local".into());
-        } else {
-            args.push("--apply".into());
+        match tgt_for_cli.as_str() {
+            "desktop" => {
+                fs::create_dir_all(&updates_dir)
+                    .map_err(|e| format!("无法创建私有更新目录：{}", e))?;
+                args.push("--download-desktop".into());
+                args.push("--desktop-version".into());
+                args.push(desk_ver);
+                args.push("--desktop-flavor".into());
+                args.push(flavor);
+                args.push("--download-dir".into());
+                args.push(updates_dir.to_string_lossy().to_string());
+            }
+            "sync_local" => {
+                args.push("--sync-local".into());
+            }
+            "all" => {
+                fs::create_dir_all(&updates_dir)
+                    .map_err(|e| format!("无法创建私有更新目录：{}", e))?;
+                args.push("--all".into());
+                args.push("--desktop-version".into());
+                args.push(desk_ver);
+                args.push("--desktop-flavor".into());
+                args.push(flavor);
+                args.push("--download-dir".into());
+                args.push(updates_dir.to_string_lossy().to_string());
+            }
+            "engine" | "apply" => {
+                args.push("--apply".into());
+            }
+            _ => return Err("不支持的升级目标".into()),
         }
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         run_dual_ai_cli_json(&refs, None, false)
@@ -1345,7 +1433,7 @@ async fn run_upgrade(app: AppHandle, target: String) -> Result<Value, String> {
 
     // Trust-boundary invariant (Codex + Opus P0): Rust independently verifies and records the downloaded
     // installer inside private_updates_dir(); frontend JS can NEVER choose an arbitrary path or SHA-256!
-    if target.trim().eq_ignore_ascii_case("desktop") {
+    if tgt == "desktop" {
         let state = app.state::<Arc<AppState>>();
         if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
             let raw_path = res.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -1359,26 +1447,42 @@ async fn run_upgrade(app: AppHandle, target: String) -> Result<Value, String> {
             if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err("下载结果缺少有效的 64 位 SHA-256 校验值".into());
             }
-            let actual_sha = sha256_file_hex(&canon_target)?;
+            let canon_for_hash = canon_target.clone();
+            let actual_sha = tauri::async_runtime::spawn_blocking(move || sha256_file_hex(&canon_for_hash))
+                .await
+                .map_err(|e| e.to_string())??;
             if actual_sha != expected_sha {
                 return Err("Rust 侧独立 SHA-256 复验失败，已拒绝登记安装包".into());
             }
+            let actual_fname = canon_target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let reported_fname = res.get("filename").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if actual_fname.is_empty() || (!reported_fname.is_empty() && reported_fname != actual_fname) {
+                return Err("安全拦截：下载报告文件名与实际校验文件不一致。".into());
+            }
+            let rec_flavor = res
+                .get("flavor")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| detect_desktop_flavor().to_string());
             let rec = VerifiedInstaller {
                 path: canon_target,
                 sha256: actual_sha,
-                filename: res.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                version: res.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                flavor: res
-                    .get("flavor")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_else(|| detect_desktop_flavor())
-                    .to_ascii_lowercase(),
+                filename: actual_fname,
+                version: res.get("version").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+                flavor: rec_flavor,
             };
-            if let Ok(mut guard) = state.verified_installer.lock() {
-                *guard = Some(rec);
-            }
-        } else if let Ok(mut guard) = state.verified_installer.lock() {
-            *guard = None;
+            // Pre-validate OS/flavor/ext contract before arming VerifiedInstaller
+            let _ = validate_trusted_installer_for_launch(Some(&rec), None, None)?;
+            let mut guard = state
+                .verified_installer
+                .lock()
+                .map_err(|_| "无法写入安装包校验状态锁".to_string())?;
+            *guard = Some(rec);
         }
     }
     Ok(res)
@@ -1826,15 +1930,38 @@ fn validate_downloads_file(raw_path: &str) -> Result<(PathBuf, PathBuf), String>
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc_rest}"));
+        let candidate = format!(r"\\{unc_rest}");
+        if candidate.encode_utf16().count() < 255 {
+            return PathBuf::from(candidate);
+        }
+        return path.to_path_buf();
     }
     if let Some(rest) = s.strip_prefix(r"\\?\") {
-        // Keep verbatim prefix only if path exceeds legacy MAX_PATH (260)
-        if rest.len() < 255 {
+        // Keep verbatim prefix only if path exceeds legacy MAX_PATH (260 UTF-16 code units)
+        if rest.encode_utf16().count() < 255 {
             return PathBuf::from(rest);
         }
     }
     path.to_path_buf()
+}
+
+fn platform_flavor_ext_allowed(flavor: &str, ext: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        match flavor {
+            "nsis" | "portable" => ext == "exe",
+            "msi" => ext == "msi",
+            _ => false,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        matches!((flavor, ext), ("dmg", "dmg") | ("dmg", "pkg"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        matches!((flavor, ext), ("appimage", "appimage") | ("deb", "deb"))
+    }
 }
 
 fn validate_trusted_installer_for_launch(
@@ -1860,53 +1987,74 @@ fn validate_trusted_installer_for_launch(
         }
     }
     let (_, canon_target) = validate_private_update_file(&rec.path.to_string_lossy())?;
+    let actual_fname = canon_target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if actual_fname.is_empty() || (!rec.filename.is_empty() && rec.filename != actual_fname) {
+        return Err("安全拦截：安装包实际文件名与校验记录不一致。".into());
+    }
     let ext = canon_target
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "exe" | "msi" | "dmg" | "appimage" | "deb" | "pkg") {
-        return Err(format!("不支持的安装包扩展名：.{ext}"));
-    }
-    // Flavor <-> extension strict allowlist (prevents launching mismatched/unexpected file types via ShellExecuteW)
-    let flavor_ok = match rec.flavor.as_str() {
-        "nsis" | "portable" => ext == "exe",
-        "msi" => ext == "msi",
-        "dmg" => ext == "dmg" || ext == "pkg",
-        "appimage" => ext == "appimage",
-        "deb" => ext == "deb",
-        "" => true,
-        _ => false,
-    };
-    if !flavor_ok || rec.version.trim().is_empty() {
-        return Err(format!("安全拦截：安装包形态（{}）与扩展名（.{}）或版本信息不匹配。", rec.flavor, ext));
+    let flavor = rec.flavor.trim().to_ascii_lowercase();
+    if flavor.is_empty() || !platform_flavor_ext_allowed(&flavor, &ext) || rec.version.trim().is_empty() {
+        return Err(format!("安全拦截：安装包形态（{}）与本机平台/扩展名（.{}）或版本信息不匹配。", rec.flavor, ext));
     }
     let actual = sha256_file_hex(&canon_target)?;
     if actual != rec.sha256 {
         return Err("启动前 SHA-256 复验失败（文件可能已被篡改），已安全拦截启动。".into());
     }
     let mut verified = rec.clone();
+    verified.filename = actual_fname.to_string();
     verified.path = canon_target;
     Ok((verified, ext))
 }
 
 #[tauri::command]
-fn open_downloaded_installer(
+async fn open_downloaded_installer(
     app: AppHandle,
     path: Option<String>,
     expected_sha256: Option<String>,
 ) -> Result<Value, String> {
     let state = app.state::<Arc<AppState>>();
-    let trusted_snapshot = state
-        .verified_installer
-        .lock()
-        .map_err(|_| "无法获取安装包校验状态锁".to_string())?
-        .clone();
-    let (verified, ext) = validate_trusted_installer_for_launch(
-        trusted_snapshot.as_ref(),
-        path.as_deref(),
-        expected_sha256.as_deref(),
-    )?;
+    if state
+        .installer_launching
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("正在校验并启动安装程序，请勿重复点击。".into());
+    }
+    let trusted_snapshot = match state.verified_installer.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => {
+            state.installer_launching.store(false, Ordering::SeqCst);
+            return Err("无法获取安装包校验状态锁".to_string());
+        }
+    };
+    let verify_res = tauri::async_runtime::spawn_blocking(move || {
+        validate_trusted_installer_for_launch(
+            trusted_snapshot.as_ref(),
+            path.as_deref(),
+            expected_sha256.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string());
+
+    let (verified, ext) = match verify_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            state.installer_launching.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+        Err(e) => {
+            state.installer_launching.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
 
     #[cfg(target_os = "windows")]
     {
@@ -1914,6 +2062,7 @@ fn open_downloaded_installer(
         let low_name = verified.filename.to_ascii_lowercase();
         let is_portable = verified.flavor == "portable" || low_name.ends_with("-portable.exe");
         if is_portable {
+            state.installer_launching.store(false, Ordering::SeqCst);
             Command::new("explorer.exe")
                 .arg(format!("/select,{}", launch_target.display()))
                 .spawn()
@@ -1926,12 +2075,16 @@ fn open_downloaded_installer(
                 "message": "便携版已通过 SHA-256 复验并定位到文件夹，请先退出当前桌面端后再手动替换原程序。"
             }));
         }
-        if ext == "msi" {
+        let launch_res = if ext == "msi" {
             let msiexec = windows_system32_dir().join("msiexec.exe");
             let params = format!("/i \"{}\" /passive", launch_target.display());
-            windows_shell_execute(&msiexec, Some(&params))?;
+            windows_shell_execute(&msiexec, Some(&params))
         } else {
-            windows_shell_execute(&launch_target, None)?;
+            windows_shell_execute(&launch_target, None)
+        };
+        if let Err(err) = launch_res {
+            state.installer_launching.store(false, Ordering::SeqCst);
+            return Err(err);
         }
         let app_exit = app.clone();
         thread::spawn(move || {
@@ -1947,6 +2100,7 @@ fn open_downloaded_installer(
     }
     #[cfg(target_os = "macos")]
     {
+        state.installer_launching.store(false, Ordering::SeqCst);
         Command::new("open")
             .arg(&verified.path)
             .spawn()
@@ -1960,6 +2114,7 @@ fn open_downloaded_installer(
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        state.installer_launching.store(false, Ordering::SeqCst);
         Command::new("xdg-open")
             .arg(&verified.path)
             .spawn()
@@ -2126,6 +2281,7 @@ pub fn run() {
         autostart_enabled: AtomicBool::new(initial_autostart),
         autostart_menu: Mutex::new(None),
         verified_installer: Mutex::new(None),
+        installer_launching: AtomicBool::new(false),
     });
 
     tauri::Builder::default()
@@ -2347,13 +2503,28 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_timeout_and_verbatim_prefix() {
+    fn test_cli_timeout_and_platform_flavor_guards() {
         assert_eq!(cli_timeout_for_args(&["auto", "--brief", "hi"]), Duration::from_secs(180));
         assert_eq!(cli_timeout_for_args(&["update", "--apply"]), Duration::from_secs(180));
         assert_eq!(cli_timeout_for_args(&["update", "--download-desktop"]), Duration::from_secs(300));
         assert_eq!(cli_timeout_for_args(&["upgrade", "--download-desktop"]), Duration::from_secs(300));
         assert_eq!(cli_timeout_for_args(&["status"]), Duration::from_secs(60));
         assert_eq!(cli_timeout_for_args(&["usage", "stats"]), Duration::from_secs(35));
+        // Empty flavor must NEVER be accepted on any platform
+        assert!(!platform_flavor_ext_allowed("", "exe"));
+        assert!(!platform_flavor_ext_allowed("unknown", "exe"));
+        #[cfg(target_os = "windows")]
+        {
+            assert!(platform_flavor_ext_allowed("nsis", "exe"));
+            assert!(platform_flavor_ext_allowed("msi", "msi"));
+            assert!(!platform_flavor_ext_allowed("dmg", "dmg"));
+            assert!(!platform_flavor_ext_allowed("nsis", "msi"));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_verbatim_prefix_stripping() {
         assert_eq!(strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\H\app.msi")), Path::new(r"C:\Users\H\app.msi"));
         assert_eq!(strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\a.msi")), Path::new(r"\\srv\share\a.msi"));
     }

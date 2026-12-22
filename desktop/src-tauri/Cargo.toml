@@ -1,6 +1,6 @@
 [package]
 name = "dual-ai-swarm"
-version = "1.5.3"
+version = "1.5.4"
 description = "Dual AI Swarm — Cross-platform native system-tray & always-on-top floating multi-model HUD"
 authors = ["Dual AI Contributors"]
 license = "MIT"

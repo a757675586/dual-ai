@@ -1,7 +1,7 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { mountDualAIGlassUI } from "./ui_core.js";
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.3";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.4";
 const APP_ICON_PNG = typeof __APP_ICON_PNG_URI__ === "string" ? __APP_ICON_PNG_URI__ : "";
 const APP_ICON_SVG = typeof __APP_ICON_SVG_URI__ === "string" ? __APP_ICON_SVG_URI__ : "";
 
@@ -22,6 +22,9 @@ let didInitialSnap = false;
 let consecutivePollErrors = 0;
 
 async function callTool(name, args = {}) {
+  if (!connected) {
+    throw new Error("MCP host not connected");
+  }
   const res = await app.callServerTool({ name, arguments: args });
   if (res && res.isError) {
     const errText =
@@ -30,7 +33,17 @@ async function callTool(name, args = {}) {
       "Tool call failed";
     throw new Error(String(errText));
   }
-  return (res && res.structuredContent) || {};
+  if (res && res.structuredContent && typeof res.structuredContent === "object") {
+    return res.structuredContent;
+  }
+  const txt = res && res.content && res.content[0] && res.content[0].text;
+  if (typeof txt === "string" && txt.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(txt);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {}
+  }
+  return {};
 }
 
 const ui = mountDualAIGlassUI({
@@ -155,6 +168,7 @@ app.ontoolresult = (result) => {
         active_run: sc.active_run,
         active_runs: sc.active_runs,
         focused_run_id: sc.focused_run_id,
+        active_runs_revision: sc.active_runs_revision,
         events: sc.events || [],
         history: sc.history || [],
         metrics: sc.metrics,
@@ -184,12 +198,13 @@ async function runPollTick() {
       target_run_id: cursor.target_run_id,
       since_seq: cursor.since_seq,
     });
-    if (snap && snap.kind === "snapshot") {
-      consecutivePollErrors = 0;
-      if (typeof ui.setConnectionState === "function") ui.setConnectionState(true);
-      ui.applySnapshot(snap, { coldStart: !didInitialSnap });
-      didInitialSnap = true;
+    if (!snap || snap.kind !== "snapshot") {
+      throw new Error("Invalid MCP snapshot payload");
     }
+    consecutivePollErrors = 0;
+    if (typeof ui.setConnectionState === "function") ui.setConnectionState(true);
+    ui.applySnapshot(snap, { coldStart: !didInitialSnap });
+    didInitialSnap = true;
   } catch {
     consecutivePollErrors += 1;
     if (consecutivePollErrors >= 3 && typeof ui.setConnectionState === "function") {

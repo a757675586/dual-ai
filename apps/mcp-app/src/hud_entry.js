@@ -14,22 +14,60 @@ function withToken(path) {
   return path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(TOKEN);
 }
 
-async function apiGet(path) {
-  const resp = await fetch(withToken(path), { headers: authHeaders() });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+async function parseJsonResponse(resp) {
+  if (resp.status === 204) return {};
+  const text = await resp.text();
+  let data = null;
+  if (text && text.trim()) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      throw new Error(`Invalid JSON response from HUD server (HTTP ${resp.status})`);
+    }
+  } else {
+    data = {};
+  }
+  if (!resp.ok) {
+    throw new Error((data && data.error) || `HTTP ${resp.status}`);
+  }
+  if (data === null || typeof data !== "object") {
+    throw new Error(`Unexpected response payload (HTTP ${resp.status})`);
+  }
   return data;
 }
 
-async function apiPost(path, body = {}) {
-  const resp = await fetch(withToken(path), {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify(body),
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-  return data;
+async function fetchWithTimeout(path, init, timeoutMs) {
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl && timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    return await fetch(withToken(path), ctrl ? { ...init, signal: ctrl.signal } : init);
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error(`Request timed out (${Math.round(timeoutMs / 1000)}s): ${path}`);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function apiGet(path, { timeoutMs = 35000 } = {}) {
+  const resp = await fetchWithTimeout(path, { headers: authHeaders() }, timeoutMs);
+  return parseJsonResponse(resp);
+}
+
+async function apiPost(path, body = {}, { timeoutMs = 45000 } = {}) {
+  const resp = await fetchWithTimeout(
+    path,
+    {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(body),
+    },
+    timeoutMs
+  );
+  return parseJsonResponse(resp);
 }
 
 const ui = mountDualAIGlassUI({
@@ -78,7 +116,7 @@ const ui = mountDualAIGlassUI({
     return apiGet(force ? "/api/update/check?force=1" : "/api/update/check");
   },
   async runUpgrade(target = "engine") {
-    return apiPost("/api/update/apply", { target });
+    return apiPost("/api/update/apply", { target }, { timeoutMs: 310000 });
   },
   async syncModels(force = true) {
     return apiPost("/api/models/sync", { force: Boolean(force) });

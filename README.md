@@ -1,7 +1,7 @@
 # Dual AI · SWARM
 
 > **开源多模型智能协作编排器 + 日常 Gemini 实时观测台 + 三协议本地代理网关**  
-> 统一调度 **官方 CLI / 订阅账号 OAuth / 各类中转站 API / 本地 Ollama**，集齐 **日常 Gemini 对话零 Token 自动上屏（`hooks.json`）**、**Magpie 风格三协议本地代理网关（OpenAI `/v1` + Gemini `/v1beta` + Anthropic `/v1/messages`，`127.0.0.1:17420`）**、**目标驱动闭环引擎（Goal Mode L1–L4）**、**双层学习演化与习惯收件箱（`dual-ai memory`）**、**本地免登多档案 + 脱敏配置包 + 虚拟 API 密钥 + HMAC 防篡改审计链** 与 **跨平台 Apple 液态玻璃观测台**（当前基线 `v1.5.3`）。
+> 统一调度 **官方 CLI / 订阅账号 OAuth / 各类中转站 API / 本地 Ollama**，集齐 **日常 Gemini 对话零 Token 自动上屏（`hooks.json`）**、**Magpie 风格三协议本地代理网关（OpenAI `/v1` + Gemini `/v1beta` + Anthropic `/v1/messages`，`127.0.0.1:17420`）**、**目标驱动闭环引擎（Goal Mode L1–L4）**、**双层学习演化与习惯收件箱（`dual-ai memory`）**、**本地免登多档案 + 脱敏配置包 + 虚拟 API 密钥 + HMAC 防篡改审计链** 与 **跨平台 Apple 液态玻璃观测台**（当前基线 `v1.5.4`）。
 
 [English Documentation → README_EN.md](./README_EN.md) · [更新日志 CHANGELOG.md](./CHANGELOG.md) · [下载跨平台客户端 Releases](https://github.com/a757675586/dual-ai/releases)
 

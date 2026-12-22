@@ -1,5 +1,5 @@
 """Dual AI Swarm: Open-source multi-model orchestrator & live floating HUD."""
 from __future__ import annotations
 
-__version__ = "1.5.3"
+__version__ = "1.5.4"
 __all__ = ["__version__"]

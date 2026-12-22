@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.5.4 — Codex-Led Full-Stack Hardening (Auto-Upgrade, CLI Isolation, Tauri Trust Chain, Bridges & Two-Stage CI)
+
+### Highlights
+- **CLI Crash Fixes, Write Isolation & Contract Hardening (`src/dual_ai/cli.py`)**:
+  - Fixed P0 `NameError` on missing top-level `Path` and `SecurityError` imports in `_handle_upgrade` (`--download-dir` / `--all`) and `_handle_profile export`, and added a permanent compiler-exact `symtable` guardrail test (`test_src_zero_undefined_globals_via_symtable`) across `src/dual_ai/`.
+  - Enforced `DUAL_AI_HOST_EXEC` / `DUAL_AI_WORKER` write isolation and atomic replacement on `profile export <path>`, added `utf-8-sig` BOM handling on import, placed `_handle_upgrade` action flags in a mutually exclusive group, fixed `dual-ai mcp --help` stdin hang and `dual-ai models sync --help`, fixed `memory verify-run` exit codes (`1` on failed check, `124` on timeout) and explicit `--run-id` attribution, checked `memory pause/resume` persistence errors, and made `goal verify --dry-run` truly side-effect-free.
+- **Auto-Upgrade Engine Hardening (`src/dual_ai/updater.py`)**:
+  - Fixed false `desktop_update_available` when local editable engine is ahead of remote while installed desktop already matches remote.
+  - Added strict SemVer & prerelease ordering (blocking `0.0.0` / invalid tags), wheel `.dist-info/METADATA` package name & version anti-downgrade check before `pip install`, auto-detected desktop version downgrade protection, single re-entrant `_upgrade_mutex()` across `perform_full_upgrade()`, conflicting `SHA256SUMS.txt` rejection, `max_redirects` + cross-origin `If-None-Match` stripping, HTTP 200 / `Content-Length` truncation checks, strict Linux/Windows arch filtering, accurate flavor inference on cache reuse, and strict `sync_local_components()` verification (no resurrecting deleted plugins from stale manifests; requires non-empty gateway version and changed positive PID).
+- **Tauri Desktop Rust Trust Chain & Cross-Platform Fixes (`desktop/src-tauri/src/lib.rs`)**:
+  - Upgraded Windows launcher to `ShellExecuteExW` + `GetLastError()` + native `OsStrExt::encode_wide()` (properly catching `ERROR_CANCELLED = 1223` when UAC is declined) and UTF-16 length checks in `strip_windows_verbatim_prefix`.
+  - Strict `cfg!(target_os)` + non-empty flavor + filename binding in `validate_trusted_installer_for_launch`, immediate invalidation of stale `VerifiedInstaller` before starting a new download, explicit allowlists for `run_upgrade` / `gateway_action`, `async` + `spawn_blocking` SHA-256 verification with `installer_launching` double-click guard, 30s cache for non-Windows `local_today_ymd()`, and split Windows-only unit test so macOS/Linux `cargo test` compiles cleanly.
+- **Unified Frontend & Three-Host Bridges (`apps/mcp-app/src/`)**:
+  - Fixed desktop one-click `handleRunUpgrade("all")` `needs_local_sync` check, `syncRes.ok` validation, and desktop-only download guard (`comp.desktop_update_available`) in `ui_core.js`.
+  - Added strict JSON parsing + `AbortController` timeouts in `hud_entry.js`, independent `Promise.allSettled` listener setup + startup event buffering + runtime epoch guard in `desktop_entry.js`, and invalid-snapshot disconnect counting + `active_runs_revision` forwarding in `main.js`.
+- **Two-Stage Release CI Hardening (`.github/workflows/release-desktop.yml`)**:
+  - Added `resolve-ref` job pinning canonical tag + commit SHA across all jobs with version parity verification, tag & `release-publish-latest` concurrency locks, explicit core artifact downloads preserving existing remote DMG checksums, and SemVer-guarded `Latest` promotion so old tags and prereleases can never hijack `Latest`.
+- **Tests**:
+  - Added `test_src_zero_undefined_globals_via_symtable`, `test_cli_handle_upgrade_e2e_and_no_false_desktop_outdated`, `test_codex_audit_updater_hardening_regressions`, and `test_codex_audit_cli_hardening_regressions`; full suite **105/105 pytest**, **4/4 Rust** (0 warnings), Python 3.10 AST clean.
+
 ## v1.5.3 — Evolution UX Upgrade (Everyday Verify-Run, Workspace Labels, Shadow Previews) & Resilient Two-Stage Releases
 
 ### Highlights

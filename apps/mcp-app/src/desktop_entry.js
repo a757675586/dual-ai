@@ -152,36 +152,11 @@ async function bootDesktop() {
     window.__DUAL_AI_UI__ = ui;
     return;
   }
-  try {
-    const snap = await invoke("get_snapshot");
-    if (snap) ui.applySnapshot(snap, { coldStart: true });
-  } catch {}
 
-  // Verify CLI availability on launch so standalone desktop users get instant onboarding if CLI is missing
-  invoke("check_cli_ready")
-    .then((chk) => {
-      const ok = Boolean(chk && chk.installed);
-      ui.setCliMissing(!ok);
-      if (ok) {
-        invoke("get_status")
-          .then((st) => {
-            if (st) ui.applyStatusReport(st);
-          })
-          .catch(() => {});
-        invoke("get_runtime_status")
-          .then((res) => {
-            const rt = res && res.runtime ? res.runtime : res;
-            if (rt && typeof ui.applyRuntime === "function") ui.applyRuntime(rt);
-          })
-          .catch(() => {});
-      }
-    })
-    .catch(() => {});
-
-  // Throttled / coalesced metadata sync (prevents bursts of worker.completed or usage ticks from flooding invoke)
   let lightRefreshInFlight = false;
   let lightRefreshPending = false;
   let lightRefreshTimer = null;
+  let runtimeAppliedEpoch = 0;
 
   const runLightRefresh = () => {
     if (lightRefreshInFlight) {
@@ -222,66 +197,150 @@ async function bootDesktop() {
     }, delayMs);
   };
 
+  // Register Tauri listeners BEFORE initial snapshot so startup events (e.g. tray check_update
+  // or fast run completion) are NEVER lost in the boot window, and isolate each listener with
+  // Promise.allSettled so one failure never aborts the rest or the 30s fallback refresh!
+  let initialSnapReady = false;
+  const bufferedEvents = [];
+  const bufferedOpenViews = [];
+
+  const handleOpenView = (p) => {
+    if (p && p.view === "settings" && typeof ui.openSettingsView === "function") {
+      ui.openSettingsView({ checkUpdate: p.action === "check_update" });
+    }
+  };
+
   const evApi = getTauriEvent();
   if (evApi && typeof evApi.listen === "function") {
-    await evApi.listen("dual-ai-active-runs", (event) => {
-      const payload = event && event.payload;
-      if (payload && typeof ui.applyActiveRuns === "function") {
-        ui.applyActiveRuns(payload);
-      }
-    });
+    const bindings = [
+      [
+        "dual-ai-active-runs",
+        (event) => {
+          const payload = event && event.payload;
+          if (payload && typeof ui.applyActiveRuns === "function") {
+            ui.applyActiveRuns(payload);
+          }
+        },
+      ],
+      [
+        "dual-ai-usage",
+        () => {
+          scheduleLightRefresh(150);
+        },
+      ],
+      [
+        "dual-ai-event",
+        (event) => {
+          const ev = event && event.payload;
+          if (!ev) return;
+          if (!initialSnapReady) {
+            if (bufferedEvents.length < 256) bufferedEvents.push(ev);
+            return;
+          }
+          ui.ingestLiveEvent(ev);
+          if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started" || ev.type === "worker.completed") {
+            scheduleLightRefresh(220);
+          }
+        },
+      ],
+      [
+        "dual-ai-ui-state",
+        (event) => {
+          const p = event && event.payload;
+          if (p && typeof p.collapsed === "boolean") {
+            ui.setCollapsed(p.collapsed);
+          }
+          if (p && typeof p.pinned === "boolean" && typeof ui.setPinnedState === "function") {
+            ui.setPinnedState(p.pinned);
+          }
+        },
+      ],
+      [
+        "dual-ai-autostart",
+        (event) => {
+          const p = event && event.payload;
+          if (p && typeof p.enabled === "boolean" && typeof ui.setAutostartState === "function") {
+            ui.setAutostartState(p.enabled);
+          }
+        },
+      ],
+      [
+        "dual-ai-open-view",
+        (event) => {
+          const p = event && event.payload;
+          if (!initialSnapReady) {
+            if (bufferedOpenViews.length < 8) bufferedOpenViews.push(p);
+            return;
+          }
+          handleOpenView(p);
+        },
+      ],
+      [
+        "dual-ai-runtime",
+        (event) => {
+          const rt = event && event.payload;
+          if (rt && typeof ui.applyRuntime === "function") {
+            runtimeAppliedEpoch += 1;
+            ui.applyRuntime(rt);
+          }
+        },
+      ],
+      [
+        "dual-ai-runtime-error",
+        (event) => {
+          const p = event && event.payload;
+          if (p && p.error && typeof ui.notifyRuntimeError === "function") {
+            ui.notifyRuntimeError(String(p.error));
+          }
+        },
+      ],
+    ];
+    await Promise.allSettled(bindings.map(([name, fn]) => evApi.listen(name, fn)));
+  }
 
-    await evApi.listen("dual-ai-usage", () => {
-      scheduleLightRefresh(150);
-    });
-
-    await evApi.listen("dual-ai-event", (event) => {
-      const ev = event && event.payload;
-      if (!ev) return;
+  try {
+    const snap = await invoke("get_snapshot");
+    if (snap) ui.applySnapshot(snap, { coldStart: true });
+  } catch {}
+  initialSnapReady = true;
+  if (bufferedEvents.length) {
+    let needRefresh = false;
+    for (const ev of bufferedEvents.splice(0)) {
       ui.ingestLiveEvent(ev);
       if (ev.type === "run.completed" || ev.type === "run.error" || ev.type === "run.started" || ev.type === "worker.completed") {
-        scheduleLightRefresh(220);
+        needRefresh = true;
       }
-    });
-
-    await evApi.listen("dual-ai-ui-state", (event) => {
-      const p = event && event.payload;
-      if (p && typeof p.collapsed === "boolean") {
-        ui.setCollapsed(p.collapsed);
-      }
-      if (p && typeof p.pinned === "boolean" && typeof ui.setPinnedState === "function") {
-        ui.setPinnedState(p.pinned);
-      }
-    });
-
-    await evApi.listen("dual-ai-autostart", (event) => {
-      const p = event && event.payload;
-      if (p && typeof p.enabled === "boolean" && typeof ui.setAutostartState === "function") {
-        ui.setAutostartState(p.enabled);
-      }
-    });
-
-    await evApi.listen("dual-ai-open-view", (event) => {
-      const p = event && event.payload;
-      if (p && p.view === "settings" && typeof ui.openSettingsView === "function") {
-        ui.openSettingsView({ checkUpdate: p.action === "check_update" });
-      }
-    });
-
-    await evApi.listen("dual-ai-runtime", (event) => {
-      const rt = event && event.payload;
-      if (rt && typeof ui.applyRuntime === "function") {
-        ui.applyRuntime(rt);
-      }
-    });
-
-    await evApi.listen("dual-ai-runtime-error", (event) => {
-      const p = event && event.payload;
-      if (p && p.error && typeof ui.notifyRuntimeError === "function") {
-        ui.notifyRuntimeError(String(p.error));
-      }
-    });
+    }
+    if (needRefresh) scheduleLightRefresh(180);
   }
+  if (bufferedOpenViews.length) {
+    for (const p of bufferedOpenViews.splice(0)) {
+      handleOpenView(p);
+    }
+  }
+
+  // Verify CLI availability on launch so standalone desktop users get instant onboarding if CLI is missing
+  const rtReqEpoch = runtimeAppliedEpoch;
+  invoke("check_cli_ready")
+    .then((chk) => {
+      const ok = Boolean(chk && chk.installed);
+      ui.setCliMissing(!ok);
+      if (ok) {
+        invoke("get_status")
+          .then((st) => {
+            if (st) ui.applyStatusReport(st);
+          })
+          .catch(() => {});
+        invoke("get_runtime_status")
+          .then((res) => {
+            if (runtimeAppliedEpoch !== rtReqEpoch) return;
+            const rt = res && res.runtime ? res.runtime : res;
+            if (rt && typeof ui.applyRuntime === "function") ui.applyRuntime(rt);
+          })
+          .catch(() => {});
+      }
+    })
+    .catch(() => {});
 
   // Low-frequency metadata sync (30s) & tab-wakeup sync so midnight rollover / external CLI updates stay fresh
   setInterval(() => {

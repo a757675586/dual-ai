@@ -17,9 +17,11 @@ Security invariants:
 from __future__ import annotations
 
 from contextlib import contextmanager
+import email.parser
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -29,11 +31,14 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 import urllib.request
+import uuid
+import zipfile
 
 from dual_ai import __version__
 from dual_ai.config import cross_process_lock, get_dual_ai_home, load_config
@@ -53,13 +58,14 @@ _ALLOWED_HOSTS = frozenset(
         "codeload.github.com",
     }
 )
-_SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_SEMVER_RE = re.compile(r"^v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 _MAX_METADATA_BYTES = 2 * 1024 * 1024  # 2 MiB
 _MAX_CHECKSUMS_BYTES = 512 * 1024      # 512 KiB
 _MAX_WHEEL_BYTES = 32 * 1024 * 1024    # 32 MiB
 _MAX_DOWNLOAD_BYTES = 160 * 1024 * 1024  # 160 MiB safety cap
 _RELEASE_CACHE_TTL_SEC = 300.0
 _STREAM_CHUNK_BYTES = 256 * 1024
+_UPGRADE_LOCK_LOCAL = threading.local()
 
 
 class _RateLimitError(RuntimeError):
@@ -69,21 +75,45 @@ class _RateLimitError(RuntimeError):
         self.retry_after = retry_after
 
 
-def parse_semver(raw: str) -> tuple[int, int, int]:
+def _parse_semver_strict(raw: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]] | None:
+    """Parse strict SemVer (with optional prerelease ordering). Returns None for invalid strings."""
     m = _SEMVER_RE.match(str(raw or "").strip())
     if not m:
+        return None
+    maj, mn, pat = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    pre_raw = m.group(4)
+    if not pre_raw:
+        return (maj, mn, pat, 1, ())
+    pre_parts: list[tuple[int, int | str]] = []
+    for tok in pre_raw.split("."):
+        if tok.isdigit() and len(tok) <= 9:
+            pre_parts.append((0, int(tok)))
+        else:
+            pre_parts.append((1, tok.lower()))
+    return (maj, mn, pat, 0, tuple(pre_parts))
+
+
+def parse_semver(raw: str) -> tuple[int, int, int]:
+    strict = _parse_semver_strict(raw)
+    if strict is None:
         return (0, 0, 0)
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return (strict[0], strict[1], strict[2])
 
 
 def is_newer_version(latest: str, current: str = __version__) -> bool:
-    return parse_semver(latest) > parse_semver(current)
+    lat_s = _parse_semver_strict(latest)
+    cur_s = _parse_semver_strict(current)
+    if lat_s is None or cur_s is None:
+        return False
+    return lat_s > cur_s
 
 
 def is_older_version(candidate: str, current: str = __version__) -> bool:
-    cand_t = parse_semver(candidate)
-    cur_t = parse_semver(current)
-    return cand_t != (0, 0, 0) and cur_t != (0, 0, 0) and cand_t < cur_t
+    cand_s = _parse_semver_strict(candidate)
+    cur_s = _parse_semver_strict(current)
+    if cand_s is None or cur_s is None:
+        return False
+    return cand_s < cur_s
 
 
 def get_private_updates_dir() -> Path:
@@ -93,9 +123,10 @@ def get_private_updates_dir() -> Path:
     return d
 
 
-def _release_cache_path() -> Path:
+def _release_cache_path(*, create: bool = True) -> Path:
     d = get_dual_ai_home() / "cache"
-    d.mkdir(parents=True, exist_ok=True)
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d / "release_check.json"
 
 
@@ -128,25 +159,34 @@ class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     max_redirections = 5
 
+    def __init__(self, *, max_redirects: int = 5) -> None:
+        super().__init__()
+        self.max_redirections = max(0, int(max_redirects))
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self.max_redirections <= 0:
+            raise SecurityError("当前请求已禁止 HTTP 重定向。")
         resolved = urljoin(req.full_url, str(newurl or "").strip())
         _validate_github_url(resolved)
+        same_origin = (urlsplit(resolved).netloc or "").lower() == (urlsplit(req.full_url).netloc or "").lower()
         new_headers: dict[str, str] = {}
         for k, v in req.header_items():
             kl = k.lower()
             if kl in ("authorization", "cookie", "proxy-authorization", "host", "content-length", "content-type"):
+                continue
+            if not same_origin and kl in ("if-none-match", "if-modified-since"):
                 continue
             new_headers[k] = v
         new_req = urllib.request.Request(resolved, headers=new_headers, method="GET")
         return new_req
 
 
-def _build_safe_opener() -> urllib.request.OpenerDirector:
+def _build_safe_opener(*, max_redirects: int = 5) -> urllib.request.OpenerDirector:
     ctx = ssl.create_default_context()
     return urllib.request.build_opener(
         urllib.request.ProxyHandler(),
         urllib.request.HTTPSHandler(context=ctx),
-        _SafeGitHubRedirectHandler(),
+        _SafeGitHubRedirectHandler(max_redirects=max_redirects),
     )
 
 
@@ -192,18 +232,24 @@ def _https_get_with_meta(
     max_bytes: int = _MAX_METADATA_BYTES,
     etag: str | None = None,
     allow_token: bool = False,
+    max_redirects: int = 5,
 ) -> dict[str, Any]:
     _validate_github_url(url)
-    opener = _build_safe_opener()
+    opener = _build_safe_opener() if max_redirects == 5 else _build_safe_opener(max_redirects=max_redirects)
     req = _make_github_request(url, etag=etag, allow_token=allow_token)
     try:
         with opener.open(req, timeout=timeout_sec) as resp:
             final_url = resp.geturl()
             _validate_github_url(final_url)
             status = int(getattr(resp, "status", 200) or 200)
+            if status != 200:
+                raise RuntimeError(f"GitHub 返回非预期状态码 (HTTP {status})。")
             cl_raw = resp.headers.get("Content-Length") if resp.headers else None
-            if cl_raw and str(cl_raw).strip().isdigit() and int(str(cl_raw).strip()) > max_bytes:
-                raise SecurityError("下载文件声明体积超出安全上限。")
+            declared_len: int | None = None
+            if cl_raw and str(cl_raw).strip().isdigit():
+                declared_len = int(str(cl_raw).strip())
+                if declared_len > max_bytes:
+                    raise SecurityError("下载文件声明体积超出安全上限。")
             buf = bytearray()
             while True:
                 chunk = resp.read(65536)
@@ -212,6 +258,8 @@ def _https_get_with_meta(
                 buf.extend(chunk)
                 if len(buf) > max_bytes:
                     raise SecurityError("下载文件超出安全体积上限。")
+            if declared_len is not None and len(buf) != declared_len:
+                raise RuntimeError(f"下载响应被截断（实收 {len(buf)} / 声明 {declared_len} 字节）。")
             return {
                 "status": status,
                 "not_modified": False,
@@ -221,7 +269,10 @@ def _https_get_with_meta(
             }
     except HTTPError as exc:
         if exc.code == 304:
-            return {"status": 304, "not_modified": True, "etag": etag or "", "data": b"", "final_url": url}
+            if not etag:
+                raise RuntimeError("未发送条件请求头却收到 HTTP 304 响应。") from exc
+            resp_etag = str(exc.headers.get("ETag") or "").strip() if exc.headers else ""
+            return {"status": 304, "not_modified": True, "etag": resp_etag or etag, "data": b"", "final_url": url}
         snippet = ""
         try:
             snippet = exc.read(512).decode("utf-8", errors="replace").strip()
@@ -248,8 +299,13 @@ def _https_get_with_meta(
 
 def _https_get_bytes(url: str, *, timeout_sec: int = 12, max_bytes: int = _MAX_METADATA_BYTES, max_redirects: int = 4) -> bytes:
     """Backward-compatible bounded HTTPS GET helper."""
-    _ = max_redirects
-    res = _https_get_with_meta(url, timeout_sec=timeout_sec, max_bytes=max_bytes, allow_token=("api.github.com" in url))
+    res = _https_get_with_meta(
+        url,
+        timeout_sec=timeout_sec,
+        max_bytes=max_bytes,
+        allow_token=("api.github.com" in url),
+        max_redirects=max_redirects,
+    )
     return bytes(res.get("data") or b"")
 
 
@@ -270,7 +326,11 @@ def _https_download_to_part(
         with opener.open(req, timeout=timeout_sec) as resp:
             final_url = resp.geturl()
             _validate_github_url(final_url)
+            status = int(getattr(resp, "status", 200) or 200)
+            if status != 200:
+                raise RuntimeError(f"下载资产返回非完整状态码 (HTTP {status})。")
             cl_raw = resp.headers.get("Content-Length") if resp.headers else None
+            declared: int | None = None
             if cl_raw and str(cl_raw).strip().isdigit():
                 declared = int(str(cl_raw).strip())
                 if declared > max_bytes:
@@ -296,6 +356,8 @@ def _https_download_to_part(
                     os.fsync(fh.fileno())
                 except OSError:
                     pass
+            if declared is not None and total != declared:
+                raise RuntimeError(f"安装包下载不完整（实收 {total} / 声明 {declared} 字节）。")
         return hasher.hexdigest().lower(), total
     except HTTPError as exc:
         part_path.unlink(missing_ok=True)
@@ -357,7 +419,7 @@ def select_platform_assets(
         if low == "sha256sums.txt":
             checksums = item
             continue
-        if low.endswith(".whl") and "dual_ai_swarm" in low:
+        if low.endswith(".whl") and low.startswith("dual_ai_swarm-") and wheel is None:
             wheel = item
             continue
 
@@ -365,6 +427,8 @@ def select_platform_assets(
         if pkey in ("windows-x64", "windows-arm64"):
             is_arm_asset = "arm64" in low or "aarch64" in low
             if pkey == "windows-x64" and is_arm_asset:
+                continue
+            if pkey == "windows-arm64" and not is_arm_asset and ("x64" in low or "x86_64" in low or "amd64" in low):
                 continue
             arch_bonus = 20 if (pkey == "windows-arm64" and is_arm_asset) else 0
             if low.endswith("-setup.exe"):
@@ -384,6 +448,12 @@ def select_platform_assets(
             elif low.endswith(".dmg") and "universal" in low:
                 score = 80
         else:
+            is_arm_asset = "arm64" in low or "aarch64" in low
+            is_x64_asset = "amd64" in low or "x86_64" in low or "x64" in low
+            if pkey == "linux-x64" and is_arm_asset:
+                continue
+            if pkey == "linux-arm64" and is_x64_asset and not is_arm_asset:
+                continue
             if low.endswith(".appimage"):
                 score = 130 if flavor == "appimage" else 100
             elif low.endswith(".deb"):
@@ -411,9 +481,13 @@ def parse_sha256sums(text: str) -> dict[str, str]:
         digest = m.group(1).lower()
         raw_name = m.group(2).strip().replace("\\", "/")
         fname = raw_name.rsplit("/", 1)[-1]
+        if fname in out and out[fname] != digest:
+            raise SecurityError(f"SHA256SUMS.txt 存在冲突摘要记录（{fname}），已中止校验。")
         out[fname] = digest
         dot_variant = fname.replace(" ", ".")
         if dot_variant != fname:
+            if dot_variant in out and out[dot_variant] != digest:
+                raise SecurityError(f"SHA256SUMS.txt 存在冲突别名摘要记录（{dot_variant}），已中止校验。")
             out[dot_variant] = digest
     return out
 
@@ -692,8 +766,6 @@ def collect_component_inventory(
         desktop_status = "not_applicable"
     elif is_newer_version(ref_latest, desk_ver):
         desktop_status = "outdated"
-    elif is_newer_version(disk_ver, desk_ver):
-        desktop_status = "outdated"
     else:
         desktop_status = "ok"
 
@@ -761,10 +833,10 @@ def collect_component_inventory(
 
 
 def _read_release_cache() -> dict[str, Any] | None:
-    p = _release_cache_path()
-    if not p.is_file():
-        return None
     try:
+        p = _release_cache_path(create=False)
+        if not p.is_file():
+            return None
         raw = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and isinstance(raw.get("data"), dict):
             return raw
@@ -774,18 +846,36 @@ def _read_release_cache() -> dict[str, Any] | None:
 
 
 def _write_release_cache(data: dict[str, Any], etag: str) -> None:
-    p = _release_cache_path()
-    payload = {
-        "fetched_at": time.time(),
-        "etag": str(etag or ""),
-        "data": data,
-    }
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp: Path | None = None
     try:
+        p = _release_cache_path(create=True)
+        payload = {
+            "fetched_at": time.time(),
+            "etag": str(etag or ""),
+            "data": data,
+        }
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         tmp.replace(p)
     except Exception:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def _is_cache_fresh(cached: dict[str, Any] | None, *, now: float | None = None) -> bool:
+    if not isinstance(cached, dict):
+        return False
+    try:
+        fetched = float(cached.get("fetched_at") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(fetched) or fetched <= 0.0:
+        return False
+    cur = time.time() if now is None else now
+    # Reject forged/clock-skewed future timestamps
+    if fetched > cur + 60.0:
+        return False
+    return (cur - fetched) < _RELEASE_CACHE_TTL_SEC
 
 
 def check_for_updates(
@@ -810,14 +900,12 @@ def check_for_updates(
     try:
         if release_data is not None:
             data = release_data
-        elif (
-            not force
-            and cached is not None
-            and (time.time() - float(cached.get("fetched_at") or 0.0)) < _RELEASE_CACHE_TTL_SEC
-        ):
+        elif not force and _is_cache_fresh(cached):
             data = cached["data"]
         else:
-            etag = str(cached.get("etag") or "") if (cached and not force) else None
+            etag = str(cached.get("etag") or "").strip() if (cached and not force) else None
+            if not etag:
+                etag = None
             try:
                 res = _https_get_with_meta(
                     RELEASES_API_URL,
@@ -826,9 +914,21 @@ def check_for_updates(
                     etag=etag,
                     allow_token=True,
                 )
-                if res.get("not_modified") and cached is not None:
-                    data = cached["data"]
-                    _write_release_cache(data, str(cached.get("etag") or ""))
+                if res.get("not_modified"):
+                    if cached is not None and etag:
+                        data = cached["data"]
+                        _write_release_cache(data, str(res.get("etag") or etag))
+                    else:
+                        res2 = _https_get_with_meta(
+                            RELEASES_API_URL,
+                            timeout_sec=timeout_sec,
+                            max_bytes=_MAX_METADATA_BYTES,
+                            etag=None,
+                            allow_token=True,
+                        )
+                        data = json.loads(bytes(res2.get("data") or b"").decode("utf-8", errors="replace"))
+                        if isinstance(data, dict):
+                            _write_release_cache(data, str(res2.get("etag") or ""))
                 else:
                     data = json.loads(bytes(res.get("data") or b"").decode("utf-8", errors="replace"))
                     if isinstance(data, dict):
@@ -863,7 +963,9 @@ def check_for_updates(
         if not isinstance(data, dict):
             raise RuntimeError("GitHub Release 返回格式异常。")
         tag = str(data.get("tag_name") or "").strip()
-        latest_ver = tag.lstrip("vV") or disk_ver
+        if not tag or _parse_semver_strict(tag) is None:
+            raise RuntimeError(f"GitHub Release 缺少合法的语义化版本标签（tag_name={tag!r}）。")
+        latest_ver = tag.lstrip("vV")
         inv = collect_component_inventory(
             latest_version=latest_ver,
             desktop_version=desktop_version,
@@ -955,9 +1057,61 @@ def _run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout_sec: int = 120)
 
 @contextmanager
 def _upgrade_mutex():
+    depth = int(getattr(_UPGRADE_LOCK_LOCAL, "depth", 0))
+    if depth > 0:
+        _UPGRADE_LOCK_LOCAL.depth = depth + 1
+        try:
+            yield
+        finally:
+            _UPGRADE_LOCK_LOCAL.depth = depth
+        return
     lock_path = get_dual_ai_home() / "upgrade.lock"
     with cross_process_lock(lock_path):
-        yield
+        _UPGRADE_LOCK_LOCAL.depth = 1
+        try:
+            yield
+        finally:
+            _UPGRADE_LOCK_LOCAL.depth = 0
+
+
+def _inspect_wheel_metadata(whl_path: Path) -> tuple[str, str]:
+    """Read package Name and Version from a wheel's *.dist-info/METADATA without executing any code."""
+    try:
+        with zipfile.ZipFile(whl_path, "r") as zf:
+            meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA") and n.count("/") == 1]
+            if not meta_names:
+                raise SecurityError(f"Wheel 文件 {whl_path.name} 缺少 dist-info/METADATA，已拒绝安装。")
+            raw = zf.read(meta_names[0]).decode("utf-8", errors="replace")
+    except SecurityError:
+        raise
+    except Exception as exc:
+        raise SecurityError(f"无法解析 Wheel 文件 {whl_path.name} 元数据：{exc}") from exc
+    msg = email.parser.Parser().parsestr(raw)
+    name = str(msg.get("Name") or "").strip()
+    version = str(msg.get("Version") or "").strip()
+    norm_name = re.sub(r"[-_.]+", "-", name).lower()
+    if norm_name != "dual-ai-swarm":
+        raise SecurityError(f"Wheel 包名不匹配（{name!r}），已拒绝安装。")
+    if _parse_semver_strict(version) is None:
+        raise SecurityError(f"Wheel 内部版本号非法（{version!r}），已拒绝安装。")
+    return name, version
+
+
+def _infer_desktop_flavor(fname: str, explicit_flavor: str = "") -> str:
+    low_f = str(fname or "").strip().lower()
+    if low_f.endswith("-portable.exe"):
+        return "portable"
+    if low_f.endswith(".msi"):
+        return "msi"
+    if low_f.endswith("-setup.exe"):
+        return "nsis"
+    if low_f.endswith(".dmg"):
+        return "dmg"
+    if low_f.endswith(".appimage"):
+        return "appimage"
+    if low_f.endswith(".deb"):
+        return "deb"
+    return str(explicit_flavor or "").strip().lower()
 
 
 def _sync_local_components_unlocked(
@@ -973,18 +1127,21 @@ def _sync_local_components_unlocked(
     target_ver = str(expected_version or "").strip() or disk_ver
 
     hosts_info = _detect_installed_host_targets(home=home)
+    # Only refresh targets actually present on disk (never resurrect uninstalled plugins from stale manifests!)
     refresh_targets = list(hosts_info["present_targets"])
-    if not refresh_targets and hosts_info["manifest_targets"]:
-        refresh_targets = list(hosts_info["manifest_targets"])
 
     plugins_ok = True
     if refresh_targets:
         if home is None:
-            inst_res = _run_cmd(
-                [sys.executable, "-B", "-X", "utf8", "-m", "dual_ai", "install", "--targets", ",".join(refresh_targets)],
-                timeout_sec=45,
-            )
-            if inst_res.returncode != 0:
+            try:
+                inst_res = _run_cmd(
+                    [sys.executable, "-B", "-X", "utf8", "-m", "dual_ai", "install", "--targets", ",".join(refresh_targets)],
+                    timeout_sec=45,
+                )
+                run_failed = inst_res.returncode != 0
+            except (subprocess.TimeoutExpired, OSError):
+                run_failed = True
+            if run_failed:
                 try:
                     install_hosts(refresh_targets)
                 except Exception as exc:
@@ -999,10 +1156,13 @@ def _sync_local_components_unlocked(
 
         if plugins_ok:
             after_hosts = _detect_installed_host_targets(home=home)
-            p_after = str(after_hosts.get("plugin_version") or "")
-            if after_hosts.get("plugin_installed") and p_after and parse_semver(p_after) != parse_semver(target_ver):
-                warnings.append(f"Antigravity 插件版本仍为 v{p_after}（预期 v{target_ver}）。")
-                plugins_ok = False
+            p_after = str(after_hosts.get("plugin_version") or "").strip()
+            if "antigravity-plugin" in refresh_targets:
+                if not after_hosts.get("plugin_installed") or not p_after or _parse_semver_strict(p_after) != _parse_semver_strict(target_ver):
+                    warnings.append(f"Antigravity 插件核验未通过（当前 v{p_after or 'missing'}，预期 v{target_ver}）。")
+                    plugins_ok = False
+                else:
+                    steps.append(f"已同步更新宿主目标（{', '.join(refresh_targets)}）")
             else:
                 steps.append(f"已同步更新宿主目标（{', '.join(refresh_targets)}）")
     else:
@@ -1027,10 +1187,10 @@ def _sync_local_components_unlocked(
                     gw_after = _probe_local_gateway_component()
                     if gw_after.get("running"):
                         new_pid = int(gw_after.get("pid") or 0)
-                        new_ver = str(gw_after.get("version") or "")
-                        if (old_pid == 0 or new_pid != old_pid) and (
-                            not new_ver or parse_semver(new_ver) >= parse_semver(target_ver)
-                        ):
+                        new_ver = str(gw_after.get("version") or "").strip()
+                        pid_ok = (old_pid == 0) or (new_pid > 0 and new_pid != old_pid)
+                        ver_ok = bool(new_ver) and _parse_semver_strict(new_ver) is not None and not is_older_version(new_ver, target_ver)
+                        if pid_ok and ver_ok:
                             verified_gw = True
                             break
                     time.sleep(0.25)
@@ -1097,7 +1257,15 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None, allow_
             }
 
         disk_ver_before, _ = _read_disk_engine_version()
-        latest_ver = str(info.get("latest_version") or "").strip() or disk_ver_before
+        latest_ver = str(info.get("latest_version") or "").strip()
+        if not latest_ver or _parse_semver_strict(latest_ver) is None:
+            return {
+                "ok": False,
+                "stage": "plan",
+                "code": "INVALID_VERSION",
+                "error": f"远端版本号非法（{latest_ver!r}），已拒绝执行升级。",
+                "check": info,
+            }
         if not allow_downgrade and is_older_version(latest_ver, disk_ver_before):
             return {
                 "ok": False,
@@ -1109,8 +1277,25 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None, allow_
 
         steps: list[str] = []
         repo_root = _detect_git_repo_root()
-        if repo_root is not None and shutil.which("git"):
-            branch_res = _run_cmd(["git", "symbolic-ref", "--short", "HEAD"], cwd=repo_root, timeout_sec=10)
+        if repo_root is not None:
+            if not shutil.which("git"):
+                return {
+                    "ok": False,
+                    "stage": "engine",
+                    "code": "GIT_UNAVAILABLE",
+                    "error": "检测到当前为 Git 源码仓库模式，但系统未找到 git 命令，已中止升级（请安装 git 或改用 pip 安装包模式）。",
+                    "check": info,
+                }
+            try:
+                branch_res = _run_cmd(["git", "symbolic-ref", "--short", "HEAD"], cwd=repo_root, timeout_sec=10)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return {
+                    "ok": False,
+                    "stage": "engine",
+                    "code": "GIT_ERROR",
+                    "error": redact_secrets(f"检查 Git 分支失败：{exc}"),
+                    "check": info,
+                }
             cur_branch = (branch_res.stdout or "").strip() if branch_res.returncode == 0 else ""
             if cur_branch != "main":
                 return {
@@ -1120,7 +1305,16 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None, allow_
                     "error": f"当前 Git 仓库位于分支 '{cur_branch or 'detached HEAD'}'（非 main），已安全中止自动 pull（如需仅同步插件/网关，请使用“同步插件与网关”）。",
                     "check": info,
                 }
-            st = _run_cmd(["git", "status", "--porcelain"], cwd=repo_root, timeout_sec=15)
+            try:
+                st = _run_cmd(["git", "status", "--porcelain"], cwd=repo_root, timeout_sec=15)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return {
+                    "ok": False,
+                    "stage": "engine",
+                    "code": "GIT_STATUS_FAILED",
+                    "error": redact_secrets(f"无法检查 Git 工作区状态：{exc}"),
+                    "check": info,
+                }
             if st.returncode != 0:
                 return {
                     "ok": False,
@@ -1137,7 +1331,16 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None, allow_
                     "error": "检测到本地源码仓库存在未提交改动，已安全中止 git pull 升级（如需仅同步本机插件与网关，请点击“同步插件与网关”）。",
                     "check": info,
                 }
-            pull = _run_cmd(["git", "pull", "--ff-only", "origin", "main"], cwd=repo_root, timeout_sec=60)
+            try:
+                pull = _run_cmd(["git", "pull", "--ff-only", "origin", "main"], cwd=repo_root, timeout_sec=60)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return {
+                    "ok": False,
+                    "stage": "engine",
+                    "code": "GIT_PULL_FAILED",
+                    "error": redact_secrets(f"git pull 超时或执行异常：{exc}"),
+                    "check": info,
+                }
             if pull.returncode != 0:
                 return {
                     "ok": False,
@@ -1147,14 +1350,18 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None, allow_
                     "check": info,
                 }
             steps.append("已通过 git pull --ff-only 同步最新源码")
-            pip_res = _run_cmd(
-                [sys.executable, "-m", "pip", "install", "--no-deps", "--no-build-isolation", "-e", str(repo_root)],
-                timeout_sec=90,
-            )
-            if pip_res.returncode == 0:
-                steps.append("已刷新可编辑 Python 包元数据")
-            else:
-                steps.append("源码已同步（本地无 setuptools，已跳过可编辑元数据刷新）")
+            try:
+                pip_res = _run_cmd(
+                    [sys.executable, "-m", "pip", "install", "--no-deps", "--no-build-isolation", "-e", str(repo_root)],
+                    timeout_sec=90,
+                )
+                if pip_res.returncode == 0:
+                    steps.append("已刷新可编辑 Python 包元数据")
+                else:
+                    err_s = redact_secrets((pip_res.stderr or pip_res.stdout or "").strip())[:140]
+                    steps.append(f"源码已同步（可编辑包元数据刷新未执行：{err_s or 'pip 非零退出'}）")
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                steps.append(f"源码已同步（可编辑包元数据刷新超时/异常：{redact_secrets(str(exc))[:120]}）")
         else:
             assets = info.get("assets") or {}
             wheel = assets.get("wheel")
@@ -1185,11 +1392,39 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None, allow_
                         part_path.unlink(missing_ok=True)
                         raise SecurityError(f"文件 {whl_name} SHA-256 校验失败，已中止安装以保障安全。")
                     part_path.replace(whl_path)
-                    steps.append(f"已流式下载并通过 SHA-256 校验 {whl_name}")
-                    pip_res = _run_cmd(
-                        [sys.executable, "-m", "pip", "install", "--upgrade", "--no-deps", str(whl_path)],
-                        timeout_sec=120,
-                    )
+                    _, whl_ver = _inspect_wheel_metadata(whl_path)
+                    if not allow_downgrade and is_older_version(whl_ver, disk_ver_before):
+                        raise SecurityError(
+                            f"Wheel 内部版本 v{whl_ver} 低于本机版本 v{disk_ver_before}，已安全拒绝降级安装。"
+                        )
+                    if _parse_semver_strict(whl_ver) != _parse_semver_strict(latest_ver):
+                        raise SecurityError(
+                            f"Wheel 内部版本 v{whl_ver} 与发布标签 v{latest_ver} 不一致，已安全中止安装。"
+                        )
+                    steps.append(f"已流式下载并通过 SHA-256 与元数据校验 {whl_name}")
+                    try:
+                        pip_res = _run_cmd(
+                            [sys.executable, "-m", "pip", "install", "--upgrade", "--no-deps", str(whl_path)],
+                            timeout_sec=120,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        return {
+                            "ok": False,
+                            "stage": "install",
+                            "code": "INSTALL_TIMEOUT",
+                            "error": f"pip 安装超时（>{exc.timeout}s）。",
+                            "steps": steps,
+                            "check": info,
+                        }
+                    except OSError as exc:
+                        return {
+                            "ok": False,
+                            "stage": "install",
+                            "code": "PIP_INSTALL_FAILED",
+                            "error": redact_secrets(f"无法启动 pip 进程：{exc}"),
+                            "steps": steps,
+                            "check": info,
+                        }
                     if pip_res.returncode != 0:
                         err_txt = (pip_res.stderr or pip_res.stdout or "").strip()
                         code = "PEP668_EXTERNALLY_MANAGED" if "externally-managed-environment" in err_txt.lower() else "PIP_INSTALL_FAILED"
@@ -1274,12 +1509,30 @@ def download_desktop_update(
             }
 
         latest_ver = str(info.get("latest_version") or "").strip()
-        if desktop_version and latest_ver and not allow_downgrade and is_older_version(latest_ver, desktop_version):
+        if not latest_ver or _parse_semver_strict(latest_ver) is None:
+            return {
+                "ok": False,
+                "stage": "plan",
+                "code": "INVALID_VERSION",
+                "error": f"远端桌面端版本号非法（{latest_ver!r}），已拒绝下载。",
+            }
+        eff_desk_ver = str(desktop_version or "").strip()
+        if not eff_desk_ver:
+            eff_desk_ver = str(
+                info.get("desktop_version")
+                or ((info.get("components") or {}).get("desktop") or {}).get("version")
+                or ""
+            ).strip()
+        if not eff_desk_ver:
+            auto_desk = _detect_installed_desktop_component()
+            if auto_desk.get("installed") and auto_desk.get("version"):
+                eff_desk_ver = str(auto_desk.get("version") or "").strip()
+        if eff_desk_ver and not allow_downgrade and is_older_version(latest_ver, eff_desk_ver):
             return {
                 "ok": False,
                 "stage": "plan",
                 "code": "DOWNGRADE_BLOCKED",
-                "error": f"远端桌面端版本 v{latest_ver} 低于当前桌面端 v{desktop_version}，已默认拒绝降级。",
+                "error": f"远端桌面端版本 v{latest_ver} 低于当前桌面端 v{eff_desk_ver}，已默认拒绝降级。",
             }
 
         assets = info.get("assets") or {}
@@ -1326,8 +1579,7 @@ def download_desktop_update(
                         "sha256": expected_sha,
                         "sha256_verified": True,
                         "version": latest_ver,
-                        "flavor": str(desktop_flavor or "").strip().lower()
-                        or ("portable" if fname.lower().endswith("-portable.exe") else ("msi" if fname.lower().endswith(".msi") else "nsis")),
+                        "flavor": _infer_desktop_flavor(fname, desktop_flavor),
                         "release_url": info.get("release_url") or RELEASES_PAGE_URL,
                     }
             except OSError:
@@ -1351,21 +1603,7 @@ def download_desktop_update(
             part_path.unlink(missing_ok=True)
             raise
 
-        inferred_flavor = str(desktop_flavor or "").strip().lower()
-        if not inferred_flavor:
-            low_f = fname.lower()
-            if low_f.endswith("-portable.exe"):
-                inferred_flavor = "portable"
-            elif low_f.endswith(".msi"):
-                inferred_flavor = "msi"
-            elif low_f.endswith("-setup.exe"):
-                inferred_flavor = "nsis"
-            elif low_f.endswith(".dmg"):
-                inferred_flavor = "dmg"
-            elif low_f.endswith(".appimage"):
-                inferred_flavor = "appimage"
-            elif low_f.endswith(".deb"):
-                inferred_flavor = "deb"
+        inferred_flavor = _infer_desktop_flavor(fname, desktop_flavor)
 
         return {
             "ok": True,
@@ -1388,77 +1626,87 @@ def perform_full_upgrade(
     desktop_flavor: str = "",
     dest_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """One-click orchestrator: upgrade outdated engine/plugins/gateway AND download verified desktop installer if needed."""
-    info = (
-        check_result
-        if isinstance(check_result, dict)
-        else check_for_updates(desktop_version=desktop_version, desktop_flavor=desktop_flavor, force=True)
-    )
-    if not info.get("ok"):
+    """One-click orchestrator: upgrade outdated engine/plugins/gateway AND download verified desktop installer under one lock."""
+    with _upgrade_mutex():
+        info = (
+            check_result
+            if isinstance(check_result, dict)
+            else check_for_updates(desktop_version=desktop_version, desktop_flavor=desktop_flavor, force=True)
+        )
+        if not info.get("ok"):
+            return {
+                "ok": False,
+                "stage": "check",
+                "code": str(info.get("code") or "CHECK_FAILED"),
+                "error": info.get("error") or "无法连接 GitHub Releases 检查更新。",
+                "check": info,
+            }
+
+        comp = info.get("components") or {}
+        steps: list[str] = []
+        warnings: list[str] = []
+        engine_res: dict[str, Any] | None = None
+        desktop_res: dict[str, Any] | None = None
+
+        if comp.get("engine_update_available"):
+            engine_res = perform_engine_upgrade(check_result=info)
+            steps.extend(engine_res.get("steps") or [])
+            if not engine_res.get("ok"):
+                warnings.append(str(engine_res.get("error") or "引擎升级未完成"))
+        elif comp.get("needs_local_sync"):
+            engine_res = sync_local_components()
+            steps.extend(engine_res.get("steps") or [])
+            if not engine_res.get("ok"):
+                warnings.append(str(engine_res.get("error") or "插件与网关同步未完成"))
+        else:
+            steps.append(f"Python 引擎与插件已是最新（v{info.get('current_version')}）")
+
+        eff_desk_ver = str(desktop_version or (comp.get("desktop") or {}).get("version") or "").strip()
+        eff_desk_flv = str(desktop_flavor or (comp.get("desktop") or {}).get("flavor") or "").strip().lower()
+        if comp.get("desktop_update_available"):
+            try:
+                desktop_res = download_desktop_update(
+                    check_result=info,
+                    dest_dir=dest_dir,
+                    desktop_flavor=eff_desk_flv,
+                    desktop_version=eff_desk_ver,
+                )
+                if desktop_res.get("ok"):
+                    steps.append(f"已校验新版桌面端安装包：{desktop_res.get('filename')}")
+                else:
+                    warnings.append(str(desktop_res.get("error") or "桌面端安装包下载未完成"))
+            except SecurityError as exc:
+                desktop_res = {"ok": False, "code": "INTEGRITY_ERROR", "error": redact_secrets(str(exc))}
+                warnings.append(str(desktop_res["error"]))
+            except Exception as exc:
+                desktop_res = {"ok": False, "code": "DOWNLOAD_FAILED", "error": redact_secrets(str(exc))}
+                warnings.append(str(desktop_res["error"]))
+
+        engine_ok = engine_res is None or bool(engine_res.get("ok"))
+        desktop_ok = desktop_res is None or bool(desktop_res.get("ok"))
+        ok_all = engine_ok and desktop_ok
+        disk_ver_now, _ = _read_disk_engine_version()
+
+        if ok_all:
+            if desktop_res and desktop_res.get("ok"):
+                restart_hint = f"引擎/插件已就绪，新版桌面端安装包已下载并校验至：{desktop_res.get('path')}（在桌面端内点击“退出并启动安装程序”或双击该安装包即可覆盖旧版 .exe）。"
+            else:
+                restart_hint = "全部组件已更新完成。"
+        elif desktop_res and desktop_res.get("ok") and not engine_ok:
+            restart_hint = f"桌面端安装包已校验至 {desktop_res.get('path')}，但引擎/插件步骤失败：{'; '.join(warnings)}"
+        else:
+            restart_hint = "; ".join(warnings) if warnings else "部分组件升级未完成。"
+
         return {
-            "ok": False,
-            "stage": "check",
-            "code": str(info.get("code") or "CHECK_FAILED"),
-            "error": info.get("error") or "无法连接 GitHub Releases 检查更新。",
+            "ok": ok_all,
+            "stage": "complete" if ok_all else "partial",
+            "code": "OK" if ok_all else "PARTIAL_UPGRADE_FAILED",
+            "upgraded_to": disk_ver_now if engine_ok else info.get("current_version"),
+            "desktop_target_version": desktop_res.get("version") if (desktop_res and desktop_res.get("ok")) else "",
+            "steps": steps,
+            "warnings": warnings,
+            "error": "; ".join(warnings) if (warnings and not ok_all) else "",
+            "desktop_installer": desktop_res,
+            "restart_hint": restart_hint,
             "check": info,
         }
-
-    comp = info.get("components") or {}
-    steps: list[str] = []
-    warnings: list[str] = []
-    engine_res: dict[str, Any] | None = None
-    desktop_res: dict[str, Any] | None = None
-
-    if comp.get("engine_update_available"):
-        engine_res = perform_engine_upgrade(check_result=info)
-        steps.extend(engine_res.get("steps") or [])
-        if not engine_res.get("ok"):
-            warnings.append(str(engine_res.get("error") or "引擎升级未完成"))
-    elif comp.get("needs_local_sync"):
-        engine_res = sync_local_components()
-        steps.extend(engine_res.get("steps") or [])
-        if not engine_res.get("ok"):
-            warnings.append(str(engine_res.get("error") or "插件与网关同步未完成"))
-    else:
-        steps.append(f"Python 引擎与插件已是最新（v{info.get('current_version')}）")
-
-    eff_desk_ver = str(desktop_version or (comp.get("desktop") or {}).get("version") or "").strip()
-    eff_desk_flv = str(desktop_flavor or (comp.get("desktop") or {}).get("flavor") or "").strip().lower()
-    if comp.get("desktop_update_available"):
-        try:
-            desktop_res = download_desktop_update(
-                check_result=info,
-                dest_dir=dest_dir,
-                desktop_flavor=eff_desk_flv,
-                desktop_version=eff_desk_ver,
-            )
-            if desktop_res.get("ok"):
-                steps.append(f"已校验新版桌面端安装包：{desktop_res.get('filename')}")
-            else:
-                warnings.append(str(desktop_res.get("error") or "桌面端安装包下载未完成"))
-        except SecurityError as exc:
-            desktop_res = {"ok": False, "code": "INTEGRITY_ERROR", "error": redact_secrets(str(exc))}
-            warnings.append(str(desktop_res["error"]))
-        except Exception as exc:
-            desktop_res = {"ok": False, "code": "DOWNLOAD_FAILED", "error": redact_secrets(str(exc))}
-            warnings.append(str(desktop_res["error"]))
-
-    ok_all = (engine_res is None or bool(engine_res.get("ok"))) and (desktop_res is None or bool(desktop_res.get("ok")))
-    restart_hint = "全部组件已更新完成。"
-    if desktop_res and desktop_res.get("ok"):
-        restart_hint = f"引擎/插件已就绪，新版桌面端安装包已下载并校验至：{desktop_res.get('path')}（在桌面端内点击“退出并启动安装程序”或双击该安装包即可覆盖旧版 .exe）。"
-    elif warnings:
-        restart_hint = "; ".join(warnings)
-
-    return {
-        "ok": ok_all,
-        "stage": "complete" if ok_all else "partial",
-        "code": "OK" if ok_all else "PARTIAL_UPGRADE_FAILED",
-        "upgraded_to": info.get("latest_version"),
-        "steps": steps,
-        "warnings": warnings,
-        "error": "; ".join(warnings) if (warnings and not ok_all) else "",
-        "desktop_installer": desktop_res,
-        "restart_hint": restart_hint,
-        "check": info,
-    }

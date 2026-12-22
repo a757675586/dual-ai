@@ -507,7 +507,7 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
-  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.3";
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.4";
   if (isDesktop) document.body.classList.add("is-desktop");
 
   const storedTheme = (() => {
@@ -7712,11 +7712,15 @@ export function mountDualAIGlassUI(bridge) {
             return;
           }
           if (Array.isArray(engRes.steps)) stepMsgs.push(...engRes.steps);
-        } else if (comp.needs_local_sync) {
+        } else if (info.needs_local_sync || comp.needs_local_sync) {
           const syncRes = await bridge.runUpgrade("sync_local");
-          if (syncRes && Array.isArray(syncRes.steps)) stepMsgs.push(...syncRes.steps);
+          if (!syncRes || !syncRes.ok) {
+            state.updateBanner = { ok: false, text: (syncRes && syncRes.error) || L("插件与网关同步未完成。", "Local plugin/gateway sync failed.") };
+            return;
+          }
+          if (Array.isArray(syncRes.steps)) stepMsgs.push(...syncRes.steps);
         }
-        if (comp.desktop_update_available || (info.assets && info.assets.desktop)) {
+        if (comp.desktop_update_available) {
           const deskRes = await bridge.runUpgrade("desktop");
           if (!deskRes || !deskRes.ok) {
             state.updateBanner = { ok: false, text: (deskRes && deskRes.error) || L("桌面端下载失败。", "Desktop download failed.") };
@@ -7737,7 +7741,9 @@ export function mountDualAIGlassUI(bridge) {
               ok: true,
               text:
                 (launchRes && launchRes.message) ||
-                L("已校验并启动安装程序，旧版桌面端即将自动退出以完成覆盖安装。", "Verified and launched installer; desktop app will exit to finish upgrading."),
+                (launchRes && launchRes.portable
+                  ? L("便携版已校验并打开所在文件夹，请先退出当前桌面端后手动替换。", "Portable build verified and revealed; exit and replace manually.")
+                  : L("已校验并启动安装程序，旧版桌面端即将自动退出以完成覆盖安装。", "Verified and launched installer; desktop app will exit to finish upgrading.")),
             };
             return;
           }

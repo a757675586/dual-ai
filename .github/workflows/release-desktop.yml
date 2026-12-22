@@ -7,22 +7,105 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v1.5.3)"
+        description: "Release tag name (e.g. v1.5.4)"
         required: false
         default: ""
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  resolve-ref:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve canonical release tag & commit SHA
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+            if [ -n "$TAG" ]; then
+              if ! git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null; then
+                echo "ERROR: Requested tag '$TAG' does not exist in git repository." >&2
+                exit 1
+              fi
+              SHA="$(git rev-parse "refs/tags/$TAG^{commit}")"
+              SHOULD_PUBLISH="true"
+            else
+              TAG="$REF_NAME"
+              SHA="$(git rev-parse HEAD)"
+              SHOULD_PUBLISH="false"
+            fi
+          else
+            TAG="$REF_NAME"
+            SHA="$(git rev-parse HEAD)"
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              SHOULD_PUBLISH="true"
+            else
+              SHOULD_PUBLISH="false"
+            fi
+          fi
+          VERSION="${TAG#v}"
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9._-]+$ ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=$TAG sha=$SHA version=$VERSION prerelease=$IS_PRE publish=$SHOULD_PUBLISH"
+
   verify-and-pack-python:
+    needs: [resolve-ref]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.sha }}
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Verify package versions match release tag
+        if: needs.resolve-ref.outputs.should_publish == 'true'
+        env:
+          EXPECTED_VER: ${{ needs.resolve-ref.outputs.version }}
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, re
+          exp = os.environ["EXPECTED_VER"].strip()
+          init_txt = pathlib.Path("src/dual_ai/__init__.py").read_text(encoding="utf-8")
+          m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', init_txt, re.M)
+          assert m and m.group(1) == exp, f"__init__.py version {m.group(1) if m else None} != tag {exp}"
+          tauri = json.loads(pathlib.Path("desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+          assert str(tauri.get("version")) == exp, f"tauri.conf.json version {tauri.get('version')} != tag {exp}"
+          print(f"Verified source versions match tag v{exp}")
+          PY
 
       - name: Run full pytest suite
         run: |
@@ -33,7 +116,7 @@ jobs:
       - name: Build Python sdist & wheel
         run: |
           python -m build --outdir dist
-          python -c "import glob, zipfile; whl = glob.glob('dist/*.whl')[0]; names = set(zipfile.ZipFile(whl).namelist()); required = {'dual_ai/assets/logo.png', 'dual_ai/assets/icon_48.png', 'dual_ai/assets/logo.svg', 'dual_ai/hud/static/mcp_app.html', 'dual_ai/hud/static/index.html'}; missing = required - names; assert not missing, f'Missing wheel assets: {missing}'"
+          python -c "import glob, zipfile; whls = glob.glob('dist/*.whl'); assert len(whls) == 1, f'Expected 1 wheel, got {whls}'; names = set(zipfile.ZipFile(whls[0]).namelist()); required = {'dual_ai/assets/logo.png', 'dual_ai/assets/icon_48.png', 'dual_ai/assets/logo.svg', 'dual_ai/hud/static/mcp_app.html', 'dual_ai/hud/static/index.html'}; missing = required - names; assert not missing, f'Missing wheel assets: {missing}'"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -41,6 +124,7 @@ jobs:
           path: dist/*
 
   build-desktop-core:
+    needs: [resolve-ref]
     strategy:
       fail-fast: false
       matrix:
@@ -56,6 +140,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.sha }}
 
       - name: Install Linux Tauri dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -70,6 +156,10 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri
+
+      - name: Run Rust unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test --lib
 
       - name: Install prebuilt Tauri CLI v2
         uses: taiki-e/install-action@v2
@@ -103,39 +193,151 @@ jobs:
             desktop/src-tauri/target/**/bundle/appimage/*.AppImage
             desktop/src-tauri/target/**/bundle/deb/*.deb
             desktop/release-stage/*.exe
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   publish-release:
-    needs: [verify-and-pack-python, build-desktop-core]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    needs: [resolve-ref, verify-and-pack-python, build-desktop-core]
+    if: needs.resolve-ref.outputs.should_publish == 'true'
+    concurrency:
+      group: release-publish-latest
+      cancel-in-progress: false
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ needs.resolve-ref.outputs.tag }}
+      IS_PRE: ${{ needs.resolve-ref.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.sha }}
 
-      - name: Download Python & core desktop artifacts
+      - name: Download Python artifact
         uses: actions/download-artifact@v4
         with:
-          path: release-artifacts
+          name: python-dist
+          path: release-artifacts/python-dist
 
-      - name: Flatten release assets & compute SHA256SUMS
+      - name: Download Windows desktop artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-windows-x64
+          path: release-artifacts/desktop-windows-x64
+
+      - name: Download Linux desktop artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-linux-x64
+          path: release-artifacts/desktop-linux-x64
+
+      - name: Flatten core assets, preserve existing DMG sums & compute SHA256SUMS
         run: |
           mkdir -p release-files
-          find release-artifacts -type f -exec cp {} release-files/ \;
-          cd release-files
-          sha256sum * > SHA256SUMS.txt
-          ls -lh
+          python3 - <<'PY'
+          import hashlib, pathlib, shutil, subprocess, os
+
+          art = pathlib.Path("release-artifacts")
+          out = pathlib.Path("release-files")
+          seen = set()
+          for src in sorted(art.rglob("*")):
+              if not src.is_file():
+                  continue
+              if src.name in seen:
+                  raise SystemExit(f"Duplicate release asset filename: {src.name}")
+              seen.add(src.name)
+              shutil.copy2(src, out / src.name)
+
+          names = sorted(p.name for p in out.iterdir() if p.is_file())
+          assert any(n.endswith(".whl") for n in names), f"Missing Python wheel in {names}"
+          assert any(n.endswith("-setup.exe") for n in names), f"Missing Windows NSIS installer in {names}"
+          assert any(n.endswith(".msi") for n in names), f"Missing Windows MSI installer in {names}"
+          assert any(n.endswith("-portable.exe") for n in names), f"Missing Windows portable exe in {names}"
+          assert any(n.endswith(".AppImage") for n in names), f"Missing Linux AppImage in {names}"
+          assert any(n.endswith(".deb") for n in names), f"Missing Linux deb in {names}"
+
+          entries = {}
+          # Preserve existing remote DMG checksums when re-running stage 1 on an existing release
+          prev_dir = pathlib.Path("prev-sums")
+          prev_dir.mkdir(exist_ok=True)
+          dl = subprocess.run(
+              ["gh", "release", "download", os.environ["RELEASE_TAG"], "--repo", os.environ["GITHUB_REPOSITORY"], "-p", "SHA256SUMS.txt", "--dir", str(prev_dir), "--clobber"],
+              capture_output=True, text=True,
+          )
+          prev_file = prev_dir / "SHA256SUMS.txt"
+          if dl.returncode == 0 and prev_file.is_file():
+              for line in prev_file.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split(None, 1)
+                  if len(parts) == 2 and len(parts[0]) == 64:
+                      fname = parts[1].lstrip("*").strip()
+                      if fname.lower().endswith(".dmg"):
+                          entries[fname] = parts[0].lower()
+
+          for p in sorted(out.iterdir()):
+              if p.is_file() and p.name != "SHA256SUMS.txt":
+                  entries[p.name] = hashlib.sha256(p.read_bytes()).hexdigest().lower()
+
+          (out / "SHA256SUMS.txt").write_text(
+              "\n".join(f"{digest}  {fname}" for fname, digest in sorted(entries.items())) + "\n",
+              encoding="utf-8",
+          )
+          print(f"Prepared {len(names)} core assets + SHA256SUMS.txt ({len(entries)} entries)")
+          PY
+          ls -lh release-files
 
       - name: Publish GitHub Release (Python + Windows + Linux)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: "Dual AI Swarm ${{ inputs.tag || github.ref_name }}"
+          tag_name: ${{ needs.resolve-ref.outputs.tag }}
+          name: "Dual AI Swarm ${{ needs.resolve-ref.outputs.tag }}"
           generate_release_notes: true
           draft: false
-          prerelease: false
+          prerelease: ${{ needs.resolve-ref.outputs.is_prerelease == 'true' }}
+          make_latest: "false"
           files: release-files/*
 
+      - name: Safely promote Latest release only for higher stable SemVer
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          is_pre = os.environ["IS_PRE"].strip().lower() == "true"
+          repo = os.environ["GITHUB_REPOSITORY"].strip()
+          if is_pre:
+              print(f"Tag {tag} is a prerelease; keeping existing Latest unchanged.")
+              raise SystemExit(0)
+
+          def parse_ver(s):
+              m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", str(s or "").strip())
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          cur_v = parse_ver(tag)
+          if cur_v is None:
+              print(f"Tag {tag} is not a stable SemVer; skipping Latest promotion.")
+              raise SystemExit(0)
+
+          res = subprocess.run(
+              ["gh", "api", f"repos/{repo}/releases/latest"],
+              capture_output=True, text=True,
+          )
+          latest_v = None
+          latest_tag = ""
+          if res.returncode == 0:
+              data = json.loads(res.stdout)
+              latest_tag = str(data.get("tag_name") or "").strip()
+              latest_v = parse_ver(latest_tag)
+
+          if latest_v is None or cur_v >= latest_v:
+              subprocess.run(
+                  ["gh", "release", "edit", tag, "--repo", repo, "--latest"],
+                  check=True,
+              )
+              print(f"Promoted {tag} to Latest (previous: {latest_tag or 'none'}).")
+          else:
+              print(f"Keeping newer release {latest_tag} as Latest (current publish is older {tag}).")
+          PY
+
   build-desktop-macos:
+    needs: [resolve-ref]
     strategy:
       fail-fast: false
       matrix:
@@ -154,6 +356,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.sha }}
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -185,15 +389,15 @@ jobs:
           name: desktop-${{ matrix.name }}
           path: |
             desktop/src-tauri/target/**/bundle/dmg/*.dmg
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   attach-macos-assets:
-    needs: [publish-release, build-desktop-macos]
-    if: always() && needs.publish-release.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
+    needs: [resolve-ref, publish-release, build-desktop-macos]
+    if: always() && needs.publish-release.result == 'success' && needs.resolve-ref.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ needs.resolve-ref.outputs.tag }}
     steps:
       - name: Download macOS artifacts if available
         uses: actions/download-artifact@v4
@@ -204,6 +408,7 @@ jobs:
 
       - name: Merge SHA256SUMS and upload macOS DMG assets
         run: |
+          set -euo pipefail
           mkdir -p macos-files
           if [ -d macos-artifacts ]; then
             find macos-artifacts -type f -name '*.dmg' -exec cp {} macos-files/ \;
@@ -214,22 +419,30 @@ jobs:
           fi
           gh release download "$RELEASE_TAG" --repo "${{ github.repository }}" -p "SHA256SUMS.txt" --dir macos-files --clobber
           python3 - <<'PY'
-          import hashlib, pathlib
+          import hashlib, pathlib, re
           root = pathlib.Path("macos-files")
           sums_path = root / "SHA256SUMS.txt"
           entries = {}
+          hex_re = re.compile(r"^[0-9a-f]{64}$")
           if sums_path.is_file():
               for line in sums_path.read_text(encoding="utf-8").splitlines():
                   s = line.strip()
                   if not s:
                       continue
                   parts = s.split(None, 1)
-                  if len(parts) == 2:
-                      entries[parts[1].lstrip("*").strip()] = parts[0].lower()
-          for dmg in sorted(root.glob("*.dmg")):
+                  if len(parts) != 2 or not hex_re.match(parts[0].lower()):
+                      raise SystemExit(f"Malformed SHA256SUMS.txt line: {line}")
+                  fname = parts[1].lstrip("*").strip()
+                  digest = parts[0].lower()
+                  if fname in entries and entries[fname] != digest:
+                      raise SystemExit(f"Conflicting checksum for {fname}")
+                  entries[fname] = digest
+          dmgs = sorted(root.glob("*.dmg"))
+          for dmg in dmgs:
               entries[dmg.name] = hashlib.sha256(dmg.read_bytes()).hexdigest().lower()
           lines = [f"{digest}  {fname}" for fname, digest in sorted(entries.items())]
           sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
           print("Updated SHA256SUMS.txt with", len(entries), "entries")
           PY
-          gh release upload "$RELEASE_TAG" macos-files/*.dmg macos-files/SHA256SUMS.txt --repo "${{ github.repository }}" --clobber
+          gh release upload "$RELEASE_TAG" macos-files/*.dmg --repo "${{ github.repository }}" --clobber
+          gh release upload "$RELEASE_TAG" macos-files/SHA256SUMS.txt --repo "${{ github.repository }}" --clobber

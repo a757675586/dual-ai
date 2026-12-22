@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -30,7 +32,7 @@ from dual_ai.provider_store import (
     upsert_provider,
 )
 from dual_ai.router import ROUTES
-from dual_ai.security import redact_obj, redact_secrets
+from dual_ai.security import SecurityError, redact_obj, redact_secrets
 from dual_ai.types import EFFORT_LEVELS
 from dual_ai.usage_store import get_usage_summary, reset_usage
 
@@ -240,7 +242,7 @@ def _handle_gateway(argv: list[str]) -> int:
         default="serve",
         choices=("serve", "status", "start", "ensure", "stop", "restart", "save-settings", "generate-token", "get-token", "install-hooks"),
     )
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--quiet", action="store_true")
     opts = parser.parse_args(argv)
@@ -250,7 +252,7 @@ def _handle_gateway(argv: list[str]) -> int:
             cfg = load_config()
             gw_cfg = cfg.get("gateway") or {}
             port = opts.port if opts.port > 0 else int(gw_cfg.get("port") or DEFAULT_GATEWAY_PORT)
-            host = opts.host or str(gw_cfg.get("host") or "127.0.0.1")
+            host = (opts.host or "").strip() or str(gw_cfg.get("host") or "127.0.0.1")
             srv = DualAIGatewayServer(host=host, port=port)
             if not opts.quiet:
                 print(
@@ -258,6 +260,7 @@ def _handle_gateway(argv: list[str]) -> int:
                     f"  OpenAI   : http://{srv.host}:{srv.port}/v1\n"
                     f"  Gemini   : http://{srv.host}:{srv.port}/v1beta\n"
                     f"  Anthropic: http://{srv.host}:{srv.port}",
+                    file=sys.stderr,
                     flush=True,
                 )
             srv.start(background=False)
@@ -265,7 +268,10 @@ def _handle_gateway(argv: list[str]) -> int:
         if opts.action == "save-settings":
             raw = sys.stdin.read().lstrip("\ufeff")
             payload = json.loads(raw) if raw.strip() else {}
-            res = apply_runtime_settings(payload if isinstance(payload, dict) else {})
+            if not isinstance(payload, dict):
+                _print_json({"ok": False, "error": "save-settings 需要 JSON 对象作为输入。"})
+                return 2
+            res = apply_runtime_settings(payload)
             _print_json(res)
             return 0 if res.get("ok") else 1
         action_map = {
@@ -290,20 +296,23 @@ def _handle_upgrade(argv: list[str], *, default_apply: bool = False) -> int:
         sync_local_components,
     )
 
-    parser = argparse.ArgumentParser(prog="dual-ai upgrade", description="检查 GitHub Releases 新版本并安全升级（SHA-256 校验）。")
-    parser.add_argument("--check", action="store_true", help="仅检查最新版本号、组件漂移与更新日志，不执行升级")
-    parser.add_argument("--apply", action="store_true", help="执行引擎与插件一键升级")
-    parser.add_argument("--all", action="store_true", help="一站式升级全部过旧组件（引擎 + 插件 + 网关，并自动下载校验桌面端安装包）")
-    parser.add_argument("--sync-local", action="store_true", help="独立同步已安装的宿主插件并核验热重启本地网关（不执行 git pull）")
-    parser.add_argument("--download-desktop", action="store_true", help="流式下载并 SHA-256 校验匹配的桌面端安装包到私有更新目录")
+    prog_name = "dual-ai upgrade" if default_apply else "dual-ai update"
+    parser = argparse.ArgumentParser(prog=prog_name, description="检查 GitHub Releases 新版本并安全升级（SHA-256 校验）。")
+    action_grp = parser.add_mutually_exclusive_group()
+    action_grp.add_argument("--check", action="store_true", help="仅检查最新版本号、组件漂移与更新日志，不执行升级")
+    action_grp.add_argument("--apply", action="store_true", help="执行引擎与插件一键升级")
+    action_grp.add_argument("--all", action="store_true", help="一站式升级全部过旧组件（引擎 + 插件 + 网关，并自动下载校验桌面端安装包）")
+    action_grp.add_argument("--sync-local", action="store_true", help="独立同步已安装的宿主插件并核验热重启本地网关（不执行 git pull）")
+    action_grp.add_argument("--download-desktop", action="store_true", help="流式下载并 SHA-256 校验匹配的桌面端安装包到私有更新目录")
     parser.add_argument("--force", action="store_true", help="跳过本地 ETag/TTL 缓存强制向 GitHub 检查最新 Release")
     parser.add_argument("--desktop-version", default="", help="由桌面端传入的当前运行版本号，用于精确组件漂移检测")
     parser.add_argument("--desktop-flavor", default="", help="由桌面端传入的当前安装形态（nsis/msi/portable/dmg/appimage/deb）")
     parser.add_argument("--download-dir", default="", help="可选覆盖桌面端安装包下载目录（默认 ~/.dual-ai/updates）")
+    parser.add_argument("--json", action="store_true", help="输出 JSON（默认已为 JSON）")
     opts = parser.parse_args(argv)
     try:
         if opts.all:
-            dest = Path(opts.download_dir) if str(opts.download_dir or "").strip() else None
+            dest = Path(opts.download_dir).expanduser() if str(opts.download_dir or "").strip() else None
             res = perform_full_upgrade(
                 desktop_version=str(opts.desktop_version or ""),
                 desktop_flavor=str(opts.desktop_flavor or ""),
@@ -316,7 +325,7 @@ def _handle_upgrade(argv: list[str], *, default_apply: bool = False) -> int:
             _print_json(redact_obj(res))
             return 0 if res.get("ok") else 1
         if opts.download_desktop:
-            dest = Path(opts.download_dir) if str(opts.download_dir or "").strip() else None
+            dest = Path(opts.download_dir).expanduser() if str(opts.download_dir or "").strip() else None
             res = download_desktop_update(
                 dest_dir=dest,
                 desktop_flavor=str(opts.desktop_flavor or ""),
@@ -378,15 +387,21 @@ def _handle_uninstall(argv: list[str]) -> int:
 
 def _handle_models(argv: list[str]) -> int:
     try:
-        if argv and argv[0] == "sync":
+        parser = argparse.ArgumentParser(prog="dual-ai models", description="查看或同步多渠道模型注册表。")
+        parser.add_argument("action", nargs="?", default="list", choices=("list", "sync"))
+        parser.add_argument("--refresh", action="store_true", help="实时探测各渠道并刷新模型列表")
+        parser.add_argument("--no-force", action="store_true", help="同步时允许复用近期缓存")
+        parser.add_argument("--json", action="store_true", help="输出 JSON（默认已为 JSON）")
+        opts = parser.parse_args(argv)
+        if opts.action == "sync":
             from dual_ai.gateway import get_gateway_runtime_status
 
-            force = "--no-force" not in argv[1:]
+            force = not opts.no_force
             orch = DualAIOrchestrator(load_config())
             reg = orch.sync_models(force=force)
             _print_json({"ok": True, "registry": reg, "runtime": get_gateway_runtime_status()})
             return 0
-        do_refresh = "--refresh" in argv
+        do_refresh = bool(opts.refresh)
         cfg = load_config()
         if do_refresh:
             orch = DualAIOrchestrator(cfg)
@@ -578,6 +593,21 @@ def _handle_goal(argv: list[str], *, default_leader: str = "cli") -> int:
             if not gid or not opts.criterion or not opts.command:
                 _print_json({"ok": False, "error": "verify 需要提供 <goal_id> --criterion <C_ID> --command <CMD>"})
                 return 2
+            if opts.dry_run:
+                _print_json(
+                    redact_obj(
+                        {
+                            "ok": True,
+                            "dry_run": True,
+                            "goal_id": gid,
+                            "criterion_id": opts.criterion,
+                            "command": opts.command,
+                            "cwd": os.getcwd(),
+                            "message": "预演模式：未执行本机验证命令。",
+                        }
+                    )
+                )
+                return 0
             res = orch.goal_verify(gid, criterion_id=opts.criterion, command=opts.command, cwd=os.getcwd())
             _print_json(redact_obj(res))
             return 0 if res.get("ok") else 1
@@ -785,26 +815,44 @@ def _handle_memory(argv: list[str]) -> int:
             mdl = str(opts.model or "").strip()
             tc = str(opts.task_class or "auto").strip()
             rid = str(opts.run_id or "").strip()
-            # Auto-fill from the latest completed /dual-ai run if model or run_id was omitted
+            # Auto-fill from matching / latest completed /dual-ai run without cross-run model contamination
             if not mdl or not rid:
                 try:
                     from dual_ai.events import list_run_history, load_run_events
 
-                    for h in list_run_history(limit=8):
-                        if str(h.get("source") or "") != "dual":
-                            continue
-                        cand_rid = str(h.get("run_id") or "")
-                        if not rid and cand_rid:
-                            rid = cand_rid
-                        if not mdl and cand_rid:
+                    if rid:
+                        for ev in reversed(load_run_events(rid)):
+                            m_ev = str(ev.get("model") or "").strip()
+                            if m_ev:
+                                mdl = m_ev
+                                break
+                        if tc == "auto":
+                            for h in list_run_history(limit=20):
+                                if str(h.get("run_id") or "") == rid and h.get("mode"):
+                                    tc = str(h.get("mode") or "auto")
+                                    break
+                    else:
+                        for h in list_run_history(limit=12):
+                            if str(h.get("source") or "") != "dual":
+                                continue
+                            if str(h.get("status") or "") not in ("completed", "done", "error", ""):
+                                continue
+                            cand_rid = str(h.get("run_id") or "")
+                            if not cand_rid:
+                                continue
+                            cand_mdl = ""
                             for ev in reversed(load_run_events(cand_rid)):
                                 m_ev = str(ev.get("model") or "").strip()
                                 if m_ev:
-                                    mdl = m_ev
+                                    cand_mdl = m_ev
                                     break
-                        if tc == "auto" and h.get("mode"):
-                            tc = str(h.get("mode") or "auto")
-                        if mdl and rid:
+                            if not mdl and not cand_mdl:
+                                continue
+                            rid = cand_rid
+                            if not mdl:
+                                mdl = cand_mdl
+                            if tc == "auto" and h.get("mode"):
+                                tc = str(h.get("mode") or "auto")
                             break
                 except Exception:
                     pass
@@ -821,6 +869,7 @@ def _handle_memory(argv: list[str]) -> int:
                     shell=True,
                     cwd=os.getcwd(),
                     env=host_env,
+                    stdin=_sp.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -845,11 +894,32 @@ def _handle_memory(argv: list[str]) -> int:
                 verify_cmd=cmd_str,
                 exit_code=rc,
             )
-            _print_json(redact_obj({**res, "output_tail": tail_out, "evolution": get_evolution_stats()}))
-            return 0 if res.get("ok") else 1
+            recorded_ok = bool(res.get("ok"))
+            out_payload = {
+                **res,
+                "ok": bool(passed and recorded_ok),
+                "passed": passed,
+                "recorded": recorded_ok,
+                "exit_code": rc,
+                "output_tail": tail_out,
+                "evolution": get_evolution_stats(),
+            }
+            _print_json(redact_obj(out_payload))
+            if rc == 124:
+                return 124
+            return 0 if (passed and recorded_ok) else 1
         if opts.action in ("pause", "resume"):
             new_paused = opts.action == "pause"
-            apply_runtime_settings({"routing": {"learning_paused": new_paused}})
+            save_res = apply_runtime_settings({"routing": {"learning_paused": new_paused}})
+            if isinstance(save_res, dict) and not save_res.get("ok", True):
+                _print_json(
+                    {
+                        "ok": False,
+                        "error": redact_secrets(str(save_res.get("error") or "保存习惯学习开关失败")),
+                        "evolution": redact_obj(get_evolution_stats()),
+                    }
+                )
+                return 1
             _print_json({"ok": True, "learning_paused": new_paused, "evolution": redact_obj(get_evolution_stats())})
             return 0
         return 1
@@ -912,10 +982,20 @@ def _handle_profile(argv: list[str]) -> int:
             _print_json(redact_obj({"ok": True, "snapshots": list_profile_snapshots()}))
             return 0
         if opts.action == "export":
+            if opts.target and (os.environ.get("DUAL_AI_WORKER") or os.environ.get("DUAL_AI_HOST_EXEC")):
+                _print_json({"ok": False, "error": "安全隔离：禁止在协作者或 HOST_EXEC 子进程中将配置包写入磁盘文件。"})
+                return 1
             res = export_profile_bundle()
             if opts.target:
                 out_p = Path(opts.target).expanduser().resolve()
-                out_p.write_text(json.dumps(res["bundle"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                tmp_p = out_p.with_name(f".{out_p.name}.{os.getpid()}.tmp")
+                try:
+                    tmp_p.write_text(json.dumps(res["bundle"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    tmp_p.replace(out_p)
+                except Exception:
+                    tmp_p.unlink(missing_ok=True)
+                    raise
                 _print_json(redact_obj({"ok": True, "written_path": str(out_p), "bundle": res["bundle"]}))
             else:
                 _print_json(redact_obj(res))
@@ -926,6 +1006,9 @@ def _handle_profile(argv: list[str]) -> int:
             return 1
 
         if opts.action == "create":
+            if opts.budget_usd is not None and (not math.isfinite(opts.budget_usd) or opts.budget_usd < 0):
+                _print_json({"ok": False, "error": "monthly_budget_usd 必须为非负有限数值。"})
+                return 2
             res = create_profile(
                 name=opts.name or opts.target,
                 role_preset=opts.role,
@@ -947,11 +1030,11 @@ def _handle_profile(argv: list[str]) -> int:
             _print_json(redact_obj({**res, "identity": get_identity_summary()}))
             return 0 if res.get("ok") else 1
         if opts.action in ("preview-import", "import"):
-            raw_json = opts.bundle_json.strip()
+            raw_json = opts.bundle_json.lstrip("\ufeff").strip()
             if not raw_json and opts.target:
-                raw_json = Path(opts.target).expanduser().read_text(encoding="utf-8")
+                raw_json = Path(opts.target).expanduser().read_text(encoding="utf-8-sig").strip()
             elif not raw_json and not sys.stdin.isatty():
-                raw_json = sys.stdin.read().strip()
+                raw_json = sys.stdin.read().lstrip("\ufeff").strip()
             if not raw_json:
                 _print_json({"ok": False, "error": "请提供配置包 JSON 文件路径或 --bundle-json。"})
                 return 2
@@ -1011,6 +1094,9 @@ def _handle_key(argv: list[str]) -> int:
             return 1
 
         if opts.action == "create":
+            if opts.quota_usd is not None and (not math.isfinite(opts.quota_usd) or opts.quota_usd < 0):
+                _print_json({"ok": False, "error": "quota_usd 必须为非负有限数值。"})
+                return 2
             allow_list = [m.strip() for m in (opts.models or "").split(",") if m.strip()]
             res = create_virtual_key(
                 name=opts.name or opts.target,
@@ -1049,9 +1135,9 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
         print(f"dual-ai-swarm {__version__}")
         return
 
-    # Sync official Antigravity sidebar titles ONLY for non-latency-sensitive invocations (never block --version/mcp/hook/emit!)
+    # Sync official Antigravity sidebar titles ONLY for non-latency-sensitive invocations (never block --version/--help/mcp/hook/emit!)
     if (
-        (not args or args[0] not in ("mcp", "hook", "emit"))
+        (not args or (args[0] not in ("mcp", "hook", "emit") and "-h" not in args and "--help" not in args))
         and os.environ.get("ANTIGRAVITY_LS_ADDRESS")
         and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
         and not os.environ.get("PYTEST_CURRENT_TEST")
@@ -1105,6 +1191,11 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
         if sub == "key":
             sys.exit(_handle_key(rest))
         if sub == "mcp":
+            mcp_parser = argparse.ArgumentParser(
+                prog="dual-ai mcp",
+                description="启动 Dual AI Swarm 标准输入输出 (stdio) MCP 服务器。",
+            )
+            mcp_parser.parse_args(rest)
             from dual_ai.mcp_server import serve_mcp_stdio
 
             stuck = serve_mcp_stdio()
