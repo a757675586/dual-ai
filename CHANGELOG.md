@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.5.3 — Evolution UX Upgrade (Everyday Verify-Run, Workspace Labels, Shadow Previews) & Resilient Two-Stage Releases
+
+### Highlights
+- **Everyday `HOST_EXEC` Verification Entry (`src/dual_ai/experience_store.py`, `src/dual_ai/cli.py`)**:
+  - Added `dual-ai memory verify-run --cmd "pytest -q"` and `record_everyday_verified_outcome()` so everyday `/dual-ai` tasks can record genuine `HOST_EXEC` verified samples (idempotent on `run_id`, blocked inside `DUAL_AI_WORKER` / `DUAL_AI_HOST_EXEC`, auto-filling latest `/dual-ai` run context) and advance the ladder to `L3`/`L4`.
+- **Distinct Workspace Labels & Shadow Routing Previews (`src/dual_ai/experience_store.py`, `apps/mcp-app/src/ui_core.js`, `apps/mcp-app/src/glass.css`)**:
+  - Persisted privacy-safe folder basenames in `~/.dual-ai/scope_labels.json` (`当前 · <name>` vs `其他项目 #<hash>`) to eliminate duplicate identical `"当前项目"` badges across separate workspaces.
+  - Added `list_shadow_routing_previews()` and `next_step_hints` in Settings **Evolution & Memory**: shows exact days/sessions countdown to Habit Inbox, `0/5` verified progress with a copyable verify command, and concrete `±20%` routing weight delta previews with one-click switch to Active mode once `verified_samples >= 5`.
+- **Resilient Two-Stage Release Pipeline (`.github/workflows/release-desktop.yml`)**:
+  - Split desktop releases into core (`windows-x64` + `linux-x64`) and macOS (`macos-arm64` + `macos-x64`): Python + Windows + Linux publish immediately upon completion (~5 min), and macOS `.dmg` assets append cleanly with merged `SHA256SUMS.txt` without ever blocking core releases when free macOS runners queue out.
+- **Tests**:
+  - Added `test_evolution_ux_workspace_labels_everyday_verify_run_and_shadow_previews`; full suite **101/101 pytest**, **3/3 Rust**, **55/55 Python 3.10 AST clean**.
+
 ## v1.5.2 — Hardened Auto-Upgrade, Multi-Component Drift Detection & One-Click Desktop Handoff
 
 ### Highlights

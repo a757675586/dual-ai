@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v1.0.0)"
+        description: "Release tag name (e.g. v1.5.3)"
         required: false
         default: ""
 
@@ -40,26 +40,16 @@ jobs:
           name: python-dist
           path: dist/*
 
-  build-desktop:
+  build-desktop-core:
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: windows-x64
             platform: windows-latest
-            rust_target: ""
             tauri_args: "--bundles msi,nsis"
-          - name: macos-arm64
-            platform: macos-latest
-            rust_target: "aarch64-apple-darwin"
-            tauri_args: "--target aarch64-apple-darwin --bundles dmg"
-          - name: macos-x64
-            platform: macos-latest
-            rust_target: "x86_64-apple-darwin"
-            tauri_args: "--target x86_64-apple-darwin --bundles dmg"
           - name: linux-x64
             platform: ubuntu-22.04
-            rust_target: ""
             tauri_args: "--bundles deb,appimage"
 
     runs-on: ${{ matrix.platform }}
@@ -75,8 +65,6 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_target }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -112,20 +100,19 @@ jobs:
           path: |
             desktop/src-tauri/target/**/bundle/msi/*.msi
             desktop/src-tauri/target/**/bundle/nsis/*.exe
-            desktop/src-tauri/target/**/bundle/dmg/*.dmg
             desktop/src-tauri/target/**/bundle/appimage/*.AppImage
             desktop/src-tauri/target/**/bundle/deb/*.deb
             desktop/release-stage/*.exe
           if-no-files-found: ignore
 
   publish-release:
-    needs: [verify-and-pack-python, build-desktop]
+    needs: [verify-and-pack-python, build-desktop-core]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download all artifacts
+      - name: Download Python & core desktop artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
@@ -138,7 +125,7 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           ls -lh
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (Python + Windows + Linux)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
@@ -147,3 +134,102 @@ jobs:
           draft: false
           prerelease: false
           files: release-files/*
+
+  build-desktop-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            platform: macos-latest
+            rust_target: "aarch64-apple-darwin"
+            tauri_args: "--target aarch64-apple-darwin --bundles dmg"
+          - name: macos-x64
+            platform: macos-latest
+            rust_target: "x86_64-apple-darwin"
+            tauri_args: "--target x86_64-apple-darwin --bundles dmg"
+
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install prebuilt Tauri CLI v2
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build macOS desktop bundle
+        working-directory: desktop
+        env:
+          CI: "true"
+          NO_STRIP: "true"
+        run: cargo tauri build ${{ matrix.tauri_args }}
+
+      - name: Upload macOS Desktop Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.name }}
+          path: |
+            desktop/src-tauri/target/**/bundle/dmg/*.dmg
+          if-no-files-found: ignore
+
+  attach-macos-assets:
+    needs: [publish-release, build-desktop-macos]
+    if: always() && needs.publish-release.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Download macOS artifacts if available
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: desktop-macos-*
+          path: macos-artifacts
+
+      - name: Merge SHA256SUMS and upload macOS DMG assets
+        run: |
+          mkdir -p macos-files
+          if [ -d macos-artifacts ]; then
+            find macos-artifacts -type f -name '*.dmg' -exec cp {} macos-files/ \;
+          fi
+          if [ -z "$(ls -A macos-files)" ]; then
+            echo "No macOS DMG artifacts built (macOS runner may have been cancelled/unavailable); keeping core release intact."
+            exit 0
+          fi
+          gh release download "$RELEASE_TAG" --repo "${{ github.repository }}" -p "SHA256SUMS.txt" --dir macos-files --clobber
+          python3 - <<'PY'
+          import hashlib, pathlib
+          root = pathlib.Path("macos-files")
+          sums_path = root / "SHA256SUMS.txt"
+          entries = {}
+          if sums_path.is_file():
+              for line in sums_path.read_text(encoding="utf-8").splitlines():
+                  s = line.strip()
+                  if not s:
+                      continue
+                  parts = s.split(None, 1)
+                  if len(parts) == 2:
+                      entries[parts[1].lstrip("*").strip()] = parts[0].lower()
+          for dmg in sorted(root.glob("*.dmg")):
+              entries[dmg.name] = hashlib.sha256(dmg.read_bytes()).hexdigest().lower()
+          lines = [f"{digest}  {fname}" for fname, digest in sorted(entries.items())]
+          sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("Updated SHA256SUMS.txt with", len(entries), "entries")
+          PY
+          gh release upload "$RELEASE_TAG" macos-files/*.dmg macos-files/SHA256SUMS.txt --repo "${{ github.repository }}" --clobber
