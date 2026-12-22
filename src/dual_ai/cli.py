@@ -282,28 +282,65 @@ def _handle_gateway(argv: list[str]) -> int:
 
 
 def _handle_upgrade(argv: list[str], *, default_apply: bool = False) -> int:
-    from dual_ai.updater import check_for_updates, download_desktop_update, perform_engine_upgrade
+    from dual_ai.updater import (
+        check_for_updates,
+        download_desktop_update,
+        perform_engine_upgrade,
+        perform_full_upgrade,
+        sync_local_components,
+    )
 
     parser = argparse.ArgumentParser(prog="dual-ai upgrade", description="检查 GitHub Releases 新版本并安全升级（SHA-256 校验）。")
-    parser.add_argument("--check", action="store_true", help="仅检查最新版本号与更新日志，不执行升级")
+    parser.add_argument("--check", action="store_true", help="仅检查最新版本号、组件漂移与更新日志，不执行升级")
     parser.add_argument("--apply", action="store_true", help="执行引擎与插件一键升级")
-    parser.add_argument("--download-desktop", action="store_true", help="下载并 SHA-256 校验当前系统的新版桌面端安装包到下载目录")
+    parser.add_argument("--all", action="store_true", help="一站式升级全部过旧组件（引擎 + 插件 + 网关，并自动下载校验桌面端安装包）")
+    parser.add_argument("--sync-local", action="store_true", help="独立同步已安装的宿主插件并核验热重启本地网关（不执行 git pull）")
+    parser.add_argument("--download-desktop", action="store_true", help="流式下载并 SHA-256 校验匹配的桌面端安装包到私有更新目录")
+    parser.add_argument("--force", action="store_true", help="跳过本地 ETag/TTL 缓存强制向 GitHub 检查最新 Release")
+    parser.add_argument("--desktop-version", default="", help="由桌面端传入的当前运行版本号，用于精确组件漂移检测")
+    parser.add_argument("--desktop-flavor", default="", help="由桌面端传入的当前安装形态（nsis/msi/portable/dmg/appimage/deb）")
+    parser.add_argument("--download-dir", default="", help="可选覆盖桌面端安装包下载目录（默认 ~/.dual-ai/updates）")
     opts = parser.parse_args(argv)
     try:
+        if opts.all:
+            dest = Path(opts.download_dir) if str(opts.download_dir or "").strip() else None
+            res = perform_full_upgrade(
+                desktop_version=str(opts.desktop_version or ""),
+                desktop_flavor=str(opts.desktop_flavor or ""),
+                dest_dir=dest,
+            )
+            _print_json(redact_obj(res))
+            return 0 if res.get("ok") else 1
+        if opts.sync_local:
+            res = sync_local_components()
+            _print_json(redact_obj(res))
+            return 0 if res.get("ok") else 1
         if opts.download_desktop:
-            res = download_desktop_update()
+            dest = Path(opts.download_dir) if str(opts.download_dir or "").strip() else None
+            res = download_desktop_update(
+                dest_dir=dest,
+                desktop_flavor=str(opts.desktop_flavor or ""),
+                desktop_version=str(opts.desktop_version or ""),
+            )
             _print_json(redact_obj(res))
             return 0 if res.get("ok") else 1
         do_apply = opts.apply or (default_apply and not opts.check)
         if not do_apply:
-            res = check_for_updates()
+            res = check_for_updates(
+                desktop_version=str(opts.desktop_version or ""),
+                desktop_flavor=str(opts.desktop_flavor or ""),
+                force=bool(opts.force),
+            )
             _print_json(redact_obj(res))
             return 0 if res.get("ok") else 1
         res = perform_engine_upgrade()
         _print_json(redact_obj(res))
         return 0 if res.get("ok") else 1
+    except SecurityError as exc:
+        _print_json({"ok": False, "code": "INTEGRITY_ERROR", "error": redact_secrets(str(exc))})
+        return 1
     except Exception as exc:
-        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        _print_json({"ok": False, "code": "UPGRADE_ERROR", "error": redact_secrets(str(exc))})
         return 1
 
 

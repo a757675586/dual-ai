@@ -507,7 +507,7 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
-  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.1";
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.2";
   if (isDesktop) document.body.classList.add("is-desktop");
 
   const storedTheme = (() => {
@@ -7552,25 +7552,39 @@ export function mountDualAIGlassUI(bridge) {
     );
   }
 
-  async function handleCheckUpdate() {
+  async function handleCheckUpdate(force = true) {
     if (!bridge.checkUpdate) return;
     state.busyAction = "update-check";
     state.updateBanner = null;
     renderSettings();
     try {
-      const res = await bridge.checkUpdate();
+      const res = await bridge.checkUpdate(Boolean(force));
       state.updateInfo = res || null;
       if (res && res.ok === false) {
         state.updateBanner = { ok: false, text: res.error || L("检查更新失败，请检查网络连接。", "Update check failed. Please check your network.") };
       } else if (res && res.update_available) {
+        const comp = res.components || {};
+        const deskOut = Boolean(comp.desktop_update_available);
+        const engOut = Boolean(comp.engine_update_available);
+        const detail = deskOut && !engOut
+          ? L(`桌面端为 v${res.desktop_version || APP_VERSION}，远端已发布 v${res.latest_version}（引擎已是 v${res.current_version}）。`, `Desktop app is v${res.desktop_version || APP_VERSION}, latest is v${res.latest_version} (engine is v${res.current_version}).`)
+          : L(`${t("updateAvailable")} v${res.latest_version}（当前引擎 v${res.current_version}${res.desktop_version ? ` · 桌面端 v${res.desktop_version}` : ""}）。`, `${t("updateAvailable")} v${res.latest_version} (engine v${res.current_version}${res.desktop_version ? ` · desktop v${res.desktop_version}` : ""}).`);
+        state.updateBanner = { ok: true, text: detail };
+      } else if (res && res.needs_local_sync) {
         state.updateBanner = {
-          ok: true,
-          text: L(`${t("updateAvailable")} v${res.latest_version}（当前 v${res.current_version}）。`, `${t("updateAvailable")} v${res.latest_version} (current v${res.current_version}).`),
+          ok: false,
+          text: L(
+            `检测到本机组件版本漂移（引擎 v${res.current_version}，但已安装插件或运行中网关落后），请点击“同步插件与网关”。`,
+            `Local component drift detected (engine v${res.current_version}, but installed plugin or running gateway is behind). Click "Sync Plugins & Gateway".`
+          ),
         };
       } else if (res) {
+        const staleNote = res.stale_cache
+          ? L("（GitHub 限流，已展示本地缓存结果）", " (GitHub rate-limited; showing cached result)")
+          : "";
         state.updateBanner = {
           ok: true,
-          text: L(`${t("updateUpToDate")}（v${res.current_version || APP_VERSION}）。`, `${t("updateUpToDate")} (v${res.current_version || APP_VERSION}).`),
+          text: L(`${t("updateUpToDate")}（v${res.current_version || APP_VERSION}）${staleNote}。`, `${t("updateUpToDate")} (v${res.current_version || APP_VERSION})${staleNote}.`),
         };
       }
     } catch (err) {
@@ -7587,28 +7601,96 @@ export function mountDualAIGlassUI(bridge) {
     state.updateBanner = null;
     renderSettings();
     try {
+      // True one-click full upgrade in Tauri Desktop: Engine/Plugins -> Download & Rust-verify Desktop -> Auto launch & exit!
+      if (target === "all" && isDesktop) {
+        const info = state.updateInfo || (bridge.checkUpdate ? await bridge.checkUpdate(true) : {}) || {};
+        if (info && info.ok !== false) state.updateInfo = info;
+        const comp = info.components || {};
+        const stepMsgs = [];
+        if (comp.engine_update_available) {
+          const engRes = await bridge.runUpgrade("engine");
+          if (!engRes || !engRes.ok) {
+            state.updateBanner = { ok: false, text: (engRes && engRes.error) || L("引擎升级失败。", "Engine upgrade failed.") };
+            return;
+          }
+          if (Array.isArray(engRes.steps)) stepMsgs.push(...engRes.steps);
+        } else if (comp.needs_local_sync) {
+          const syncRes = await bridge.runUpgrade("sync_local");
+          if (syncRes && Array.isArray(syncRes.steps)) stepMsgs.push(...syncRes.steps);
+        }
+        if (comp.desktop_update_available || (info.assets && info.assets.desktop)) {
+          const deskRes = await bridge.runUpgrade("desktop");
+          if (!deskRes || !deskRes.ok) {
+            state.updateBanner = { ok: false, text: (deskRes && deskRes.error) || L("桌面端下载失败。", "Desktop download failed.") };
+            return;
+          }
+          state.downloadedInstaller = deskRes.path
+            ? {
+                path: String(deskRes.path),
+                filename: String(deskRes.filename || ""),
+                sha256: String(deskRes.sha256 || ""),
+                flavor: String(deskRes.flavor || ""),
+                reused: Boolean(deskRes.reused),
+              }
+            : null;
+          if (bridge.openDownloadedInstaller && deskRes.path && deskRes.sha256) {
+            const launchRes = await bridge.openDownloadedInstaller(deskRes.path, deskRes.sha256);
+            state.updateBanner = {
+              ok: true,
+              text:
+                (launchRes && launchRes.message) ||
+                L("已校验并启动安装程序，旧版桌面端即将自动退出以完成覆盖安装。", "Verified and launched installer; desktop app will exit to finish upgrading."),
+            };
+            return;
+          }
+        }
+        state.updateBanner = {
+          ok: true,
+          text: stepMsgs.length ? stepMsgs.join("; ") : L("全部组件已是最新版本。", "All components are up to date."),
+        };
+        if (bridge.checkUpdate) {
+          try {
+            const refreshed = await bridge.checkUpdate(true);
+            if (refreshed) state.updateInfo = refreshed;
+          } catch {}
+        }
+        return;
+      }
+
       const res = await bridge.runUpgrade(target);
       if (res && res.check) state.updateInfo = res.check;
       if (res && res.ok) {
         if (target === "desktop") {
           state.downloadedInstaller = res.path
-            ? { path: String(res.path), filename: String(res.filename || ""), sha256: String(res.sha256 || "") }
+            ? {
+                path: String(res.path),
+                filename: String(res.filename || ""),
+                sha256: String(res.sha256 || ""),
+                flavor: String(res.flavor || ""),
+                reused: Boolean(res.reused),
+              }
             : null;
           state.updateBanner = {
             ok: true,
             text: L(
-              `已下载并${res.sha256_verified ? "通过 SHA-256 校验" : "保存"}桌面端安装包：${res.path || res.filename}`,
-              `Downloaded${res.sha256_verified ? " & SHA-256 verified" : ""} desktop installer: ${res.path || res.filename}`
+              `${res.reused ? "已复用本地" : "已流式下载并"}${res.sha256_verified ? "通过 SHA-256 校验" : "保存"}桌面端安装包：${res.filename || res.path}`,
+              `${res.reused ? "Reused cached" : "Downloaded"}${res.sha256_verified ? " & SHA-256 verified" : ""} desktop installer: ${res.filename || res.path}`
             ),
           };
         } else {
           const stepText = Array.isArray(res.steps) && res.steps.length ? ` (${res.steps.join("; ")})` : "";
           state.updateBanner = {
             ok: true,
-            text: `${res.restart_hint || L("升级完成", "Upgrade complete")}${stepText}`,
+            text: `${res.restart_hint || L("同步完成", "Sync complete")}${stepText}`,
           };
           if (bridge.getRuntimeStatus) {
             bridge.getRuntimeStatus().then((rt) => rt && applyRuntime(rt)).catch(() => {});
+          }
+          if (bridge.checkUpdate) {
+            try {
+              const refreshed = await bridge.checkUpdate(true);
+              if (refreshed) state.updateInfo = refreshed;
+            } catch {}
           }
         }
       } else {
@@ -7624,9 +7706,11 @@ export function mountDualAIGlassUI(bridge) {
 
   function renderUpdateCard(container) {
     const info = state.updateInfo || {};
+    const comp = info.components || null;
     const curVer = info.current_version || APP_VERSION;
     const latestVer = info.latest_version || "";
     const hasUpdate = Boolean(info.update_available);
+    const hasDrift = Boolean(info.needs_local_sync || info.drift_detected);
     const busy = Boolean(state.busyAction && state.busyAction.startsWith("update-"));
     const desktopAsset = info.assets && info.assets.desktop;
 
@@ -7634,14 +7718,14 @@ export function mountDualAIGlassUI(bridge) {
       el("div", { class: "settings-head" }, [
         el("div", { class: "settings-head-left" }, [
           el("span", { class: "settings-title", text: t("updateTitle") }),
-          el("span", { class: "src-badge " + (hasUpdate ? "gateway" : "chat"), text: `v${curVer}` }),
+          el("span", { class: "src-badge " + (hasUpdate || hasDrift ? "gateway" : "chat"), text: `v${isDesktop ? APP_VERSION : curVer}` }),
         ]),
         el("button", {
           class: "glass-btn",
           type: "button",
           disabled: busy,
           text: state.busyAction === "update-check" ? t("updateChecking") : t("updateCheckBtn"),
-          onClick: handleCheckUpdate,
+          onClick: () => handleCheckUpdate(true),
         }),
       ])
     );
@@ -7655,6 +7739,61 @@ export function mountDualAIGlassUI(bridge) {
       );
     }
 
+    if (comp) {
+      const statusPill = (st) => {
+        const map = {
+          ok: [L("最新", "OK"), "ok"],
+          outdated: [L("可升级", "Outdated"), "warn"],
+          sync_required: [L("需同步", "Needs Sync"), "warn"],
+          restart_required: [L("需重启", "Restart"), "warn"],
+          stopped: [L("未运行", "Stopped"), "muted"],
+          not_installed: [L("未安装", "Not Installed"), "muted"],
+          unknown: [L("未知", "Unknown"), "warn"],
+        };
+        const [label, tone] = map[st] || [String(st || "-"), "muted"];
+        return el("span", { class: `upd-comp-pill ${tone}`, text: label });
+      };
+      const rows = [
+        {
+          name: L("Python 引擎", "Python Engine"),
+          ver: comp.engine && comp.engine.installed_version ? `v${comp.engine.installed_version}` : `v${curVer}`,
+          st: (comp.engine && comp.engine.status) || "ok",
+        },
+        {
+          name: L("Antigravity 插件", "Antigravity Plugin"),
+          ver: comp.plugin && comp.plugin.installed ? (comp.plugin.version ? `v${comp.plugin.version}` : "?") : "-",
+          st: (comp.plugin && comp.plugin.status) || "not_installed",
+        },
+        {
+          name: L("本地网关", "Local Gateway"),
+          ver: comp.gateway && comp.gateway.running ? (comp.gateway.version ? `v${comp.gateway.version}` : "?") : "-",
+          st: (comp.gateway && comp.gateway.status) || "stopped",
+        },
+      ];
+      if (isDesktop || (comp.desktop && comp.desktop.version)) {
+        rows.push({
+          name: L("桌面客户端", "Desktop App"),
+          ver: `v${(comp.desktop && comp.desktop.version) || APP_VERSION}`,
+          st: (comp.desktop && comp.desktop.status) || "ok",
+        });
+      }
+      container.appendChild(
+        el(
+          "div",
+          { class: "upd-comp-grid" },
+          rows.map((r) =>
+            el("div", { class: "upd-comp-cell" }, [
+              el("div", { class: "upd-comp-name", text: r.name }),
+              el("div", { class: "upd-comp-meta" }, [
+                el("span", { class: "upd-comp-ver", text: r.ver }),
+                statusPill(r.st),
+              ]),
+            ])
+          )
+        )
+      );
+    }
+
     container.appendChild(
       el("div", { class: "pref-grid" }, [
         el("div", { class: "pref-row" }, [
@@ -7663,27 +7802,54 @@ export function mountDualAIGlassUI(bridge) {
               class: "pref-label",
               text: hasUpdate
                 ? `${t("updateAvailable")}：v${latestVer}`
-                : latestVer
-                  ? `${t("updateUpToDate")}（v${curVer}）`
-                  : `${t("updateCurrent")}：v${curVer}`,
+                : hasDrift
+                  ? L("检测到本机组件版本漂移，建议一键同步", "Local component version drift detected")
+                  : latestVer
+                    ? `${t("updateUpToDate")}（v${curVer}）`
+                    : `${t("updateCurrent")}：v${isDesktop ? APP_VERSION : curVer}`,
             }),
             el("div", {
               class: "pref-sub",
               text: L(
-                "来自 GitHub Releases (a757675586/dual-ai)，下载自动核验 SHA-256 并同步插件与 hooks.json。",
-                "Powered by GitHub Releases (a757675586/dual-ai) with SHA-256 verification and plugin/hooks sync."
+                "来自 GitHub Releases (a757675586/dual-ai)，支持系统代理与流式 SHA-256 校验，并按本机组件分别同步。",
+                "Powered by GitHub Releases (a757675586/dual-ai) with proxy support, streaming SHA-256 verification, and per-component sync."
               ),
             }),
           ]),
           el("div", { class: "gw-token-row" }, [
+            comp && comp.desktop_update_available
+              ? el("button", {
+                  class: "glass-btn primary",
+                  type: "button",
+                  disabled: busy,
+                  text:
+                    state.busyAction === "update-all"
+                      ? L("正在升级并校验安装包…", "Upgrading all…")
+                      : comp.engine_update_available
+                        ? L("一键升级全部（引擎+插件+桌面端）", "Upgrade All (Engine + Desktop)")
+                        : isDesktop
+                          ? L("一键更新桌面端（下载并安装）", "Update Desktop App Now")
+                          : L("一键升级全部（同步并下载桌面端）", "Upgrade All & Download Desktop"),
+                  onClick: () => handleRunUpgrade("all"),
+                })
+              : null,
             el("button", {
-              class: "glass-btn" + (hasUpdate ? " primary" : ""),
+              class: "glass-btn" + (hasUpdate && (!comp || (comp.engine_update_available && !comp.desktop_update_available)) ? " primary" : ""),
               type: "button",
               disabled: busy,
               text: state.busyAction === "update-engine" ? L("升级中…", "Upgrading…") : t("updateApplyEngine"),
               onClick: () => handleRunUpgrade("engine"),
             }),
-            desktopAsset || isDesktop
+            hasDrift || info.install_mode === "git_editable"
+              ? el("button", {
+                  class: "glass-btn" + (info.needs_local_sync && !hasUpdate ? " primary" : ""),
+                  type: "button",
+                  disabled: busy,
+                  text: state.busyAction === "update-sync_local" ? L("同步中…", "Syncing…") : L("同步插件与网关", "Sync Plugins & Gateway"),
+                  onClick: () => handleRunUpgrade("sync_local"),
+                })
+              : null,
+            (desktopAsset || isDesktop) && !(comp && comp.desktop_update_available && isDesktop)
               ? el("button", {
                   class: "glass-btn",
                   type: "button",
@@ -7722,16 +7888,23 @@ export function mountDualAIGlassUI(bridge) {
 
     if (state.downloadedInstaller && state.downloadedInstaller.path && isDesktop) {
       const dl = state.downloadedInstaller;
+      const isPortable = dl.flavor === "portable" || String(dl.filename || "").toLowerCase().endsWith("-portable.exe");
       container.appendChild(
         el("div", { class: "update-actions-row" }, [
           bridge.openDownloadedInstaller && dl.sha256
             ? el("button", {
                 class: "glass-btn primary",
                 type: "button",
-                text: `▶ ${t("openInstallerBtn")}`,
+                text: isPortable
+                  ? L("打开便携版目录（退出后手动替换）", "Reveal Portable Exe (Exit & Replace)")
+                  : L("▶ 退出并启动安装程序", "▶ Exit & Run Installer"),
                 onClick: async () => {
                   try {
-                    await bridge.openDownloadedInstaller(dl.path, dl.sha256);
+                    const out = await bridge.openDownloadedInstaller(dl.path, dl.sha256);
+                    if (out && out.message) {
+                      state.updateBanner = { ok: true, text: String(out.message) };
+                      renderSettings();
+                    }
                   } catch (err) {
                     state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
                     renderSettings();

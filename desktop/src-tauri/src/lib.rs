@@ -30,11 +30,21 @@ const PILL_W_LOGICAL: f64 = 268.0;
 const PILL_H_LOGICAL: f64 = 54.0;
 const MARGIN_LOGICAL: f64 = 20.0;
 
+#[derive(Clone)]
+struct VerifiedInstaller {
+    path: PathBuf,
+    sha256: String,
+    filename: String,
+    version: String,
+    flavor: String,
+}
+
 struct AppState {
     collapsed: AtomicBool,
     pinned: AtomicBool,
     autostart_enabled: AtomicBool,
     autostart_menu: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    verified_installer: Mutex<Option<VerifiedInstaller>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -51,8 +61,104 @@ struct WinSystemTime {
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: isize,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+#[cfg(target_os = "windows")]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shell_execute(file: &Path, params: Option<&str>) -> Result<(), String> {
+    let op_w = to_wide_null("open");
+    let file_w = to_wide_null(&file.to_string_lossy());
+    let params_w = params.map(to_wide_null);
+    let dir_w = file.parent().map(|p| to_wide_null(&p.to_string_lossy()));
+    let ret = unsafe {
+        ShellExecuteW(
+            0,
+            op_w.as_ptr(),
+            file_w.as_ptr(),
+            params_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if ret > 32 {
+        Ok(())
+    } else if ret == 5 || ret == 1223 {
+        Err("安装程序启动已被取消或拒绝提权，当前应用保持运行。".into())
+    } else {
+        Err(format!("通过系统 ShellExecuteW 启动安装程序失败（错误码 {ret}）。"))
+    }
+}
+
+fn detect_desktop_flavor() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join("uninstall.exe").is_file() {
+                    return "nsis";
+                }
+                let low = dir.to_string_lossy().to_ascii_lowercase();
+                if low.contains("\\program files\\") || low.contains("\\program files (x86)\\") {
+                    return "msi";
+                }
+            }
+        }
+        return "portable";
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return "dmg";
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if std::env::var_os("APPIMAGE").is_some() {
+            return "appimage";
+        }
+        return "deb";
+    }
+}
+
+fn private_updates_dir() -> PathBuf {
+    dual_ai_home().join("updates")
+}
+
+#[cfg(target_os = "windows")]
 extern "system" {
     fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system32_dir() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        return PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+    }
+    PathBuf::from(r"C:\Windows\System32")
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
 #[cfg(target_os = "windows")]
@@ -105,10 +211,12 @@ fn kill_child_tree(child: &mut std::process::Child) {
 fn cli_timeout_for_args(args: &[&str]) -> Duration {
     let first = args.first().copied().unwrap_or("");
     let second = args.get(1).copied().unwrap_or("");
-    if matches!(
+    if (first == "upgrade" || first == "update") && second == "--download-desktop" {
+        Duration::from_secs(300)
+    } else if matches!(
         first,
         "auto" | "consult" | "debate" | "swarm" | "goal" | "upgrade" | "build" | "debug" | "review" | "verify" | "research" | "architecture"
-    ) || (first == "update" && matches!(second, "--apply" | "--download-desktop"))
+    ) || (first == "update" && second == "--apply")
         || matches!(second, "sync" | "discover" | "test" | "import-history")
     {
         Duration::from_secs(180)
@@ -1184,26 +1292,96 @@ async fn gateway_action(action: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn check_for_update() -> Result<Value, String> {
+async fn check_for_update(force: Option<bool>) -> Result<Value, String> {
+    let force_chk = force.unwrap_or(false);
+    let desk_ver = env!("CARGO_PKG_VERSION").to_string();
+    let flavor = detect_desktop_flavor().to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        run_dual_ai_cli_json(&["update", "--check"], None, false)
+        let mut args: Vec<String> = vec![
+            "update".into(),
+            "--check".into(),
+            "--desktop-version".into(),
+            desk_ver,
+            "--desktop-flavor".into(),
+            flavor,
+        ];
+        if force_chk {
+            args.push("--force".into());
+        }
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        run_dual_ai_cli_json(&refs, None, false)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn run_upgrade(target: String) -> Result<Value, String> {
-    let flag = if target == "desktop" {
-        "--download-desktop"
-    } else {
-        "--apply"
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        run_dual_ai_cli_json(&["upgrade", flag], None, false)
+async fn run_upgrade(app: AppHandle, target: String) -> Result<Value, String> {
+    let tgt = target.trim().to_ascii_lowercase();
+    let desk_ver = env!("CARGO_PKG_VERSION").to_string();
+    let flavor = detect_desktop_flavor().to_string();
+    let updates_dir = private_updates_dir();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let mut args: Vec<String> = vec!["upgrade".into()];
+        if tgt == "desktop" {
+            let _ = fs::create_dir_all(&updates_dir);
+            args.push("--download-desktop".into());
+            args.push("--desktop-version".into());
+            args.push(desk_ver);
+            args.push("--desktop-flavor".into());
+            args.push(flavor);
+            args.push("--download-dir".into());
+            args.push(updates_dir.to_string_lossy().to_string());
+        } else if tgt == "sync_local" {
+            args.push("--sync-local".into());
+        } else {
+            args.push("--apply".into());
+        }
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        run_dual_ai_cli_json(&refs, None, false)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    // Trust-boundary invariant (Codex + Opus P0): Rust independently verifies and records the downloaded
+    // installer inside private_updates_dir(); frontend JS can NEVER choose an arbitrary path or SHA-256!
+    if target.trim().eq_ignore_ascii_case("desktop") {
+        let state = app.state::<Arc<AppState>>();
+        if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let raw_path = res.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let expected_sha = res
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let (_, canon_target) = validate_private_update_file(raw_path)?;
+            if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err("下载结果缺少有效的 64 位 SHA-256 校验值".into());
+            }
+            let actual_sha = sha256_file_hex(&canon_target)?;
+            if actual_sha != expected_sha {
+                return Err("Rust 侧独立 SHA-256 复验失败，已拒绝登记安装包".into());
+            }
+            let rec = VerifiedInstaller {
+                path: canon_target,
+                sha256: actual_sha,
+                filename: res.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                version: res.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                flavor: res
+                    .get("flavor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| detect_desktop_flavor())
+                    .to_ascii_lowercase(),
+            };
+            if let Ok(mut guard) = state.verified_installer.lock() {
+                *guard = Some(rec);
+            }
+        } else if let Ok(mut guard) = state.verified_installer.lock() {
+            *guard = None;
+        }
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1591,25 +1769,57 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(h.iter().map(|w| format!("{w:08x}")).collect::<String>())
 }
 
-fn validate_downloads_file(raw_path: &str) -> Result<(PathBuf, PathBuf), String> {
+fn validate_file_in_dir(raw_path: &str, allowed_dir: &Path, err_outside: &str) -> Result<(PathBuf, PathBuf), String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("缺少安装包文件路径".into());
     }
-    let dl_dir = dirs::download_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
-        .ok_or_else(|| "无法定位系统 Downloads 目录".to_string())?;
-    let canon_dl = fs::canonicalize(&dl_dir).map_err(|_| "Downloads 目录不存在或不可访问".to_string())?;
+    let dir_meta = fs::symlink_metadata(allowed_dir).map_err(|_| "更新目录不存在或不可访问".to_string())?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err("安全策略已拒绝符号链接更新目录".into());
+    }
+    #[cfg(target_os = "windows")]
+    if is_windows_reparse_point(&dir_meta) {
+        return Err("安全策略已拒绝目录联接/重解析点更新目录".into());
+    }
+    let canon_dir = fs::canonicalize(allowed_dir).map_err(|_| "更新目录不存在或不可访问".to_string())?;
     let candidate = PathBuf::from(trimmed);
     let meta = fs::symlink_metadata(&candidate).map_err(|_| "安装包文件不存在".to_string())?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err("安全策略已拒绝非普通文件或符号链接".into());
     }
-    let canon_target = fs::canonicalize(&candidate).map_err(|_| "无法解析安装包规范路径".to_string())?;
-    if !canon_target.starts_with(&canon_dl) {
-        return Err("安全策略仅允许打开 Downloads 目录内已校验的安装包".into());
+    #[cfg(target_os = "windows")]
+    if is_windows_reparse_point(&meta) {
+        return Err("安全策略已拒绝重解析点安装包文件".into());
     }
-    Ok((canon_dl, canon_target))
+    let canon_target = fs::canonicalize(&candidate).map_err(|_| "无法解析安装包规范路径".to_string())?;
+    if !canon_target.starts_with(&canon_dir) {
+        return Err(err_outside.into());
+    }
+    Ok((canon_dir, canon_target))
+}
+
+fn validate_private_update_file(raw_path: &str) -> Result<(PathBuf, PathBuf), String> {
+    let upd_dir = private_updates_dir();
+    validate_file_in_dir(
+        raw_path,
+        &upd_dir,
+        "安全策略仅允许启动私有更新目录 (~/.dual-ai/updates) 内已校验的安装包",
+    )
+}
+
+fn validate_downloads_file(raw_path: &str) -> Result<(PathBuf, PathBuf), String> {
+    if let Ok(ok_priv) = validate_private_update_file(raw_path) {
+        return Ok(ok_priv);
+    }
+    let dl_dir = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .ok_or_else(|| "无法定位系统 Downloads 目录".to_string())?;
+    validate_file_in_dir(
+        raw_path,
+        &dl_dir,
+        "安全策略仅允许打开更新缓存目录或 Downloads 目录内的安装包",
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -1627,13 +1837,29 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-#[tauri::command]
-fn open_downloaded_installer(path: String, expected_sha256: String) -> Result<Value, String> {
-    let exp = expected_sha256.trim().to_ascii_lowercase();
-    if exp.len() != 64 || !exp.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("缺少有效的 64 位 SHA-256 校验值，已拒绝启动安装包".into());
+fn validate_trusted_installer_for_launch(
+    trusted: Option<&VerifiedInstaller>,
+    js_path: Option<&str>,
+    js_expected_sha: Option<&str>,
+) -> Result<(VerifiedInstaller, String), String> {
+    let rec = trusted.ok_or_else(|| {
+        "未找到本会话通过 Rust 校验的安装包记录，请先点击“下载桌面端更新”（安全策略拒绝前端直接传入任意路径与哈希）。".to_string()
+    })?;
+    if let Some(jp) = js_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(canon_js) = fs::canonicalize(Path::new(jp)) {
+            if canon_js != rec.path {
+                return Err("安全拦截：请求路径与本会话已校验安装包不一致。".into());
+            }
+        } else {
+            return Err("安全拦截：请求路径无效或不存在。".into());
+        }
     }
-    let (_, canon_target) = validate_downloads_file(&path)?;
+    if let Some(jsha) = js_expected_sha.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if jsha != rec.sha256 {
+            return Err("安全拦截：请求哈希与 Rust 信任记录不一致。".into());
+        }
+    }
+    let (_, canon_target) = validate_private_update_file(&rec.path.to_string_lossy())?;
     let ext = canon_target
         .extension()
         .and_then(|s| s.to_str())
@@ -1642,41 +1868,108 @@ fn open_downloaded_installer(path: String, expected_sha256: String) -> Result<Va
     if !matches!(ext.as_str(), "exe" | "msi" | "dmg" | "appimage" | "deb" | "pkg") {
         return Err(format!("不支持的安装包扩展名：.{ext}"));
     }
-    let actual = sha256_file_hex(&canon_target)?;
-    if actual != exp {
-        return Err("启动前 SHA-256 复验失败（文件可能已被修改），已安全拦截启动".into());
+    // Flavor <-> extension strict allowlist (prevents launching mismatched/unexpected file types via ShellExecuteW)
+    let flavor_ok = match rec.flavor.as_str() {
+        "nsis" | "portable" => ext == "exe",
+        "msi" => ext == "msi",
+        "dmg" => ext == "dmg" || ext == "pkg",
+        "appimage" => ext == "appimage",
+        "deb" => ext == "deb",
+        "" => true,
+        _ => false,
+    };
+    if !flavor_ok || rec.version.trim().is_empty() {
+        return Err(format!("安全拦截：安装包形态（{}）与扩展名（.{}）或版本信息不匹配。", rec.flavor, ext));
     }
+    let actual = sha256_file_hex(&canon_target)?;
+    if actual != rec.sha256 {
+        return Err("启动前 SHA-256 复验失败（文件可能已被篡改），已安全拦截启动。".into());
+    }
+    let mut verified = rec.clone();
+    verified.path = canon_target;
+    Ok((verified, ext))
+}
+
+#[tauri::command]
+fn open_downloaded_installer(
+    app: AppHandle,
+    path: Option<String>,
+    expected_sha256: Option<String>,
+) -> Result<Value, String> {
+    let state = app.state::<Arc<AppState>>();
+    let trusted_snapshot = state
+        .verified_installer
+        .lock()
+        .map_err(|_| "无法获取安装包校验状态锁".to_string())?
+        .clone();
+    let (verified, ext) = validate_trusted_installer_for_launch(
+        trusted_snapshot.as_ref(),
+        path.as_deref(),
+        expected_sha256.as_deref(),
+    )?;
 
     #[cfg(target_os = "windows")]
     {
-        let launch_target = strip_windows_verbatim_prefix(&canon_target);
-        if ext == "msi" {
-            Command::new("msiexec")
-                .arg("/i")
-                .arg(&launch_target)
+        let launch_target = strip_windows_verbatim_prefix(&verified.path);
+        let low_name = verified.filename.to_ascii_lowercase();
+        let is_portable = verified.flavor == "portable" || low_name.ends_with("-portable.exe");
+        if is_portable {
+            Command::new("explorer.exe")
+                .arg(format!("/select,{}", launch_target.display()))
                 .spawn()
-                .map_err(|e| format!("启动 MSI 安装程序失败：{e}"))?;
-        } else {
-            Command::new(&launch_target)
-                .spawn()
-                .map_err(|e| format!("启动安装程序失败：{e}"))?;
+                .map_err(|e| format!("打开文件管理器失败：{e}"))?;
+            return Ok(json!({
+                "ok": true,
+                "launched": false,
+                "revealed": true,
+                "portable": true,
+                "message": "便携版已通过 SHA-256 复验并定位到文件夹，请先退出当前桌面端后再手动替换原程序。"
+            }));
         }
+        if ext == "msi" {
+            let msiexec = windows_system32_dir().join("msiexec.exe");
+            let params = format!("/i \"{}\" /passive", launch_target.display());
+            windows_shell_execute(&msiexec, Some(&params))?;
+        } else {
+            windows_shell_execute(&launch_target, None)?;
+        }
+        let app_exit = app.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(450));
+            app_exit.exit(0);
+        });
+        return Ok(json!({
+            "ok": true,
+            "launched": true,
+            "exiting": true,
+            "message": "已启动安装程序，桌面端正在自动退出以释放程序文件锁。"
+        }));
     }
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .arg(&canon_target)
+            .arg(&verified.path)
             .spawn()
             .map_err(|e| format!("打开安装包失败：{e}"))?;
+        return Ok(json!({
+            "ok": true,
+            "launched": true,
+            "exiting": false,
+            "message": "已打开 DMG 镜像，请将应用拖入 Applications 覆盖更新后重新启动。"
+        }));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         Command::new("xdg-open")
-            .arg(&canon_target)
+            .arg(&verified.path)
             .spawn()
             .map_err(|e| format!("打开安装包失败：{e}"))?;
+        return Ok(json!({
+            "ok": true,
+            "launched": true,
+            "exiting": false
+        }));
     }
-    Ok(json!({ "ok": true, "launched": true }))
 }
 
 #[tauri::command]
@@ -1832,6 +2125,7 @@ pub fn run() {
         pinned: AtomicBool::new(true),
         autostart_enabled: AtomicBool::new(initial_autostart),
         autostart_menu: Mutex::new(None),
+        verified_installer: Mutex::new(None),
     });
 
     tauri::Builder::default()
@@ -2038,15 +2332,26 @@ mod tests {
         assert!(open_release_url("http://github.com/a757675586/dual-ai/releases".into()).is_err());
         assert!(open_release_url("https://github.com/other/repo".into()).is_err());
         assert!(open_release_url("https://github.com/a757675586/dual-ai/releases/..".into()).is_err());
-        assert!(open_downloaded_installer("C:\\Windows\\System32\\calc.exe".into(), "0".repeat(64)).is_err());
-        assert!(open_downloaded_installer("C:\\Users\\fake\\Downloads\\a.exe".into(), "not-a-hex".into()).is_err());
+        // Untrusted JS launch without Rust-side VerifiedInstaller MUST fail
+        assert!(validate_trusted_installer_for_launch(None, Some("C:\\Windows\\System32\\calc.exe"), Some(&"0".repeat(64))).is_err());
+        // Mismatched hash against Rust-side VerifiedInstaller MUST fail
+        let fake_rec = VerifiedInstaller {
+            path: PathBuf::from("C:\\Windows\\System32\\calc.exe"),
+            sha256: "a".repeat(64),
+            filename: "setup.exe".into(),
+            version: "1.5.2".into(),
+            flavor: "nsis".into(),
+        };
+        assert!(validate_trusted_installer_for_launch(Some(&fake_rec), None, Some(&"b".repeat(64))).is_err());
+        assert!(validate_trusted_installer_for_launch(Some(&fake_rec), None, None).is_err());
     }
 
     #[test]
     fn test_cli_timeout_and_verbatim_prefix() {
         assert_eq!(cli_timeout_for_args(&["auto", "--brief", "hi"]), Duration::from_secs(180));
         assert_eq!(cli_timeout_for_args(&["update", "--apply"]), Duration::from_secs(180));
-        assert_eq!(cli_timeout_for_args(&["update", "--download-desktop"]), Duration::from_secs(180));
+        assert_eq!(cli_timeout_for_args(&["update", "--download-desktop"]), Duration::from_secs(300));
+        assert_eq!(cli_timeout_for_args(&["upgrade", "--download-desktop"]), Duration::from_secs(300));
         assert_eq!(cli_timeout_for_args(&["status"]), Duration::from_secs(60));
         assert_eq!(cli_timeout_for_args(&["usage", "stats"]), Duration::from_secs(35));
         assert_eq!(strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\H\app.msi")), Path::new(r"C:\Users\H\app.msi"));

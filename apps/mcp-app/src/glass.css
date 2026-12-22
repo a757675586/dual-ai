@@ -4041,6 +4041,73 @@ select:focus-visible {
   line-height: 1.45;
 }
 
+/* ---- Multi-Component Update Drift Matrix ---- */
+.upd-comp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+
+.upd-comp-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  background: var(--glass-subtle);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.upd-comp-name {
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.upd-comp-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.upd-comp-ver {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.upd-comp-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.upd-comp-pill.ok {
+  color: var(--green);
+  background: var(--green-soft);
+}
+
+.upd-comp-pill.warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.upd-comp-pill.muted {
+  color: var(--ink-3);
+  background: var(--glass-track);
+}
+
 /* Keyframes (Compositor-Friendly Only) */
 @keyframes dotRipple {
   0% {

@@ -1,7 +1,7 @@
 # Dual AI · SWARM
 
 > **Open-Source Multi-Model AI Orchestrator + Everyday Gemini Observatory + Tri-Protocol Local Proxy Gateway**  
-> Unifies **Official CLIs / OAuth Subscriptions / HTTP API Relays / Local Ollama** with **zero-token everyday Antigravity Gemini sync (`hooks.json`)**, a **Magpie-style loopback Tri-Protocol Proxy Gateway (OpenAI `/v1`, Gemini `/v1beta`, Anthropic `/v1/messages` on `127.0.0.1:17420`)**, **Goal-Directed Closed-Loop Engine (L1–L4)**, **Two-Layer Scoped Learning & Habit Inbox (`dual-ai memory`)**, **Local-First Multi-Profiles + Secret-Free Bundles + Virtual API Keys + Keyed HMAC Audit Chain**, and a **cross-platform Apple Liquid Glass UI** (`v1.5.1`).
+> Unifies **Official CLIs / OAuth Subscriptions / HTTP API Relays / Local Ollama** with **zero-token everyday Antigravity Gemini sync (`hooks.json`)**, a **Magpie-style loopback Tri-Protocol Proxy Gateway (OpenAI `/v1`, Gemini `/v1beta`, Anthropic `/v1/messages` on `127.0.0.1:17420`)**, **Goal-Directed Closed-Loop Engine (L1–L4)**, **Two-Layer Scoped Learning & Habit Inbox (`dual-ai memory`)**, **Local-First Multi-Profiles + Secret-Free Bundles + Virtual API Keys + Keyed HMAC Audit Chain**, and a **cross-platform Apple Liquid Glass UI** (`v1.5.2`).
 
 [简体中文文档 → README.md](./README.md) · [Changelog](./CHANGELOG.md) · [Download Desktop Releases](https://github.com/a757675586/dual-ai/releases)
 

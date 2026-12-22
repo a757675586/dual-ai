@@ -57,7 +57,7 @@ from dual_ai.security import (
     redact_obj,
     redact_secrets,
 )
-from dual_ai.updater import check_for_updates, download_desktop_update, perform_engine_upgrade
+from dual_ai.updater import check_for_updates, download_desktop_update, perform_engine_upgrade, perform_full_upgrade, sync_local_components
 from dual_ai.usage_store import get_usage_summary, reset_usage
 
 
@@ -391,7 +391,9 @@ def _make_handler(broker: HudBroker, html_template: str):
                 return
 
             if path == "/api/update/check":
-                self._send_json(HTTPStatus.OK, redact_obj(check_for_updates()))
+                qs = parse_qs(parsed.query or "")
+                force_chk = str((qs.get("force") or ["0"])[0] or "0").strip().lower() in ("1", "true", "yes")
+                self._send_json(HTTPStatus.OK, redact_obj(check_for_updates(force=force_chk)))
                 return
 
             if path == "/api/usage/stats":
@@ -571,14 +573,23 @@ def _make_handler(broker: HudBroker, html_template: str):
             if path == "/api/update/apply":
                 try:
                     tgt = str(body.get("target") or "engine").strip().lower()
-                    res = download_desktop_update() if tgt == "desktop" else perform_engine_upgrade()
+                    if tgt == "all":
+                        res = perform_full_upgrade()
+                    elif tgt == "desktop":
+                        res = download_desktop_update()
+                    elif tgt == "sync_local":
+                        res = sync_local_components()
+                    else:
+                        res = perform_engine_upgrade()
                     broker.invalidate_status()
                     broker.invalidate_runtime()
                     self._send_json(HTTPStatus.OK, redact_obj(res))
-                except (ValueError, SecurityError) as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc))})
+                except SecurityError as exc:
+                    self._send_json(HTTPStatus.OK, {"ok": False, "code": "INTEGRITY_ERROR", "error": redact_secrets(str(exc))})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "code": "BAD_REQUEST", "error": redact_secrets(str(exc))})
                 except Exception as exc:
-                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": redact_secrets(str(exc))})
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "code": "UPGRADE_ERROR", "error": redact_secrets(str(exc))})
                 return
 
             if path == "/api/models/sync":

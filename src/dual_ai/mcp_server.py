@@ -48,7 +48,7 @@ from dual_ai.provider_store import (
     upsert_provider,
 )
 from dual_ai.security import SecurityError, redact_obj, redact_secrets
-from dual_ai.updater import check_for_updates, download_desktop_update, perform_engine_upgrade
+from dual_ai.updater import check_for_updates, download_desktop_update, perform_engine_upgrade, perform_full_upgrade, sync_local_components
 from dual_ai.usage_store import get_usage_summary, reset_usage
 
 SUPPORTED_MCP_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -428,21 +428,23 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dual_ai_app_check_update",
-        "description": "App-only: check GitHub Releases for a newer Dual AI Swarm version.",
+        "description": "App-only: check GitHub Releases for a newer Dual AI Swarm version and multi-component drift.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "force": {"type": "boolean", "default": False},
+            },
             "additionalProperties": False,
         },
         "_meta": APP_ONLY_META,
     },
     {
         "name": "dual_ai_app_run_upgrade",
-        "description": "App-only: safely upgrade the Dual AI Swarm engine & plugins or download the verified desktop installer.",
+        "description": "App-only: safely upgrade the Dual AI Swarm engine & plugins, sync local plugins/gateway, or download the verified desktop installer.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "enum": ["engine", "desktop"], "default": "engine"},
+                "target": {"type": "string", "enum": ["all", "engine", "desktop", "sync_local"], "default": "engine"},
             },
             "additionalProperties": False,
         },
@@ -1480,7 +1482,8 @@ def handle_mcp_request(
                 )
 
             if name == "dual_ai_app_check_update":
-                res = redact_obj(check_for_updates())
+                force_chk = bool(args_copy.get("force", False))
+                res = redact_obj(check_for_updates(force=force_chk))
                 return ok(
                     {
                         "content": [{"type": "text", "text": f"current {res.get('current_version')} / latest {res.get('latest_version')}"}],
@@ -1491,7 +1494,20 @@ def handle_mcp_request(
 
             if name == "dual_ai_app_run_upgrade":
                 tgt = str(args_copy.get("target") or "engine").strip().lower()
-                res = redact_obj(download_desktop_update() if tgt == "desktop" else perform_engine_upgrade())
+                try:
+                    if tgt == "all":
+                        raw_res = perform_full_upgrade()
+                    elif tgt == "desktop":
+                        raw_res = download_desktop_update()
+                    elif tgt == "sync_local":
+                        raw_res = sync_local_components()
+                    else:
+                        raw_res = perform_engine_upgrade()
+                    res = redact_obj(raw_res)
+                except SecurityError as exc:
+                    res = {"ok": False, "code": "INTEGRITY_ERROR", "error": redact_secrets(str(exc))}
+                except Exception as exc:
+                    res = {"ok": False, "code": "UPGRADE_ERROR", "error": redact_secrets(str(exc))}
                 _invalidate_status_cache()
                 _invalidate_runtime_cache()
                 return ok(

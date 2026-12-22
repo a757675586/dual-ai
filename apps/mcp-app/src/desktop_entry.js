@@ -64,8 +64,8 @@ const ui = mountDualAIGlassUI({
   async gatewayAction(action) {
     return invoke("gateway_action", { action });
   },
-  async checkUpdate() {
-    return invoke("check_for_update");
+  async checkUpdate(force = false) {
+    return invoke("check_for_update", { force: Boolean(force) });
   },
   async runUpgrade(target = "engine") {
     return invoke("run_upgrade", { target });
@@ -115,7 +115,10 @@ const ui = mountDualAIGlassUI({
     });
   },
   async openDownloadedInstaller(path, expectedSha256) {
-    return invoke("open_downloaded_installer", { path, expectedSha256 });
+    return invoke("open_downloaded_installer", {
+      path: path ? String(path) : null,
+      expectedSha256: expectedSha256 ? String(expectedSha256) : null,
+    });
   },
   async revealInFolder(path) {
     return invoke("reveal_in_folder", { path });

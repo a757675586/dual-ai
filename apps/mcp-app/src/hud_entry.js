@@ -74,8 +74,8 @@ const ui = mountDualAIGlassUI({
   async gatewayAction(action) {
     return apiPost("/api/gateway/action", { action });
   },
-  async checkUpdate() {
-    return apiGet("/api/update/check");
+  async checkUpdate(force = false) {
+    return apiGet(force ? "/api/update/check?force=1" : "/api/update/check");
   },
   async runUpgrade(target = "engine") {
     return apiPost("/api/update/apply", { target });

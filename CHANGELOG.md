@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.5.2 — Hardened Auto-Upgrade, Multi-Component Drift Detection & One-Click Desktop Handoff
+
+### Highlights
+- **Multi-Component Version Inventory & Auto-Detection (`src/dual_ai/updater.py`)**:
+  - Added `collect_component_inventory()` covering Python engine (on-disk vs loaded), installed host plugins (`plugin.json`), local loopback gateway (`/health` version & PID), and Desktop app.
+  - Added pure-stdlib installed Desktop auto-detection on Windows (PE `VS_FIXEDFILEINFO` via `ctypes` + Uninstall Registry) and macOS (`Info.plist`), so CLI, MCP App, and Web HUD accurately flag outdated desktop executables (e.g. `v1.2.4` vs `v1.5.2`) instead of falsely reporting "Up to date".
+- **Proxy-Aware Streaming Downloader, ETag Cache & Supply-Chain Hardening (`src/dual_ai/updater.py`)**:
+  - Replaced raw `http.client` with stdlib `urllib.request` (`ProxyHandler` + strict TLS + `_SafeGitHubRedirectHandler`), supporting system/env proxies, relative `Location` redirects, per-hop HTTPS/GitHub allowlist checks, and stripping `Authorization`/`Cookie` headers on every redirect (`GH_TOKEN`/`GITHUB_TOKEN` sent only to `api.github.com` via `add_unredirected_header`).
+  - Streamed downloads to `.part` temporary files with incremental SHA-256 hashing, disk-space and byte-cap checks, `fsync` + atomic `replace()`, automatic `.part` cleanup on mismatch, and cached verified reuse inside `~/.dual-ai/updates`.
+  - Added 5-minute ETag/304 release cache with `403`/`429` rate-limit fallback, removed unverified `git+https://` wheel fallback (`WHEEL_ASSET_MISSING`), blocked downgrades by default (`DOWNGRADE_BLOCKED`), added OS-level cross-process `upgrade.lock` (non-reentrant-safe `_sync_local_components_unlocked`), and added independent `sync_local_components()` with verified gateway PID/version restart checks.
+- **Trusted Rust Installer State & One-Click Windows Handoff (`desktop/src-tauri/src/lib.rs`, `apps/mcp-app/src/ui_core.js`)**:
+  - Fixed trust-boundary inversion: `AppState.verified_installer` is populated exclusively by Rust after independent canonical-path & SHA-256 verification inside `~/.dual-ai/updates` (blocking arbitrary JS path/hash injection and Windows Junction/reparse points via `FILE_ATTRIBUTE_REPARSE_POINT`).
+  - Added `detect_desktop_flavor()` (`nsis` / `msi` / `portable` / `dmg` / `appimage` / `deb`) with strict flavor-to-extension launch allowlists, `GetSystemDirectoryW`-resolved `msiexec.exe`, and `ShellExecuteW` UAC-safe launch + graceful `app.exit(0)` file-lock release.
+  - Added true one-click **"Upgrade All (Engine + Plugins + Desktop)"** (`dual-ai upgrade --all`, `target="all"`) and a 4-component version matrix in Settings across MCP App, Tauri Desktop, and Web HUD.
+- **Faster Release CI (`desktop/src-tauri/Cargo.toml`, `.github/workflows/release-desktop.yml`)**:
+  - Switched Rust release profile to `lto = "thin"` + `codegen-units = 16` (`e7aed4f`) and parallelized `build-desktop` with Python tests.
+- **Tests**:
+  - Added `tests/test_updater_hardening.py` (6 tests); full suite now **100/100 pytest**, **3/3 Rust** (0 warnings), **55/55 Python 3.10 AST clean**.
+
 ## v1.5.1 — Evolution Hardening, Full-Repo Audit & Multi-Model Security Fixes
 
 ### Highlights
