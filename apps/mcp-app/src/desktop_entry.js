@@ -22,7 +22,7 @@ const ui = mountDualAIGlassUI({
   platform: "desktop",
   hubSubtitle: "桌面中枢 · 本机监听",
   iconSvgUri: APP_ICON_SVG,
-  defaultHostTheme: "light",
+  defaultHostTheme: null,
 
   async getSnapshot() {
     return invoke("get_snapshot");
@@ -114,11 +114,21 @@ const ui = mountDualAIGlassUI({
       scopeKey: payload && payload.scope_key ? String(payload.scope_key) : null,
     });
   },
-  async openDownloadedInstaller(path, expectedSha256) {
+  async openDownloadedInstaller(path, expectedSha256, opts = {}) {
     return invoke("open_downloaded_installer", {
       path: path ? String(path) : null,
       expectedSha256: expectedSha256 ? String(expectedSha256) : null,
+      silent: opts && typeof opts.silent === "boolean" ? opts.silent : true,
     });
+  },
+  async startDragging() {
+    return invoke("start_window_drag");
+  },
+  async resetWindowPosition() {
+    return invoke("reset_window_position");
+  },
+  async getLaunchMeta() {
+    return invoke("get_app_launch_meta");
   },
   async revealInFolder(path) {
     return invoke("reveal_in_folder", { path });
@@ -321,6 +331,14 @@ async function bootDesktop() {
 
   // Verify CLI availability on launch so standalone desktop users get instant onboarding if CLI is missing
   const rtReqEpoch = runtimeAppliedEpoch;
+  invoke("get_app_launch_meta")
+    .then((meta) => {
+      if (meta && meta.just_updated && typeof ui.notifyJustUpdated === "function") {
+        ui.notifyJustUpdated(String(meta.version || ""));
+      }
+    })
+    .catch(() => {});
+
   invoke("check_cli_ready")
     .then((chk) => {
       const ok = Boolean(chk && chk.installed);
@@ -338,6 +356,16 @@ async function bootDesktop() {
             if (rt && typeof ui.applyRuntime === "function") ui.applyRuntime(rt);
           })
           .catch(() => {});
+        // Quiet delayed update check (uses 5-min ETag cache) so topbar shows a subtle pill when a newer Desktop exists
+        setTimeout(() => {
+          invoke("check_for_update", { force: false })
+            .then((info) => {
+              if (info && info.ok && typeof ui.applyBackgroundUpdateInfo === "function") {
+                ui.applyBackgroundUpdateInfo(info);
+              }
+            })
+            .catch(() => {});
+        }, 4000);
       }
     })
     .catch(() => {});

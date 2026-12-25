@@ -507,8 +507,11 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
-  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.4";
-  if (isDesktop) document.body.classList.add("is-desktop");
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.5";
+  if (isDesktop) {
+    document.documentElement.classList.add("is-desktop");
+    document.body.classList.add("is-desktop");
+  }
 
   const storedTheme = (() => {
     try {
@@ -1036,13 +1039,23 @@ export function mountDualAIGlassUI(bridge) {
     return L("未配置凭据", "No credential");
   }
 
-  // Theme resolution: auto follows host IDE (for MCP) or crisp Apple Light (for Desktop)
+  // Theme resolution: auto follows host IDE (for MCP) or OS system appearance (Apple HIG dark-mode.md)
   function resolveTheme() {
     if (state.themePref === "light" || state.themePref === "dark") return state.themePref;
     if (state.hostTheme === "dark" || state.hostTheme === "light") return state.hostTheme;
-    if (isDesktop) return "light";
     if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
     return "light";
+  }
+
+  if (window.matchMedia) {
+    try {
+      const mqDark = window.matchMedia("(prefers-color-scheme: dark)");
+      if (typeof mqDark.addEventListener === "function") {
+        mqDark.addEventListener("change", () => {
+          if (state.themePref === "auto") applyTheme();
+        });
+      }
+    } catch {}
   }
 
   function applyTheme() {
@@ -1084,22 +1097,121 @@ export function mountDualAIGlassUI(bridge) {
 
   const refs = {};
 
-  // Mini Glass Capsule (Tauri Collapsed Mode)
+  // Dynamic Island Liquid Glass Floating Capsule (Tauri Collapsed Mode — freely draggable with 4px click-vs-drag)
+  const capsuleGrip = el("span", { class: "capsule-grip", "aria-hidden": "true", text: "⋮⋮" });
   const capsuleDot = el("span", { class: "rt-livedot" });
   const capsuleTitle = el("span", { class: "capsule-title", text: "Dual AI" });
   const capsuleMeta = el("span", { class: "capsule-meta tabular", text: "" });
+  const capsuleExpandBtn = el("button", {
+    class: "capsule-act-btn",
+    type: "button",
+    title: L("展开主面板", "Expand panel"),
+    "aria-label": L("展开主面板", "Expand panel"),
+    text: "⤢",
+    onPointerdown: (e) => e.stopPropagation(),
+    onClick: (e) => {
+      e.stopPropagation();
+      if (bridge.expandFull) bridge.expandFull();
+    },
+  });
+  const capsuleSettingsBtn = el("button", {
+    class: "capsule-act-btn",
+    type: "button",
+    title: L("打开设置", "Open settings"),
+    "aria-label": L("打开设置", "Open settings"),
+    text: "⚙",
+    onPointerdown: (e) => e.stopPropagation(),
+    onClick: (e) => {
+      e.stopPropagation();
+      if (bridge.expandFull) bridge.expandFull();
+      toggleSettings(true);
+    },
+  });
+  const capsuleActions = el("div", { class: "capsule-actions" }, [capsuleExpandBtn, capsuleSettingsBtn]);
+
+  let capPtr = null;
   const capsuleBar = el(
     "div",
     {
       class: "capsule-bar",
-      onClick: () => bridge.expandFull && bridge.expandFull(),
+      role: "button",
+      tabindex: "0",
+      "aria-label": L("拖动胶囊移动位置，点击展开 Dual AI Swarm 面板", "Drag capsule to move, click to expand Dual AI Swarm"),
+      onPointerdown: (e) => {
+        if (e.button !== 0 || !e.isPrimary) return;
+        if (e.target && e.target.closest && e.target.closest(".capsule-act-btn")) return;
+        capPtr = { id: e.pointerId, sx: e.screenX, sy: e.screenY, dragged: false };
+        capsuleBar.classList.add("is-grabbing");
+        try {
+          capsuleBar.setPointerCapture(e.pointerId);
+        } catch {}
+      },
+      onPointermove: (e) => {
+        if (!capPtr || capPtr.id !== e.pointerId || capPtr.dragged) return;
+        if (Math.hypot(e.screenX - capPtr.sx, e.screenY - capPtr.sy) >= 4) {
+          capPtr.dragged = true;
+          try {
+            if (capsuleBar.hasPointerCapture(e.pointerId)) capsuleBar.releasePointerCapture(e.pointerId);
+          } catch {}
+          if (bridge.startDragging) {
+            bridge.startDragging().catch(() => {});
+          }
+        }
+      },
+      onPointerup: (e) => {
+        if (!capPtr || capPtr.id !== e.pointerId) return;
+        const wasDragged = capPtr.dragged;
+        capPtr = null;
+        capsuleBar.classList.remove("is-grabbing");
+        try {
+          if (capsuleBar.hasPointerCapture(e.pointerId)) capsuleBar.releasePointerCapture(e.pointerId);
+        } catch {}
+        if (!wasDragged && bridge.expandFull) {
+          bridge.expandFull();
+        }
+      },
+      onPointercancel: () => {
+        capPtr = null;
+        capsuleBar.classList.remove("is-grabbing");
+      },
+      onLostpointercapture: () => {
+        if (capPtr && capPtr.dragged) {
+          capPtr = null;
+          capsuleBar.classList.remove("is-grabbing");
+        }
+      },
+      onKeydown: (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          if (bridge.expandFull) bridge.expandFull();
+        }
+      },
     },
-    [el("div", { class: "capsule-left" }, [capsuleDot, capsuleTitle]), capsuleMeta]
+    [
+      el("div", { class: "capsule-left" }, [capsuleGrip, capsuleDot, capsuleTitle]),
+      el("div", { class: "capsule-right" }, [capsuleMeta, capsuleActions]),
+    ]
   );
+  refs.capsuleBar = capsuleBar;
   refs.capsuleDot = capsuleDot;
   refs.capsuleTitle = capsuleTitle;
   refs.capsuleMeta = capsuleMeta;
   root.appendChild(capsuleBar);
+
+  // Calm Floating Toast (post-upgrade confirmation & subtle desktop hints)
+  const appToast = el("div", { class: "app-toast", role: "status", "aria-live": "polite" });
+  let appToastTimer = null;
+  function showAppToast(text, durationMs = 3600) {
+    if (!text) return;
+    appToast.textContent = String(text);
+    appToast.classList.add("show");
+    if (appToastTimer) clearTimeout(appToastTimer);
+    appToastTimer = setTimeout(() => {
+      appToast.classList.remove("show");
+      appToastTimer = null;
+    }, durationMs);
+  }
+  root.appendChild(appToast);
 
   // Top Bar
   const topTitle = el("span", {
@@ -1123,6 +1235,13 @@ export function mountDualAIGlassUI(bridge) {
       const order = ["auto", "light", "dark"];
       const next = order[(order.indexOf(state.themePref) + 1) % order.length];
       setThemePref(next);
+    },
+  });
+  const topbarUpdBtn = el("button", {
+    class: "topbar-upd-pill",
+    type: "button",
+    onClick: () => {
+      toggleSettings(true, { scrollToUpdate: true });
     },
   });
   const settingsBtn = el("button", {
@@ -1188,15 +1307,17 @@ export function mountDualAIGlassUI(bridge) {
     {
       class: "prof-pill-btn",
       type: "button",
+      "aria-haspopup": "menu",
+      "aria-expanded": "false",
       onClick: (e) => {
         e.stopPropagation();
         state.profileMenuOpen = !state.profileMenuOpen;
         renderTopbar();
       },
     },
-    [profPillDot, profPillLabel, el("span", { text: "▾" })]
+    [profPillDot, profPillLabel, el("span", { text: "▾", "aria-hidden": "true" })]
   );
-  const profPopover = el("div", { class: "prof-popover hidden" });
+  const profPopover = el("div", { class: "prof-popover hidden", role: "menu" });
   const profPillWrap = el("div", { class: "prof-pill-wrap" }, [profPillBtn, profPopover]);
   document.addEventListener("click", (e) => {
     if (state.profileMenuOpen && !profPillWrap.contains(e.target)) {
@@ -1204,16 +1325,55 @@ export function mountDualAIGlassUI(bridge) {
       renderTopbar();
     }
   });
+  document.addEventListener("keydown", (e) => {
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key === ",") {
+      e.preventDefault();
+      toggleSettings(state.view !== "settings");
+      return;
+    }
+    if (isDesktop && mod && (e.key === "m" || e.key === "M")) {
+      e.preventDefault();
+      if (state.collapsed && bridge.expandFull) bridge.expandFull();
+      else if (!state.collapsed && bridge.collapseToPill) bridge.collapseToPill();
+      return;
+    }
+    if (e.key !== "Escape") return;
+    if (state.profileMenuOpen) {
+      state.profileMenuOpen = false;
+      renderTopbar();
+      profPillBtn.focus();
+      return;
+    }
+    if (state.view === "settings" && !state.providerForm && !isSettingsInputFocused()) {
+      toggleSettings(false);
+    }
+  });
+
+  const topbarDragEl = el(
+    "div",
+    {
+      class: "topbar-drag",
+      ...(isDesktop
+        ? {
+            "data-tauri-drag-region": "",
+            title: L("拖动移动窗口 · 双击折叠为悬浮胶囊", "Drag to move · Double-click to collapse to capsule"),
+            onDblclick: () => bridge.collapseToPill && bridge.collapseToPill(),
+          }
+        : {}),
+    },
+    [topSub]
+  );
 
   const topbar = el("header", { class: "topbar" }, [
     el("div", { class: "topbar-left" }, [
       topTitle,
       liveDot,
-      el("div", { class: "topbar-drag", ...(isDesktop ? { "data-tauri-drag-region": "" } : {}) }, [topSub]),
+      topbarDragEl,
       connPill,
       returnLiveBtn,
     ]),
-    el("div", { class: "topbar-right" }, [profPillWrap, themeBtn, settingsBtn, winCtrls]),
+    el("div", { class: "topbar-right" }, [topbarUpdBtn, profPillWrap, themeBtn, settingsBtn, winCtrls]),
   ]);
   refs.topTitle = topTitle;
   refs.liveDot = liveDot;
@@ -1674,12 +1834,16 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   function spawnOrb(pts, { durationMs = 760, variant = "forward", reverse = false } = {}) {
-    if (!pts || document.hidden) return;
+    if (!pts || document.hidden || state.collapsed || state.view !== "route") return;
     if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (activeOrbs.length >= 16) return;
     const g = svgEl("g");
-    const halo = svgEl("circle", { r: "9", class: "pkt-halo" });
+    const halo = svgEl("circle", {
+      r: variant === "back" ? "8" : "8.5",
+      class: variant === "error" ? "pkt-halo err" : variant === "back" ? "pkt-halo back" : "pkt-halo",
+    });
     const core = svgEl("circle", {
-      r: variant === "forward" ? "4.4" : "4.8",
+      r: variant === "forward" ? "3.8" : "4.0",
       class: variant === "error" ? "pkt-core err" : variant === "back" ? "pkt-core back" : "pkt-core",
     });
     g.appendChild(halo);
@@ -1695,7 +1859,7 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   function stepOrbs(now) {
-    if (document.hidden) {
+    if (document.hidden || state.collapsed) {
       activeOrbs.splice(0).forEach((o) => o.g.remove());
       orbRaf = null;
       return;
@@ -1703,9 +1867,11 @@ export function mountDualAIGlassUI(bridge) {
     for (let i = activeOrbs.length - 1; i >= 0; i--) {
       const o = activeOrbs[i];
       const rawT = Math.min(1, (now - o.start) / o.durationMs);
-      const eased = 1 - Math.pow(1 - rawT, 3);
+      const eased = rawT < 0.5 ? 2 * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 2) / 2;
       const pos = evalCubic(o.pts[0], o.pts[1], o.pts[2], o.pts[3], eased);
+      const edgeFade = Math.sin(Math.PI * Math.min(1, Math.max(0, rawT)));
       o.g.setAttribute("transform", `translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})`);
+      o.g.setAttribute("opacity", Math.min(1, edgeFade * 1.45).toFixed(2));
       if (rawT >= 1) {
         o.g.remove();
         activeOrbs.splice(i, 1);
@@ -1713,6 +1879,49 @@ export function mountDualAIGlassUI(bridge) {
     }
     orbRaf = activeOrbs.length ? requestAnimationFrame(stepOrbs) : null;
   }
+
+  // Continuous living luminous energy flow across active Agent <-> Hub <-> Model links while running
+  let liveOrbBeat = 0;
+  setInterval(() => {
+    if (document.hidden || state.collapsed || state.view !== "route" || isIdleView()) return;
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const anyRunningNow = state.running || (state.viewMode === "live" && getRunningSessions().length > 0);
+    if (!anyRunningNow) return;
+
+    liveOrbBeat += 1;
+    const a2h = wireGeometry.agentToHub;
+    const activeKeys = state.accts.filter((a) => a.state === "active").map((a) => a.key);
+    if (!activeKeys.length && wireGeometry.hubToAccts.size > 0) {
+      const firstKey = wireGeometry.hubToAccts.keys().next().value;
+      if (firstKey) activeKeys.push(firstKey);
+    }
+
+    if (liveOrbBeat % 2 === 1) {
+      // Forward call pulse: Agent -> Dual AI Swarm -> Active Model(s)
+      if (a2h) spawnOrb(a2h, { durationMs: 620, variant: "forward", reverse: false });
+      if (activeKeys.length) {
+        setTimeout(() => {
+          if (document.hidden || state.collapsed || state.view !== "route") return;
+          activeKeys.forEach((k) => {
+            const pts = wireGeometry.hubToAccts.get(k);
+            if (pts) spawnOrb(pts, { durationMs: 680, variant: "forward", reverse: false });
+          });
+        }, 250);
+      }
+    } else {
+      // Subtle streaming response pulse: Active Model(s) -> Dual AI Swarm -> Agent
+      activeKeys.forEach((k) => {
+        const pts = wireGeometry.hubToAccts.get(k);
+        if (pts) spawnOrb(pts, { durationMs: 700, variant: "back", reverse: true });
+      });
+      if (a2h) {
+        setTimeout(() => {
+          if (document.hidden || state.collapsed || state.view !== "route") return;
+          spawnOrb(a2h, { durationMs: 640, variant: "back", reverse: true });
+        }, 280);
+      }
+    }
+  }, 1250);
 
   function pulseNode(nodeEl) {
     if (!nodeEl) return;
@@ -2441,6 +2650,7 @@ export function mountDualAIGlassUI(bridge) {
     profPillDot.style.background = actProf.color || "var(--accent)";
     profPillLabel.textContent = activeKeysN > 0 ? `${actProf.name} · ${activeKeysN}K` : String(actProf.name || L("个人", "Personal"));
     profPillBtn.title = L("切换当前工作档案（仅影响新任务）", "Switch active profile (applies to new runs)");
+    profPillBtn.setAttribute("aria-expanded", state.profileMenuOpen ? "true" : "false");
     profPopover.classList.toggle("hidden", !state.profileMenuOpen);
     if (state.profileMenuOpen) {
       profPopover.textContent = "";
@@ -2452,6 +2662,7 @@ export function mountDualAIGlassUI(bridge) {
             {
               class: "prof-pop-row" + (isAct ? " active" : ""),
               type: "button",
+              role: "menuitem",
               onClick: async () => {
                 state.profileMenuOpen = false;
                 renderTopbar();
@@ -2470,6 +2681,7 @@ export function mountDualAIGlassUI(bridge) {
         el("button", {
           class: "prof-pop-row",
           type: "button",
+          role: "menuitem",
           text: L("管理用户档案与密钥 ›", "Manage Profiles & Keys ›"),
           onClick: () => {
             state.profileMenuOpen = false;
@@ -2479,7 +2691,7 @@ export function mountDualAIGlassUI(bridge) {
         })
       );
     }
-    const themeLabel = L("切换液态玻璃主题", "Toggle Liquid Glass theme");
+    const themeLabel = L("切换外观主题", "Toggle appearance theme");
     const pinLabel = L("置顶窗口", "Always on top");
     const nextScreenLabel = L("切换显示器", "Move to next monitor");
     const pillLabel = L("折叠为迷你玻璃胶囊", "Collapse to mini glass capsule");
@@ -2488,6 +2700,7 @@ export function mountDualAIGlassUI(bridge) {
     themeBtn.setAttribute("aria-label", themeLabel);
     pinBtn.title = pinLabel;
     pinBtn.setAttribute("aria-label", pinLabel);
+    pinBtn.setAttribute("aria-pressed", state.pinned ? "true" : "false");
     nextScreenBtn.title = nextScreenLabel;
     nextScreenBtn.setAttribute("aria-label", nextScreenLabel);
     pillBtn.title = pillLabel;
@@ -2527,6 +2740,17 @@ export function mountDualAIGlassUI(bridge) {
       ? `● ${t("backToLive")} (${L("新请求", "New")})`
       : `‹ ${t("backToLive")}`;
     returnLiveBtn.classList.toggle("show", state.viewMode === "replay");
+    const updInfo = state.updateInfo || {};
+    const updComp = updInfo.components || {};
+    const showDeskUpdPill = Boolean(isDesktop && updComp.desktop_update_available && updInfo.latest_version);
+    topbarUpdBtn.classList.toggle("show", showDeskUpdPill);
+    if (showDeskUpdPill) {
+      topbarUpdBtn.textContent = `↑ v${updInfo.latest_version}`;
+      topbarUpdBtn.title = L(
+        `发现新版桌面端 v${updInfo.latest_version}，点击一键自升级`,
+        `Desktop v${updInfo.latest_version} available — click to self-upgrade`
+      );
+    }
     settingsBtn.textContent = state.view === "settings" ? `‹ ${t("backToRoute")}` : `${t("settings")} ›`;
     applyTheme();
   }
@@ -2534,13 +2758,16 @@ export function mountDualAIGlassUI(bridge) {
   function renderCapsule() {
     const runningSessions = getRunningSessions();
     const anyRunning = state.running || runningSessions.length > 0;
-    capsuleDot.className = "rt-livedot" + (anyRunning ? " pulsing" : "");
+    const isErr = !anyRunning && state.events.some((e) => e.type === "run.error");
+    capsuleBar.classList.toggle("is-running", anyRunning);
+    capsuleBar.classList.toggle("is-err", isErr);
+    capsuleDot.className = "rt-livedot" + (anyRunning ? " pulsing" : isErr ? " error" : "");
     const activeAcct = state.accts.find((a) => a.state === "active") || state.accts[0];
     capsuleTitle.textContent =
       runningSessions.length >= 2
-        ? `Dual AI · ${runningSessions.length} ${t("multiLive")}`
+        ? `${runningSessions.length} ${t("multiLive")}`
         : anyRunning
-          ? `Dual AI · ${activeAcct ? activeAcct.displayName : t("hubWorking")}`
+          ? `${activeAcct ? activeAcct.displayName : t("hubWorking")}`
           : `Dual AI · ${t("waitingTitle")}`;
     capsuleMeta.textContent = anyRunning
       ? fmtDuration(state.elapsedSec)
@@ -7735,15 +7962,26 @@ export function mountDualAIGlassUI(bridge) {
                 reused: Boolean(deskRes.reused),
               }
             : null;
+          const isBusyNow = state.running || getRunningSessions().length > 0;
           if (bridge.openDownloadedInstaller && deskRes.path && deskRes.sha256) {
-            const launchRes = await bridge.openDownloadedInstaller(deskRes.path, deskRes.sha256);
+            if (isBusyNow) {
+              state.updateBanner = {
+                ok: true,
+                text: L(
+                  `新版桌面端安装包（${deskRes.filename || "setup"}）已通过 SHA-256 校验就绪。当前有协作任务运行中，未强制退出；任务结束后点击下方「▶ 静默升级并自动重启」即可完成自升级。`,
+                  `Verified desktop installer (${deskRes.filename || "setup"}) is ready. A task is currently running; click "Silent Upgrade & Relaunch" below when ready.`
+                ),
+              };
+              return;
+            }
+            const launchRes = await bridge.openDownloadedInstaller(deskRes.path, deskRes.sha256, { silent: true });
             state.updateBanner = {
               ok: true,
               text:
                 (launchRes && launchRes.message) ||
                 (launchRes && launchRes.portable
                   ? L("便携版已校验并打开所在文件夹，请先退出当前桌面端后手动替换。", "Portable build verified and revealed; exit and replace manually.")
-                  : L("已校验并启动安装程序，旧版桌面端即将自动退出以完成覆盖安装。", "Verified and launched installer; desktop app will exit to finish upgrading.")),
+                  : L("已校验并交接给独立升级助手：即将自动退出、覆盖安装并重新启动新版桌面端。", "Verified and handed off to updater: exiting, installing, and relaunching automatically.")),
             };
             return;
           }
@@ -7758,6 +7996,7 @@ export function mountDualAIGlassUI(bridge) {
             if (refreshed) state.updateInfo = refreshed;
           } catch {}
         }
+        renderTopbar();
         return;
       }
 
@@ -7774,13 +8013,30 @@ export function mountDualAIGlassUI(bridge) {
                 reused: Boolean(res.reused),
               }
             : null;
-          state.updateBanner = {
-            ok: true,
-            text: L(
-              `${res.reused ? "已复用本地" : "已流式下载并"}${res.sha256_verified ? "通过 SHA-256 校验" : "保存"}桌面端安装包：${res.filename || res.path}`,
-              `${res.reused ? "Reused cached" : "Downloaded"}${res.sha256_verified ? " & SHA-256 verified" : ""} desktop installer: ${res.filename || res.path}`
-            ),
-          };
+          const isBusyNow = state.running || getRunningSessions().length > 0;
+          const shouldAutoLaunch = Boolean(isDesktop && bridge.openDownloadedInstaller && res.path && res.sha256 && !isBusyNow);
+          if (shouldAutoLaunch) {
+            const launchRes = await bridge.openDownloadedInstaller(res.path, res.sha256, { silent: true });
+            state.updateBanner = {
+              ok: true,
+              text:
+                (launchRes && launchRes.message) ||
+                L("已校验并交接给独立升级助手：即将自动退出、覆盖安装并重新启动新版桌面端。", "Verified and handed off to updater: exiting, installing, and relaunching automatically."),
+            };
+          } else {
+            state.updateBanner = {
+              ok: true,
+              text: isBusyNow && isDesktop
+                ? L(
+                    `桌面端安装包（${res.filename || res.path}）已通过 SHA-256 校验。因当前有任务运行中已暂缓自动退出，可点击下方按钮立即升级。`,
+                    `Desktop installer (${res.filename || res.path}) SHA-256 verified. Auto-restart paused while a task is running; click below to upgrade now.`
+                  )
+                : L(
+                    `${res.reused ? "已复用本地" : "已流式下载并"}${res.sha256_verified ? "通过 SHA-256 校验" : "保存"}桌面端安装包：${res.filename || res.path}`,
+                    `${res.reused ? "Reused cached" : "Downloaded"}${res.sha256_verified ? " & SHA-256 verified" : ""} desktop installer: ${res.filename || res.path}`
+                  ),
+            };
+          }
         } else {
           const stepText = Array.isArray(res.steps) && res.steps.length ? ` (${res.steps.join("; ")})` : "";
           state.updateBanner = {
@@ -7958,7 +8214,12 @@ export function mountDualAIGlassUI(bridge) {
                   class: "glass-btn",
                   type: "button",
                   disabled: busy,
-                  text: state.busyAction === "update-desktop" ? L("下载中…", "Downloading…") : t("updateDownloadDesktop"),
+                  text:
+                    state.busyAction === "update-desktop"
+                      ? L("正在校验并准备自升级…", "Preparing self-upgrade…")
+                      : isDesktop
+                        ? L("重新覆盖安装本桌面端", "Reinstall / Self-Upgrade Desktop")
+                        : t("updateDownloadDesktop"),
                   onClick: () => handleRunUpgrade("desktop"),
                 })
               : null,
@@ -8001,10 +8262,29 @@ export function mountDualAIGlassUI(bridge) {
                 type: "button",
                 text: isPortable
                   ? L("打开便携版目录（退出后手动替换）", "Reveal Portable Exe (Exit & Replace)")
-                  : L("▶ 退出并启动安装程序", "▶ Exit & Run Installer"),
+                  : L("▶ 静默升级并自动重启", "▶ Silent Upgrade & Auto-Relaunch"),
                 onClick: async () => {
                   try {
-                    const out = await bridge.openDownloadedInstaller(dl.path, dl.sha256);
+                    const out = await bridge.openDownloadedInstaller(dl.path, dl.sha256, { silent: true });
+                    if (out && out.message) {
+                      state.updateBanner = { ok: true, text: String(out.message) };
+                      renderSettings();
+                    }
+                  } catch (err) {
+                    state.updateBanner = { ok: false, text: String(err && err.message ? err.message : err) };
+                    renderSettings();
+                  }
+                },
+              })
+            : null,
+          bridge.openDownloadedInstaller && dl.sha256 && !isPortable
+            ? el("button", {
+                class: "glass-btn",
+                type: "button",
+                text: L("打开安装向导", "Run Installer Wizard"),
+                onClick: async () => {
+                  try {
+                    const out = await bridge.openDownloadedInstaller(dl.path, dl.sha256, { silent: false });
                     if (out && out.message) {
                       state.updateBanner = { ok: true, text: String(out.message) };
                       renderSettings();
@@ -8598,9 +8878,20 @@ export function mountDualAIGlassUI(bridge) {
     },
     setCollapsed(collapsed) {
       state.collapsed = Boolean(collapsed);
+      document.documentElement.classList.toggle("is-collapsed", state.collapsed);
       document.body.classList.toggle("is-collapsed", state.collapsed);
       renderCapsule();
       if (!state.collapsed) requestAnimationFrame(() => redrawWires());
+    },
+    applyBackgroundUpdateInfo(info) {
+      if (!info || typeof info !== "object") return;
+      state.updateInfo = info;
+      renderTopbar();
+      if (state.view === "settings") safeRenderSettings();
+    },
+    notifyJustUpdated(version) {
+      const ver = version || APP_VERSION;
+      showAppToast(L(`✓ 已自动升级至 Dual AI Swarm v${ver}`, `✓ Updated to Dual AI Swarm v${ver}`), 4200);
     },
     setPinnedState(pinned) {
       state.pinned = Boolean(pinned);

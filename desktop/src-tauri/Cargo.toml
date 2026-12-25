@@ -1,6 +1,6 @@
 [package]
 name = "dual-ai-swarm"
-version = "1.5.4"
+version = "1.5.5"
 description = "Dual AI Swarm — Cross-platform native system-tray & always-on-top floating multi-model HUD"
 authors = ["Dual AI Contributors"]
 license = "MIT"
@@ -14,7 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"

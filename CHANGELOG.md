@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.5.5 — Seamless Desktop Self-Upgrade, Transparent Dynamic Island Capsule & Live Call Animations
+
+### Highlights
+- **Seamless One-Click Desktop Self-Upgrade (`desktop/src-tauri/src/main.rs`, `desktop/src-tauri/src/lib.rs`, `apps/mcp-app/src/desktop_entry.js`, `apps/mcp-app/src/ui_core.js`)**:
+  - Added a pure-Rust, zero-script self-upgrade handoff (`--update-handoff` via `~/.dual-ai/updates/.handoff-updater.exe`): waits for the old process PID via Win32 `OpenProcess` + `WaitForSingleObject`, re-verifies installer SHA-256 within `~/.dual-ai/updates`, executes NSIS `/S` (or interactive / MSI `/passive /norestart`) via `ShellExecuteExW`, and automatically relaunches `dual-ai-swarm.exe --just-updated` with a calm post-upgrade toast (or restores the previous binary on cancel/failure).
+  - Added a quiet topbar update badge (`↑ vX.Y.Z`) fed by a non-intrusive background update check 4 seconds after startup, a running-task safety guard when upgrading mid-run (explicit silent-upgrade & wizard buttons), and an explicit reinstall option when already up-to-date.
+- **True Transparent Dynamic Island Liquid Glass Capsule & Free Dragging (`desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml`, `desktop/src-tauri/src/lib.rs`, `apps/mcp-app/src/glass.css`, `apps/mcp-app/src/ui_core.js`)**:
+  - Enabled native window transparency (`transparent: true`, `macOSPrivateApi: true`) and dynamic `set_shadow(false)` in capsule mode (`296×64` logical window with shadow padding around the `44px` Liquid Glass pill), eliminating the opaque rectangular border around collapsed capsules while preserving the full luminous Liquid Glass aesthetic when expanded.
+  - Added a 4px screen-coordinate drag-vs-click threshold invoking native `start_window_drag`, hover-revealed expand (`⤢`) and settings (`⚙`) micro-actions, drag grip (`⋮⋮`), multi-monitor `work_area`-clamped position/size persistence (`~/.dual-ai/window_state.json`), and a tray **"重置窗口与胶囊位置 (Reset Position)"** recovery item.
+- **Everyday Ergonomics & Restrained UX (`apps/mcp-app/src/ui_core.js`, `apps/mcp-app/src/glass.css`, `desktop/src-tauri/src/lib.rs`)**:
+  - Added double-click on the titlebar drag strip to collapse into the capsule, global shortcuts `Ctrl/Cmd+M` (toggle capsule) and `Ctrl/Cmd+,` (toggle Settings), `Escape` to dismiss popovers/Settings, and restrained background behavior (background runs update the capsule indicator without yanking the window open).
+  - Preserved the full luminous `v1.5.4` Apple Liquid Glass look while retaining accessible semantic text contrast tokens, `prefers-reduced-transparency`, `prefers-contrast: more`, and `prefers-reduced-motion` support.
+- **Live Active-Call Routing Animations (`apps/mcp-app/src/ui_core.js`, `apps/mcp-app/src/glass.css`)**:
+  - Added a continuous bidirectional luminous orb heartbeat (`1250ms` cycle) flowing across both active wires (`Antigravity ↔ Dual AI Swarm ↔ Active Model`) while a call is running and visible, paired with glowing faster wire flow (`0.62s`), central Hub breathing halo (`hubBreathe`), and a subtle diagonal liquid light sweep (`cardSweep`) across the active model card.
+- **Tests**:
+  - Added `test_window_clamping_and_handoff_arg_parser`; full suite **105/105 pytest**, **5/5 Rust** (0 warnings).
+
 ## v1.5.4 — Codex-Led Full-Stack Hardening (Auto-Upgrade, CLI Isolation, Tauri Trust Chain, Bridges & Two-Stage CI)
 
 ### Highlights

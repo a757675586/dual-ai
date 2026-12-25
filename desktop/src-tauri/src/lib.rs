@@ -1,6 +1,6 @@
 mod autostart;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -26,9 +26,32 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const FULL_W_LOGICAL: f64 = 780.0;
 const FULL_H_LOGICAL: f64 = 540.0;
-const PILL_W_LOGICAL: f64 = 268.0;
-const PILL_H_LOGICAL: f64 = 54.0;
-const MARGIN_LOGICAL: f64 = 20.0;
+const PILL_W_LOGICAL: f64 = 296.0;
+const PILL_H_LOGICAL: f64 = 64.0;
+const MARGIN_LOGICAL: f64 = 18.0;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SavedExpandedRect {
+    monitor: String,
+    rel_x: i32,
+    rel_y: i32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SavedCapsulePos {
+    monitor: String,
+    rel_x: i32,
+    rel_y: i32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct WindowPersistState {
+    schema_version: u32,
+    expanded: Option<SavedExpandedRect>,
+    capsule: Option<SavedCapsulePos>,
+}
 
 #[derive(Clone)]
 struct VerifiedInstaller {
@@ -43,9 +66,12 @@ struct AppState {
     collapsed: AtomicBool,
     pinned: AtomicBool,
     autostart_enabled: AtomicBool,
+    just_updated: AtomicBool,
+    transitioning: AtomicBool,
     autostart_menu: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
     verified_installer: Mutex<Option<VerifiedInstaller>>,
     installer_launching: AtomicBool,
+    window_state: Mutex<WindowPersistState>,
 }
 
 #[cfg(target_os = "windows")]
@@ -99,7 +125,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_shell_execute(file: &Path, params: Option<&str>) -> Result<(), String> {
+fn windows_shell_execute_wait(file: &Path, params: Option<&str>, wait_ms: u32) -> Result<u32, String> {
     const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
     const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
     let op_w = to_wide_null("open");
@@ -124,20 +150,169 @@ fn windows_shell_execute(file: &Path, params: Option<&str>) -> Result<(), String
         h_process: 0,
     };
     let ok = unsafe { ShellExecuteExW(&mut sei) };
-    if ok != 0 {
-        if sei.h_process != 0 {
+    if ok == 0 {
+        let err_code = unsafe { GetLastError() };
+        if err_code == 1223 || err_code == 5 {
+            return Err("安装程序启动已被取消或拒绝提权，当前应用保持运行。".into());
+        }
+        return Err(format!("通过系统 ShellExecuteExW 启动安装程序失败（Win32 错误码 {err_code}）。"));
+    }
+    let mut exit_code: u32 = 0;
+    if sei.h_process != 0 {
+        if wait_ms > 0 {
             unsafe {
-                CloseHandle(sei.h_process);
+                WaitForSingleObject(sei.h_process, wait_ms);
+                GetExitCodeProcess(sei.h_process, &mut exit_code);
             }
         }
-        return Ok(());
+        unsafe {
+            CloseHandle(sei.h_process);
+        }
     }
-    let err_code = unsafe { GetLastError() };
-    if err_code == 1223 || err_code == 5 {
-        Err("安装程序启动已被取消或拒绝提权，当前应用保持运行。".into())
-    } else {
-        Err(format!("通过系统 ShellExecuteExW 启动安装程序失败（Win32 错误码 {err_code}）。"))
+    Ok(exit_code)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shell_execute(file: &Path, params: Option<&str>) -> Result<(), String> {
+    windows_shell_execute_wait(file, params, 0).map(|_| ())
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    if pid == 0 {
+        return;
     }
+    let h = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if h != 0 {
+        unsafe {
+            WaitForSingleObject(h, timeout_ms);
+            CloseHandle(h);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HandoffArgs {
+    parent_pid: u32,
+    installer: PathBuf,
+    sha256: String,
+    flavor: String,
+    relaunch: PathBuf,
+    silent: bool,
+}
+
+fn parse_update_handoff_args(args: &[String]) -> Option<HandoffArgs> {
+    if !args.iter().any(|a| a == "--update-handoff") {
+        return None;
+    }
+    let mut parent_pid: u32 = 0;
+    let mut installer = String::new();
+    let mut sha256 = String::new();
+    let mut flavor = String::new();
+    let mut relaunch = String::new();
+    let mut silent = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--parent-pid" if i + 1 < args.len() => {
+                parent_pid = args[i + 1].parse::<u32>().unwrap_or(0);
+                i += 2;
+            }
+            "--installer" if i + 1 < args.len() => {
+                installer = args[i + 1].clone();
+                i += 2;
+            }
+            "--sha256" if i + 1 < args.len() => {
+                sha256 = args[i + 1].trim().to_ascii_lowercase();
+                i += 2;
+            }
+            "--flavor" if i + 1 < args.len() => {
+                flavor = args[i + 1].trim().to_ascii_lowercase();
+                i += 2;
+            }
+            "--relaunch" if i + 1 < args.len() => {
+                relaunch = args[i + 1].clone();
+                i += 2;
+            }
+            "--silent" => {
+                silent = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if installer.is_empty() || sha256.len() != 64 || relaunch.is_empty() {
+        return None;
+    }
+    Some(HandoffArgs {
+        parent_pid,
+        installer: PathBuf::from(installer),
+        sha256,
+        flavor,
+        relaunch: PathBuf::from(relaunch),
+        silent,
+    })
+}
+
+/// Pure-Rust zero-script self-upgrade handoff mode invoked from `main.rs` BEFORE Tauri/WebView2 starts.
+/// Waits for the old desktop PID to release all file locks, re-verifies SHA-256 inside `~/.dual-ai/updates`,
+/// runs the verified NSIS/MSI installer, and automatically relaunches the upgraded desktop app.
+pub fn try_run_update_handoff() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(h) = parse_update_handoff_args(&args) else {
+        return false;
+    };
+    #[cfg(target_os = "windows")]
+    {
+        wait_for_pid_exit(h.parent_pid, 15_000);
+        // Brief settle so Windows releases any remaining WebView2/exe handles
+        thread::sleep(Duration::from_millis(350));
+
+        let mut installed_ok = false;
+        if let Ok((_, canon_inst)) = validate_private_update_file(&h.installer.to_string_lossy()) {
+            let ext = canon_inst
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if platform_flavor_ext_allowed(&h.flavor, &ext) {
+                if let Ok(actual_sha) = sha256_file_hex(&canon_inst) {
+                    if actual_sha == h.sha256 {
+                        let launch_target = strip_windows_verbatim_prefix(&canon_inst);
+                        let run_res = if ext == "msi" {
+                            let msiexec = windows_system32_dir().join("msiexec.exe");
+                            let params = format!("/i \"{}\" /passive /norestart", launch_target.display());
+                            windows_shell_execute_wait(&msiexec, Some(&params), 180_000)
+                        } else {
+                            let params = if h.silent { Some("/S") } else { None };
+                            windows_shell_execute_wait(&launch_target, params, 180_000)
+                        };
+                        if let Ok(code) = run_res {
+                            if code == 0 || (ext == "msi" && code == 3010) {
+                                installed_ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Always relaunch desktop app: upgraded binary with `--just-updated` on success,
+        // or previous binary without flag if user cancelled UAC / install failed.
+        if h.relaunch.is_file() {
+            let mut cmd = Command::new(&h.relaunch);
+            if installed_ok {
+                cmd.arg("--just-updated");
+            }
+            let _ = cmd.spawn();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = h;
+    }
+    true
 }
 
 fn detect_desktop_flavor() -> &'static str {
@@ -180,6 +355,9 @@ extern "system" {
     fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
     fn GetLastError() -> u32;
     fn CloseHandle(h_object: isize) -> i32;
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+    fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
 }
 
 #[cfg(target_os = "windows")]
@@ -684,6 +862,114 @@ fn list_history_summaries(limit: usize) -> Vec<Value> {
     out
 }
 
+fn window_state_file() -> PathBuf {
+    dual_ai_home().join("window_state.json")
+}
+
+fn load_window_persist_state() -> WindowPersistState {
+    let p = window_state_file();
+    if let Ok(txt) = fs::read_to_string(&p) {
+        if let Ok(st) = serde_json::from_str::<WindowPersistState>(&txt) {
+            return st;
+        }
+    }
+    WindowPersistState {
+        schema_version: 1,
+        expanded: None,
+        capsule: None,
+    }
+}
+
+fn save_window_persist_state(st: &WindowPersistState) {
+    let p = window_state_file();
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(txt) = serde_json::to_string_pretty(st) {
+        let tmp = p.with_file_name(format!(".window_state.{}.tmp", std::process::id()));
+        if fs::write(&tmp, txt).is_ok() {
+            if fs::rename(&tmp, &p).is_err() {
+                let _ = fs::write(&p, fs::read(&tmp).unwrap_or_default());
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+fn clamp_position_in_work_area(
+    wa_x: i32,
+    wa_y: i32,
+    wa_w: i32,
+    wa_h: i32,
+    win_w: i32,
+    win_h: i32,
+    rel_x: i32,
+    rel_y: i32,
+) -> (i32, i32) {
+    let max_rx = (wa_w - win_w).max(0);
+    let max_ry = (wa_h - win_h).max(0);
+    let clamped_rx = rel_x.clamp(0, max_rx);
+    let clamped_ry = rel_y.clamp(0, max_ry);
+    (wa_x + clamped_rx, wa_y + clamped_ry)
+}
+
+fn find_monitor_by_name_or_fallback(window: &WebviewWindow, name: &str) -> Option<tauri::Monitor> {
+    if !name.is_empty() {
+        if let Ok(list) = window.available_monitors() {
+            if let Some(m) = list.into_iter().find(|m| m.name().map(|s| s.as_str()) == Some(name)) {
+                return Some(m);
+            }
+        }
+    }
+    current_or_primary_monitor(window)
+}
+
+fn capture_current_window_geometry(window: &WebviewWindow, state: &Arc<AppState>) {
+    if state.transitioning.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    let Ok(size) = window.outer_size() else {
+        return;
+    };
+    let Some(mon) = current_or_primary_monitor(window) else {
+        return;
+    };
+    let wa = mon.work_area();
+    let mon_name = mon.name().cloned().unwrap_or_default();
+    let rel_x = pos.x - wa.position.x;
+    let rel_y = pos.y - wa.position.y;
+    let is_collapsed = state.collapsed.load(Ordering::SeqCst);
+
+    let snapshot = {
+        let Ok(mut guard) = state.window_state.lock() else {
+            return;
+        };
+        guard.schema_version = 1;
+        if is_collapsed {
+            guard.capsule = Some(SavedCapsulePos {
+                monitor: mon_name,
+                rel_x,
+                rel_y,
+            });
+        } else if size.width >= 360 && size.height >= 300 {
+            guard.expanded = Some(SavedExpandedRect {
+                monitor: mon_name,
+                rel_x,
+                rel_y,
+                width: size.width,
+                height: size.height,
+            });
+        } else {
+            return;
+        }
+        guard.clone()
+    };
+    save_window_persist_state(&snapshot);
+}
+
 /// Multi-monitor-aware positioning on whichever monitor currently holds `window`.
 /// Respects OS taskbar/dock via `work_area()`, DPI `scale_factor()`, and negative left-monitor coordinates.
 fn position_on_monitor(window: &WebviewWindow, monitor: &tauri::Monitor, collapsed: bool) {
@@ -696,8 +982,8 @@ fn position_on_monitor(window: &WebviewWindow, monitor: &tauri::Monitor, collaps
     let margin = (MARGIN_LOGICAL * scale).round() as i32;
 
     let (target_w, target_h, x, y) = if collapsed {
-        let min_pw = (200.0 * scale).round() as i32;
-        let min_ph = (48.0 * scale).round() as i32;
+        let min_pw = (220.0 * scale).round() as i32;
+        let min_ph = (56.0 * scale).round() as i32;
         let pw = ((PILL_W_LOGICAL * scale).round() as i32).min((wa_w - margin * 2).max(min_pw)).max(1);
         let ph = ((PILL_H_LOGICAL * scale).round() as i32).min((wa_h - margin * 2).max(min_ph)).max(1);
         (pw, ph, wa_x + wa_w - pw - margin, wa_y + wa_h - ph - margin)
@@ -729,10 +1015,42 @@ fn apply_expand(app: &AppHandle, focus: bool, force_reposition: bool) {
         let was_collapsed = state.collapsed.load(Ordering::SeqCst);
         let was_visible = win.is_visible().unwrap_or(false);
         let pinned = state.pinned.load(Ordering::SeqCst);
+        if was_collapsed {
+            capture_current_window_geometry(&win, &state);
+        }
+        state.transitioning.store(true, Ordering::SeqCst);
         let _ = win.set_min_size(Some(LogicalSize::new(420.0, 380.0)));
         let _ = win.set_resizable(true);
-        if force_reposition || was_collapsed || !was_visible {
+        let _ = win.set_shadow(true);
+        if force_reposition {
             if let Some(mon) = current_or_primary_monitor(&win) {
+                position_on_monitor(&win, &mon, false);
+            }
+        } else if was_collapsed || !was_visible {
+            let saved = state.window_state.lock().ok().and_then(|g| g.expanded.clone());
+            if let Some(rect) = saved {
+                if let Some(mon) = find_monitor_by_name_or_fallback(&win, &rect.monitor) {
+                    let scale = mon.scale_factor();
+                    let wa = mon.work_area();
+                    let min_fw = (420.0 * scale).round() as i32;
+                    let min_fh = (360.0 * scale).round() as i32;
+                    let w = (rect.width as i32).clamp(min_fw, wa.size.width as i32).max(1);
+                    let h = (rect.height as i32).clamp(min_fh, wa.size.height as i32).max(1);
+                    let (x, y) = clamp_position_in_work_area(
+                        wa.position.x,
+                        wa.position.y,
+                        wa.size.width as i32,
+                        wa.size.height as i32,
+                        w,
+                        h,
+                        rect.rel_x,
+                        rect.rel_y,
+                    );
+                    let _ = win.set_position(PhysicalPosition::new(x, y));
+                    let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
+                    let _ = win.set_position(PhysicalPosition::new(x, y));
+                }
+            } else if let Some(mon) = current_or_primary_monitor(&win) {
                 position_on_monitor(&win, &mon, false);
             }
         }
@@ -742,6 +1060,7 @@ fn apply_expand(app: &AppHandle, focus: bool, force_reposition: bool) {
             let _ = win.set_focus();
         }
         state.collapsed.store(false, Ordering::SeqCst);
+        state.transitioning.store(false, Ordering::SeqCst);
         let _ = app.emit("dual-ai-ui-state", json!({ "collapsed": false, "pinned": pinned }));
     }
 }
@@ -749,14 +1068,42 @@ fn apply_expand(app: &AppHandle, focus: bool, force_reposition: bool) {
 fn apply_collapse(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let state = app.state::<Arc<AppState>>();
-        let _ = win.set_min_size(Some(LogicalSize::new(200.0, 48.0)));
+        let was_collapsed = state.collapsed.load(Ordering::SeqCst);
+        if !was_collapsed {
+            capture_current_window_geometry(&win, &state);
+        }
+        state.transitioning.store(true, Ordering::SeqCst);
+        let _ = win.set_shadow(false);
+        let _ = win.set_min_size(Some(LogicalSize::new(220.0, 56.0)));
         let _ = win.set_resizable(false);
-        if let Some(mon) = current_or_primary_monitor(&win) {
+        let saved = state.window_state.lock().ok().and_then(|g| g.capsule.clone());
+        if let Some(pos) = saved {
+            if let Some(mon) = find_monitor_by_name_or_fallback(&win, &pos.monitor) {
+                let scale = mon.scale_factor();
+                let wa = mon.work_area();
+                let pw = (PILL_W_LOGICAL * scale).round() as i32;
+                let ph = (PILL_H_LOGICAL * scale).round() as i32;
+                let (x, y) = clamp_position_in_work_area(
+                    wa.position.x,
+                    wa.position.y,
+                    wa.size.width as i32,
+                    wa.size.height as i32,
+                    pw,
+                    ph,
+                    pos.rel_x,
+                    pos.rel_y,
+                );
+                let _ = win.set_position(PhysicalPosition::new(x, y));
+                let _ = win.set_size(PhysicalSize::new(pw.max(1) as u32, ph.max(1) as u32));
+                let _ = win.set_position(PhysicalPosition::new(x, y));
+            }
+        } else if let Some(mon) = current_or_primary_monitor(&win) {
             position_on_monitor(&win, &mon, true);
         }
         let _ = win.show();
         let _ = win.set_always_on_top(true);
         state.collapsed.store(true, Ordering::SeqCst);
+        state.transitioning.store(false, Ordering::SeqCst);
         let pinned = state.pinned.load(Ordering::SeqCst);
         let _ = app.emit("dual-ai-ui-state", json!({ "collapsed": true, "pinned": pinned }));
     }
@@ -1017,25 +1364,8 @@ fn spawn_live_event_watcher(app: AppHandle) {
                     if seq <= prev_seq {
                         continue;
                     }
-                    if ev.get("type").and_then(|v| v.as_str()) == Some("run.started") {
-                        let ev_source = ev
-                            .get("payload")
-                            .and_then(|p| p.get("source"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("dual");
-                        // Only auto-expand if currently visible & collapsed in mini-capsule (never steal hidden tray or custom-positioned window!)
-                        if ev_source != "chat" {
-                            let state = app.state::<Arc<AppState>>();
-                            let is_collapsed = state.collapsed.load(Ordering::SeqCst);
-                            let is_visible = app
-                                .get_webview_window("main")
-                                .and_then(|w| w.is_visible().ok())
-                                .unwrap_or(false);
-                            if is_visible && is_collapsed {
-                                apply_expand(&app, false, false);
-                            }
-                        }
-                    }
+                    // Keep user in flow: when collapsed in Dynamic Island capsule, update live status
+                    // smoothly inside the capsule without forcibly yanking the full window open!
                     let _ = app.emit("dual-ai-event", ev);
                     if seq > max_seen {
                         max_seen = seq;
@@ -2018,7 +2348,9 @@ async fn open_downloaded_installer(
     app: AppHandle,
     path: Option<String>,
     expected_sha256: Option<String>,
+    silent: Option<bool>,
 ) -> Result<Value, String> {
+    let silent_mode = silent.unwrap_or(true);
     let state = app.state::<Arc<AppState>>();
     if state
         .installer_launching
@@ -2075,6 +2407,60 @@ async fn open_downloaded_installer(
                 "message": "便携版已通过 SHA-256 复验并定位到文件夹，请先退出当前桌面端后再手动替换原程序。"
             }));
         }
+
+        // Pure-Rust self-upgrade handoff: copy current exe outside install dir to `~/.dual-ai/updates/.handoff-updater.exe`,
+        // wait for current PID to exit cleanly (releasing .exe locks), run verified NSIS/MSI installer, and auto-relaunch!
+        let handoff_result: Result<bool, String> = (|| {
+            let cur_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+            let handoff_exe = private_updates_dir().join(".handoff-updater.exe");
+            let _ = fs::remove_file(&handoff_exe);
+            fs::copy(&cur_exe, &handoff_exe).map_err(|e| format!("无法准备独立升级助手：{e}"))?;
+            let mut cmd = Command::new(&handoff_exe);
+            cmd.args([
+                "--update-handoff",
+                "--parent-pid",
+                &std::process::id().to_string(),
+                "--installer",
+                &verified.path.to_string_lossy(),
+                "--sha256",
+                &verified.sha256,
+                "--flavor",
+                &verified.flavor,
+                "--relaunch",
+                &cur_exe.to_string_lossy(),
+            ]);
+            if silent_mode {
+                cmd.arg("--silent");
+            }
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().map_err(|e| format!("启动独立升级助手失败：{e}"))?;
+            thread::sleep(Duration::from_millis(120));
+            if let Ok(Some(st)) = child.try_wait() {
+                return Err(format!("升级助手提前退出（状态 {:?}）", st.code()));
+            }
+            Ok(true)
+        })();
+
+        if handoff_result.is_ok() {
+            let app_exit = app.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(260));
+                app_exit.exit(0);
+            });
+            return Ok(json!({
+                "ok": true,
+                "launched": true,
+                "exiting": true,
+                "auto_relaunch": true,
+                "message": if silent_mode {
+                    "已交接给独立升级助手：即将自动退出、静默覆盖安装并重新启动新版桌面端。"
+                } else {
+                    "已交接给独立升级助手：即将自动退出并打开安装向导，完成后自动重启新版。"
+                }
+            }));
+        }
+
+        // Graceful fallback to direct ShellExecuteExW if handoff copy could not be spawned
         let launch_res = if ext == "msi" {
             let msiexec = windows_system32_dir().join("msiexec.exe");
             let params = format!("/i \"{}\" /passive", launch_target.display());
@@ -2095,6 +2481,7 @@ async fn open_downloaded_installer(
             "ok": true,
             "launched": true,
             "exiting": true,
+            "auto_relaunch": false,
             "message": "已启动安装程序，桌面端正在自动退出以释放程序文件锁。"
         }));
     }
@@ -2201,6 +2588,39 @@ fn open_release_url(url: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn start_window_drag(window: WebviewWindow) -> Result<Value, String> {
+    window.start_dragging().map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
+fn reset_window_position(app: AppHandle) -> Value {
+    let state = app.state::<Arc<AppState>>();
+    if let Ok(mut guard) = state.window_state.lock() {
+        guard.expanded = None;
+        guard.capsule = None;
+        save_window_persist_state(&guard);
+    }
+    if state.collapsed.load(Ordering::SeqCst) {
+        apply_collapse(&app);
+    } else {
+        apply_expand(&app, true, true);
+    }
+    json!({ "ok": true })
+}
+
+#[tauri::command]
+fn get_app_launch_meta(app: AppHandle) -> Value {
+    let state = app.state::<Arc<AppState>>();
+    let just_upd = state.just_updated.swap(false, Ordering::SeqCst);
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "flavor": detect_desktop_flavor(),
+        "just_updated": just_upd,
+    })
+}
+
+#[tauri::command]
 fn collapse_to_pill(app: AppHandle) -> Value {
     apply_collapse(&app);
     json!({ "collapsed": true })
@@ -2274,14 +2694,22 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<Value, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Clean up any previous self-upgrade handoff helper copy outside install dir
+    let _ = fs::remove_file(private_updates_dir().join(".handoff-updater.exe"));
+
     let initial_autostart = autostart::is_enabled();
+    let launched_just_updated = std::env::args().any(|a| a == "--just-updated");
+    let loaded_win_state = load_window_persist_state();
     let shared_state = Arc::new(AppState {
         collapsed: AtomicBool::new(false),
         pinned: AtomicBool::new(true),
         autostart_enabled: AtomicBool::new(initial_autostart),
+        just_updated: AtomicBool::new(launched_just_updated),
+        transitioning: AtomicBool::new(false),
         autostart_menu: Mutex::new(None),
         verified_installer: Mutex::new(None),
         installer_launching: AtomicBool::new(false),
+        window_state: Mutex::new(loaded_win_state),
     });
 
     tauri::Builder::default()
@@ -2290,10 +2718,11 @@ pub fn run() {
             let handle = app.handle().clone();
 
             let show_i = MenuItem::with_id(app, "show", "打开路由面板 (Show Routing)", true, None::<&str>)?;
-            let pill_i = MenuItem::with_id(app, "pill", "折叠为角落胶囊 (Mini Capsule)", true, None::<&str>)?;
+            let pill_i = MenuItem::with_id(app, "pill", "折叠为悬浮胶囊 (Floating Capsule)", true, None::<&str>)?;
             let settings_i = MenuItem::with_id(app, "settings", "打开设置与渠道 (Settings)", true, None::<&str>)?;
             let update_i = MenuItem::with_id(app, "check_update", "检查软件更新 (Check Updates)", true, None::<&str>)?;
             let next_screen_i = MenuItem::with_id(app, "next_screen", "切换到下一显示器 (Next Screen)", true, None::<&str>)?;
+            let reset_pos_i = MenuItem::with_id(app, "reset_pos", "重置窗口与胶囊位置 (Reset Position)", true, None::<&str>)?;
             let autostart_i = CheckMenuItem::with_id(
                 app,
                 "autostart",
@@ -2307,7 +2736,7 @@ pub fn run() {
 
             let menu = Menu::with_items(
                 app,
-                &[&show_i, &pill_i, &settings_i, &update_i, &next_screen_i, &autostart_i, &sep, &quit_i],
+                &[&show_i, &pill_i, &settings_i, &update_i, &next_screen_i, &reset_pos_i, &autostart_i, &sep, &quit_i],
             )?;
             let autostart_menu_handle = autostart_i.clone();
             {
@@ -2334,6 +2763,9 @@ pub fn run() {
                     }
                     "next_screen" => {
                         let _ = move_to_next_monitor(app.clone());
+                    }
+                    "reset_pos" => {
+                        let _ = reset_window_position(app.clone());
                     }
                     "autostart" => {
                         let st = app.state::<Arc<AppState>>();
@@ -2364,15 +2796,19 @@ pub fn run() {
             let _tray = tray_builder.build(app)?;
 
             if let Some(win) = app.get_webview_window("main") {
-                if let Some(mon) = current_or_primary_monitor(&win) {
-                    position_on_monitor(&win, &mon, false);
-                }
+                apply_expand(&handle, false, false);
                 let win_clone = win.clone();
-                win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let handle_ev = handle.clone();
+                win.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         let _ = win_clone.hide();
                     }
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                        let st = handle_ev.state::<Arc<AppState>>();
+                        capture_current_window_geometry(&win_clone, &st);
+                    }
+                    _ => {}
                 });
             }
 
@@ -2423,6 +2859,9 @@ pub fn run() {
             open_downloaded_installer,
             reveal_in_folder,
             open_release_url,
+            start_window_drag,
+            reset_window_position,
+            get_app_launch_meta,
             collapse_to_pill,
             expand_full,
             hide_to_tray,
@@ -2527,5 +2966,36 @@ mod tests {
     fn test_windows_verbatim_prefix_stripping() {
         assert_eq!(strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\H\app.msi")), Path::new(r"C:\Users\H\app.msi"));
         assert_eq!(strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\a.msi")), Path::new(r"\\srv\share\a.msi"));
+    }
+
+    #[test]
+    fn test_window_clamping_and_handoff_arg_parser() {
+        // Negative left-monitor work area preserved, offscreen coordinates clamped safely inside monitor
+        assert_eq!(clamp_position_in_work_area(-1920, 0, 1920, 1040, 296, 64, 5000, -50), (-296, 0));
+        assert_eq!(clamp_position_in_work_area(-1920, 0, 1920, 1040, 296, 64, 100, 200), (-1820, 200));
+
+        // Handoff argument parser
+        assert!(parse_update_handoff_args(&["app.exe".into()]).is_none());
+        let sha = "a".repeat(64);
+        let parsed = parse_update_handoff_args(&[
+            "helper.exe".into(),
+            "--update-handoff".into(),
+            "--parent-pid".into(),
+            "4321".into(),
+            "--installer".into(),
+            "C:\\upd\\setup.exe".into(),
+            "--sha256".into(),
+            sha.clone(),
+            "--flavor".into(),
+            "nsis".into(),
+            "--relaunch".into(),
+            "C:\\app\\dual-ai-swarm.exe".into(),
+            "--silent".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.parent_pid, 4321);
+        assert_eq!(parsed.sha256, sha);
+        assert_eq!(parsed.flavor, "nsis");
+        assert!(parsed.silent);
     }
 }
