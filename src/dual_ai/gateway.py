@@ -83,6 +83,17 @@ from dual_ai.gateway_resilience import (
     is_official_openai_base_url,
     maybe_downgrade_max_completion_tokens,
 )
+from dual_ai.gateway_translate import (
+    CapabilityRejectionError,
+    CrossProtocolStreamTranslator,
+    ResponseStateStore,
+    ThoughtSignatureCache,
+    canonical_protocol_id,
+    decode_request,
+    decode_response,
+    encode_request,
+    encode_response,
+)
 from dual_ai.sse_tap import BoundedSSETap, extract_usage_from_json, is_param_rejection_400
 from dual_ai.types import InvokeResult, ProviderConfig, TokenUsage
 from dual_ai.usage_store import record_usage
@@ -178,13 +189,47 @@ def read_gateway_state() -> dict[str, Any] | None:
         return None
 
 
-def _write_gateway_state(state: dict[str, Any]) -> None:
-    path = get_gateway_state_path()
-    _atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+def _restrict_owner_only_file(path: Path) -> None:
+    """Restrict a sensitive local state/token file to the current OS user (POSIX 0600 / Windows ACL)."""
     try:
         if os.name != "nt":
             os.chmod(path, 0o600)
-    except OSError:
+            return
+        user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+        if not user:
+            return
+        subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        pass
+
+
+def _write_gateway_state(state: dict[str, Any]) -> None:
+    path = get_gateway_state_path()
+    _atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    _restrict_owner_only_file(path)
+    # Orca-inspired self-healing endpoint files so long-lived shells/hooks never lose gateway port after restarts
+    try:
+        host = str(state.get("host") or "127.0.0.1")
+        port = int(state.get("port") or DEFAULT_GATEWAY_PORT)
+        base = f"http://{host}:{port}"
+        home = get_dual_ai_home()
+        _atomic_write_text(
+            home / "endpoint.env",
+            f"DUAL_AI_GATEWAY_HOST={host}\nDUAL_AI_GATEWAY_PORT={port}\nDUAL_AI_GATEWAY_URL={base}\n",
+        )
+        _atomic_write_text(
+            home / "endpoint.cmd",
+            f"@echo off\r\nset DUAL_AI_GATEWAY_HOST={host}\r\nset DUAL_AI_GATEWAY_PORT={port}\r\nset DUAL_AI_GATEWAY_URL={base}\r\n",
+        )
+    except Exception:
         pass
 
 
@@ -1323,6 +1368,8 @@ def _build_upstream_request(
     routing_cfg: dict[str, Any] | None = None,
     requested_model: str = "",
     registry: dict[str, Any] | None = None,
+    thought_cache: ThoughtSignatureCache | None = None,
+    response_store: ResponseStateStore | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any], bool, set[str], str]:
     """Return (rel_path, headers, payload_dict, is_native_passthrough, auto_injected_fields, applied_effort)."""
     p = candidate.provider
@@ -1340,35 +1387,35 @@ def _build_upstream_request(
     has_client_effort, client_effort = _extract_client_explicit_effort(in_protocol, in_body)
     auto_injected: set[str] = set()
     applied_effort = client_effort or ""
+    in_proto_id = canonical_protocol_id(in_protocol, in_endpoint)
 
     if p.kind == "openai_compat":
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        if in_protocol == "openai":
+        if in_protocol == "openai" and (
+            (in_endpoint == "responses" and p.wire_api == "responses") or in_endpoint == "chat"
+        ):
             target_body = dict(in_body)
             target_body["model"] = candidate.model
-            if in_endpoint == "responses" and p.wire_api == "responses":
-                rel_path, payload, is_native = "/v1/responses", target_body, True
-            elif in_endpoint == "chat":
-                rel_path, payload, is_native = "/v1/chat/completions", target_body, True
-            else:
-                sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
-                oai_msgs: list[dict[str, Any]] = ([{"role": "system", "content": sys_text}] if sys_text else []) + msgs
-                payload = {"model": candidate.model, "messages": oai_msgs, "stream": False}
-                if "temperature" in in_body:
-                    payload["temperature"] = in_body["temperature"]
-                if "max_tokens" in in_body:
-                    payload["max_tokens"] = in_body["max_tokens"]
-                rel_path, is_native = "/v1/chat/completions", False
+            rel_path = "/v1/responses" if (in_endpoint == "responses" and p.wire_api == "responses") else "/v1/chat/completions"
+            payload, is_native = target_body, True
         else:
-            sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
-            oai_msgs = ([{"role": "system", "content": sys_text}] if sys_text else []) + msgs
-            payload = {"model": candidate.model, "messages": oai_msgs, "stream": False}
-            if "temperature" in in_body:
-                payload["temperature"] = in_body["temperature"]
-            if "max_tokens" in in_body:
-                payload["max_tokens"] = in_body["max_tokens"]
-            rel_path, is_native = "/v1/chat/completions", False
+            target_proto_id = canonical_protocol_id("openai_compat", wire_api=p.wire_api)
+            canon_req = decode_request(
+                in_proto_id,
+                in_body,
+                model=candidate.model,
+                stream=stream,
+                response_store=response_store,
+            )
+            rel_path, payload = encode_request(
+                canon_req,
+                target_proto_id,
+                target_model=candidate.model,
+                stream=stream,
+                thought_cache=thought_cache,
+            )
+            is_native = False
 
         # Preserve client effort across cross-protocol translation OR auto-inject when omitted
         if has_client_effort and not is_native and client_effort:
@@ -1408,10 +1455,9 @@ def _build_upstream_request(
                 payload["prompt_cache_key"] = derived_cache_key
                 auto_injected.add("prompt_cache_key")
 
-        # Inject stream_options.include_usage on native OpenAI chat streaming for accurate token accounting
+        # Inject stream_options.include_usage on OpenAI chat streaming for accurate token accounting
         if (
-            is_native
-            and stream
+            stream
             and rel_path == "/v1/chat/completions"
             and bool(rt_cfg.get("inject_stream_options", True))
             and not is_capability_suppressed(p.id, candidate.model, "stream_options", base_url=p.base_url, registry=registry)
@@ -1433,22 +1479,21 @@ def _build_upstream_request(
             action = ("streamGenerateContent?alt=sse" if alt_sse else "streamGenerateContent") if stream else "generateContent"
             rel_path, payload, is_native = f"/v1beta/models/{enc_model}:{action}", dict(in_body), True
         else:
-            sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
-            contents = [
-                {"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]}
-                for m in msgs
-            ]
-            payload = {"contents": contents}
-            if sys_text:
-                payload["systemInstruction"] = {"parts": [{"text": sys_text}]}
-            gen_cfg: dict[str, Any] = {}
-            if "temperature" in in_body:
-                gen_cfg["temperature"] = in_body["temperature"]
-            if "max_tokens" in in_body:
-                gen_cfg["maxOutputTokens"] = in_body["max_tokens"]
-            if gen_cfg:
-                payload["generationConfig"] = gen_cfg
-            rel_path, is_native = f"/v1beta/models/{enc_model}:generateContent", False
+            canon_req = decode_request(
+                in_proto_id,
+                in_body,
+                model=candidate.model,
+                stream=stream,
+                response_store=response_store,
+            )
+            rel_path, payload = encode_request(
+                canon_req,
+                "gemini",
+                target_model=candidate.model,
+                stream=stream,
+                thought_cache=thought_cache,
+            )
+            is_native = False
 
         if has_client_effort and not is_native and client_effort:
             _inject_effort_into_payload(
@@ -1490,18 +1535,21 @@ def _build_upstream_request(
             target_body["model"] = candidate.model
             rel_path, payload, is_native = "/v1/messages", target_body, True
         else:
-            sys_text, msgs = _body_to_canonical_messages(in_protocol, in_body)
-            payload = {
-                "model": candidate.model,
-                "max_tokens": int(in_body.get("max_tokens") or 4096),
-                "messages": msgs,
-                "stream": False,
-            }
-            if sys_text:
-                payload["system"] = sys_text
-            if "temperature" in in_body:
-                payload["temperature"] = in_body["temperature"]
-            rel_path, is_native = "/v1/messages", False
+            canon_req = decode_request(
+                in_proto_id,
+                in_body,
+                model=candidate.model,
+                stream=stream,
+                response_store=response_store,
+            )
+            rel_path, payload = encode_request(
+                canon_req,
+                "anthropic",
+                target_model=candidate.model,
+                stream=stream,
+                thought_cache=thought_cache,
+            )
+            is_native = False
 
         if has_client_effort and not is_native and client_effort:
             _inject_effort_into_payload(
@@ -1544,6 +1592,7 @@ class DualAIGatewayServer:
         self.host = "127.0.0.1"
         self.port = int(port)
         self.control_token = secrets.token_urlsafe(24)
+        self.admin_token = secrets.token_urlsafe(32)
         self.started_at = time.time()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1551,6 +1600,8 @@ class DualAIGatewayServer:
         self._request_count = 0
         self._lock = threading.Lock()
         self.cooldown_book = CandidateCooldownBook()
+        self.thought_sig_cache = ThoughtSignatureCache(maxsize=1000)
+        self.response_state_store = ResponseStateStore(maxsize=500)
         self._codex_watcher: Any = None
         self._agy_watcher: Any = None
 
@@ -1573,6 +1624,7 @@ class DualAIGatewayServer:
                 "pid": os.getpid(),
                 "started_at": self.started_at,
                 "control_token": self.control_token,
+                "admin_token": self.admin_token,
                 "version": __version__,
             }
         )
@@ -1937,6 +1989,47 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                     return
                 self._send_json(200, {"ok": True, "stopping": True})
                 threading.Thread(target=gw.stop, daemon=True).start()
+                return
+
+            if path == "/__dual_ai__/admin/rpc":
+                # Strict privilege separation: NEVER accept browser Origins, proxied requests, proxy Bearer tokens, or Virtual Keys!
+                if self.headers.get("Origin") or self._has_forwarding_headers():
+                    self._send_json(403, {"ok_rpc": False, "error": "forbidden"})
+                    return
+                admin_tok = str(self.headers.get("X-DualAI-Admin-Token") or "")
+                if not admin_tok or not hmac.compare_digest(admin_tok, gw.admin_token):
+                    self._send_json(403, {"ok_rpc": False, "error": "invalid admin token"})
+                    return
+                try:
+                    rpc_body = self._read_json_body()
+                except Exception as exc:
+                    self._send_json(400, {"ok_rpc": False, "error": f"invalid rpc json: {exc}"})
+                    return
+                rpc_args = rpc_body.get("args")
+                if not isinstance(rpc_args, list) or not all(isinstance(x, str) for x in rpc_args):
+                    self._send_json(400, {"ok_rpc": False, "error": "args must be a string list"})
+                    return
+                from dual_ai.admin_rpc import execute_admin_rpc
+
+                stdin_val = rpc_body.get("stdin")
+                live_health = {
+                    "ok": True,
+                    "service": "dual-ai-gateway",
+                    "version": __version__,
+                    "host": gw.host,
+                    "port": gw.port,
+                    "pid": os.getpid(),
+                    "uptime_sec": round(time.time() - gw.started_at, 1),
+                    "requests_served": gw._request_count,
+                }
+                res = execute_admin_rpc(
+                    rpc_args,
+                    stdin_payload=str(stdin_val) if stdin_val is not None else None,
+                    allow_code_2=bool(rpc_body.get("allow_code_2", False)),
+                    live_health=live_health,
+                )
+                http_code = 200 if res.get("ok_rpc") else int(res.get("code") or 500)
+                self._send_json(http_code, res)
                 return
 
             # Block browser simple-request CSRF (text/plain / form-urlencoded with Origin header)
@@ -2551,7 +2644,11 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         routing_cfg=rt_cfg,
                         requested_model=requested_model,
                         registry=reg,
+                        thought_cache=gw.thought_sig_cache,
+                        response_store=gw.response_state_store,
                     )
+                    in_proto_id = canonical_protocol_id(protocol, endpoint)
+                    up_proto_id = canonical_protocol_id(cand.provider.kind, wire_api=cand.provider.wire_api)
                     body_bytes = json.dumps(up_payload, ensure_ascii=False).encode("utf-8")
                     # Use independent TTFB timeout for TCP connect + headers + first meaningful byte
                     conn, up_resp = _open_upstream_http(
@@ -2624,8 +2721,12 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             status = int(up_resp.status)
 
                     if 200 <= status < 300:
-                        if is_native and stream:
-                            ct = up_resp.getheader("Content-Type") or "text/event-stream; charset=utf-8"
+                        if stream:
+                            ct = (
+                                (up_resp.getheader("Content-Type") or "text/event-stream; charset=utf-8")
+                                if is_native
+                                else "text/event-stream; charset=utf-8"
+                            )
                             ce = str(up_resp.getheader("Content-Encoding") or "").strip().lower()
                             is_compressed = bool(ce and ce != "identity")
                             tap_proto = (
@@ -2633,7 +2734,17 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 if cand.provider.kind == "anthropic_compat"
                                 else ("gemini" if cand.provider.kind == "gemini_api" else "openai")
                             )
-                            sse_tap = None if is_compressed else BoundedSSETap(tap_proto)
+                            sse_tap = None if (is_compressed or not is_native) else BoundedSSETap(tap_proto)
+                            xlat = (
+                                None
+                                if is_native
+                                else CrossProtocolStreamTranslator(
+                                    upstream_proto=up_proto_id,
+                                    client_proto=in_proto_id,
+                                    model=cand.model,
+                                    thought_cache=gw.thought_sig_cache,
+                                )
+                            )
                             read_chunk = getattr(up_resp, "read1", up_resp.read)
 
                             # First-Byte Commit Gate: inspect initial bytes under TTFB timeout BEFORE committing HTTP 200!
@@ -2695,10 +2806,10 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                     pass
 
                             response_started = True
-                            self.send_response(status)
+                            self.send_response(200 if not is_native else status)
                             self._send_cors_headers()
                             self.send_header("Content-Type", ct)
-                            if is_compressed:
+                            if is_native and is_compressed:
                                 self.send_header("Content-Encoding", ce)
                             if usage_tracker is not None:
                                 usage_tracker["started"] = True
@@ -2708,9 +2819,8 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             self.end_headers()
                             total_bytes = 0
 
-                            def _emit_stream_chunk(raw_part: bytes) -> None:
+                            def _write_out_bytes(out_part: bytes) -> None:
                                 nonlocal total_bytes
-                                out_part = raw_part if is_compressed else upstream_redactor.feed(raw_part)
                                 if not out_part:
                                     return
                                 total_bytes += len(out_part)
@@ -2720,6 +2830,16 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                     sse_tap.feed(out_part)
                                 self.wfile.write(out_part)
                                 self.wfile.flush()
+
+                            def _emit_stream_chunk(raw_part: bytes) -> None:
+                                out_part = raw_part if is_compressed else upstream_redactor.feed(raw_part)
+                                if not out_part:
+                                    return
+                                if xlat is not None:
+                                    for frame in xlat.feed(out_part):
+                                        _write_out_bytes(frame)
+                                else:
+                                    _write_out_bytes(out_part)
 
                             for pre_ch in pre_chunks:
                                 _emit_stream_chunk(pre_ch)
@@ -2732,17 +2852,26 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             if not is_compressed:
                                 tail_part = upstream_redactor.flush()
                                 if tail_part:
-                                    total_bytes += len(tail_part)
-                                    if usage_tracker is not None:
-                                        usage_tracker["out_bytes"] = int(usage_tracker.get("out_bytes") or 0) + len(tail_part)
-                                    if sse_tap is not None:
-                                        sse_tap.feed(tail_part)
-                                    self.wfile.write(tail_part)
-                                    self.wfile.flush()
+                                    if xlat is not None:
+                                        for frame in xlat.feed(tail_part):
+                                            _write_out_bytes(frame)
+                                    else:
+                                        _write_out_bytes(tail_part)
+                            if xlat is not None:
+                                for frame in xlat.flush():
+                                    _write_out_bytes(frame)
+                                if in_proto_id == "openai_responses":
+                                    try:
+                                        creq = decode_request(in_proto_id, body, model=cand.model, stream=True, response_store=gw.response_state_store)
+                                        gw.response_state_store.save(xlat.response_id, creq.messages + [xlat.build_assistant_message()])
+                                    except Exception:
+                                        pass
 
                             gw.cooldown_book.record_success(cand.provider.id, cand.model)
                             dur_ms = int((time.monotonic() - t0) * 1000)
-                            if sse_tap is not None:
+                            if xlat is not None:
+                                stream_usage = xlat.finalize_usage(fallback_input_tokens=est_in_tokens)
+                            elif sse_tap is not None:
                                 stream_usage = sse_tap.finalize(fallback_input_tokens=est_in_tokens)
                             elif total_bytes > 0 or est_in_tokens > 0:
                                 stream_usage = TokenUsage(
@@ -2775,7 +2904,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 node=cand.node_id,
                                 model=cand.model,
                                 effort=applied_effort,
-                                summary=f"{cand.display_name} 流式透传完成（{dur_ms}ms · {total_bytes}B）",
+                                summary=f"{cand.display_name} {'流式透传' if is_native else '跨协议流式转码'}完成（{dur_ms}ms · {total_bytes}B）",
                                 payload=ev_stream_payload,
                             )
                             bus.emit(
@@ -2860,11 +2989,19 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             self.end_headers()
                             self.wfile.write(raw_up)
                         else:
-                            reply_text = _extract_text_from_upstream_json(cand.provider.kind, up_json_parsed)
+                            canon_resp = decode_response(
+                                up_proto_id,
+                                up_json_parsed if isinstance(up_json_parsed, dict) else {},
+                                fallback_model=cand.model,
+                                usage=http_usage,
+                                thought_cache=gw.thought_sig_cache,
+                            )
+                            reply_text = "".join(b.text for b in canon_resp.blocks if b.kind == "text")
                             preview = reply_text[:1000]
                             if http_usage is None and (reply_text or raw_up or est_in_tokens > 0):
                                 est_out_tok = max(1, len(reply_text) // 4) if reply_text else max(1, len(raw_up) // 6)
                                 http_usage = TokenUsage(input_tokens=est_in_tokens, output_tokens=est_out_tok, estimated=True, source=f"{up_proto}_est")
+                                canon_resp.usage = http_usage
                             if http_usage and not http_usage.is_empty():
                                 _record_and_track(
                                     cand.provider.id,
@@ -2873,26 +3010,20 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                     effort=str(applied_effort or cand.effort or ""),
                                     tier=str(cand.tier or ""),
                                 )
-                            if stream:
-                                chunks = _format_text_as_protocol_sse(protocol, model=cand.model, text=reply_text, response_endpoint=endpoint, usage=http_usage)
-                                response_started = True
-                                self.send_response(200)
-                                self._send_cors_headers()
-                                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                                if usage_tracker is not None:
-                                    usage_tracker["started"] = True
-                                self.send_header("Cache-Control", "no-cache")
-                                self.send_header("Connection", "close")
-                                self.end_headers()
-                                for ch in chunks:
-                                    if usage_tracker is not None:
-                                        usage_tracker["out_bytes"] = int(usage_tracker.get("out_bytes") or 0) + len(ch)
-                                    self.wfile.write(ch)
-                                    self.wfile.flush()
-                            else:
-                                translated = _format_text_as_protocol_json(protocol, model=cand.model, text=reply_text, response_endpoint=endpoint, usage=http_usage)
-                                response_started = True
-                                self._send_json(200, translated)
+                            translated = encode_response(canon_resp, in_proto_id)
+                            if in_proto_id == "openai_responses":
+                                try:
+                                    from dual_ai.gateway_translate import CanonicalMessage
+
+                                    creq = decode_request(in_proto_id, body, model=cand.model, stream=False, response_store=gw.response_state_store)
+                                    gw.response_state_store.save(
+                                        str(translated.get("id") or canon_resp.response_id),
+                                        creq.messages + [CanonicalMessage(role="assistant", blocks=list(canon_resp.blocks))],
+                                    )
+                                except Exception:
+                                    pass
+                            response_started = True
+                            self._send_json(200, translated)
 
                         gw.cooldown_book.record_success(cand.provider.id, cand.model)
                         ev_http_payload: dict[str, Any] = {
@@ -2960,6 +3091,19 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                     )
                     if status not in _RETRYABLE_STATUSES and not retryable_400 and not (status in (401, 403, 404) and idx + 1 < max_attempts):
                         break
+                except CapabilityRejectionError as cap_exc:
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    last_status = cap_exc.status_code
+                    last_error = str(cap_exc)
+                    bus.emit(
+                        "worker.failed",
+                        phase="review",
+                        node=cand.node_id,
+                        model=cand.model,
+                        summary=f"{cand.display_name} 能力不匹配，拒绝静默降级：{last_error[:120]}",
+                        payload={"duration_ms": dur_ms, "error_tag": "CAPABILITY_MISMATCH", "feature": cap_exc.feature},
+                    )
+                    continue
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as io_exc:
                     if response_started:
                         # Client disconnected mid-stream: immediately terminate upstream connection & record partial usage!

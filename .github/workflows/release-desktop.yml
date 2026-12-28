@@ -281,6 +281,13 @@ jobs:
           )
           print(f"Prepared {len(names)} core assets + SHA256SUMS.txt ({len(entries)} entries)")
           PY
+          if [ -n "${{ secrets.MINISIGN_SECRET_KEY }}" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+            printf '%s\n' "${{ secrets.MINISIGN_SECRET_KEY }}" > /tmp/minisign.key
+            chmod 600 /tmp/minisign.key
+            printf '%s\n' "${{ secrets.MINISIGN_PASSWORD }}" | minisign -S -s /tmp/minisign.key -m release-files/SHA256SUMS.txt -t "release:${RELEASE_TAG}"
+            rm -f /tmp/minisign.key
+          fi
           ls -lh release-files
 
       - name: Publish GitHub Release (Python + Windows + Linux)
@@ -445,4 +452,13 @@ jobs:
           print("Updated SHA256SUMS.txt with", len(entries), "entries")
           PY
           gh release upload "$RELEASE_TAG" macos-files/*.dmg --repo "${{ github.repository }}" --clobber
-          gh release upload "$RELEASE_TAG" macos-files/SHA256SUMS.txt --repo "${{ github.repository }}" --clobber
+          if [ -n "${{ secrets.MINISIGN_SECRET_KEY }}" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+            printf '%s\n' "${{ secrets.MINISIGN_SECRET_KEY }}" > /tmp/minisign.key
+            chmod 600 /tmp/minisign.key
+            printf '%s\n' "${{ secrets.MINISIGN_PASSWORD }}" | minisign -S -s /tmp/minisign.key -m macos-files/SHA256SUMS.txt -t "release:${RELEASE_TAG}"
+            rm -f /tmp/minisign.key
+            gh release upload "$RELEASE_TAG" macos-files/SHA256SUMS.txt macos-files/SHA256SUMS.txt.minisig --repo "${{ github.repository }}" --clobber
+          else
+            gh release upload "$RELEASE_TAG" macos-files/SHA256SUMS.txt --repo "${{ github.repository }}" --clobber
+          fi

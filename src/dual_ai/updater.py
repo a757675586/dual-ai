@@ -400,6 +400,7 @@ def select_platform_assets(
     flavor = str(desktop_flavor or "").strip().lower()
     wheel: dict[str, Any] | None = None
     checksums: dict[str, Any] | None = None
+    checksums_sig: dict[str, Any] | None = None
     desktop: dict[str, Any] | None = None
     desktop_score = -1
 
@@ -418,6 +419,9 @@ def select_platform_assets(
         }
         if low == "sha256sums.txt":
             checksums = item
+            continue
+        if low == "sha256sums.txt.minisig":
+            checksums_sig = item
             continue
         if low.endswith(".whl") and low.startswith("dual_ai_swarm-") and wheel is None:
             wheel = item
@@ -466,6 +470,7 @@ def select_platform_assets(
         "wheel": wheel,
         "desktop": desktop,
         "checksums": checksums,
+        "checksums_sig": checksums_sig,
     }
 
 
@@ -1030,10 +1035,26 @@ def _verify_file_sha256(data: bytes, expected_hex: str, filename: str) -> None:
         raise SecurityError(f"文件 {filename} SHA-256 校验失败，已中止安装以保障安全。")
 
 
-def _fetch_checksums_map(checksums_asset: dict[str, Any] | None) -> dict[str, str]:
+def _fetch_checksums_map(
+    checksums_asset: dict[str, Any] | None,
+    checksums_sig_asset: dict[str, Any] | None = None,
+) -> dict[str, str]:
     if not checksums_asset or not checksums_asset.get("url"):
         return {}
     raw = _https_get_bytes(str(checksums_asset["url"]), timeout_sec=20, max_bytes=_MAX_CHECKSUMS_BYTES)
+    from dual_ai.minisign import MinisignError, get_pinned_minisign_pubkey, verify_minisign_bytes
+
+    pubkey = get_pinned_minisign_pubkey()
+    require_sig = os.environ.get("DUAL_AI_REQUIRE_MINISIGN", "").strip() == "1"
+    if pubkey:
+        if checksums_sig_asset and checksums_sig_asset.get("url"):
+            sig_raw = _https_get_bytes(str(checksums_sig_asset["url"]), timeout_sec=20, max_bytes=16 * 1024)
+            try:
+                verify_minisign_bytes(raw, sig_raw.decode("utf-8", errors="replace"), pubkey)
+            except MinisignError as exc:
+                raise SecurityError(f"SHA256SUMS.txt Minisign 签名校验失败：{exc}") from exc
+        elif require_sig:
+            raise SecurityError("已启用强制 Minisign 验签，但发布页缺少 SHA256SUMS.txt.minisig 签名文件。")
     return parse_sha256sums(raw.decode("utf-8", errors="replace"))
 
 
@@ -1375,7 +1396,8 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None, allow_
                     "check": info,
                 }
             try:
-                sums = _fetch_checksums_map(checksums_asset)
+                sig_asset = assets.get("checksums_sig")
+                sums = _fetch_checksums_map(checksums_asset, sig_asset) if sig_asset else _fetch_checksums_map(checksums_asset)
                 whl_name = Path(str(wheel["name"])).name
                 if not sums or whl_name not in sums:
                     raise SecurityError(f"发布页缺少有效的 SHA256SUMS.txt 校验记录（{whl_name}），已拒绝安装。")
@@ -1549,7 +1571,8 @@ def download_desktop_update(
         fname = Path(str(desktop["name"])).name
         if not fname or fname in (".", "..") or "/" in fname or "\\" in fname:
             raise SecurityError("非法的桌面端资产文件名。")
-        sums = _fetch_checksums_map(assets.get("checksums"))
+        sig_asset = assets.get("checksums_sig")
+        sums = _fetch_checksums_map(assets.get("checksums"), sig_asset) if sig_asset else _fetch_checksums_map(assets.get("checksums"))
         if not sums or fname not in sums:
             raise SecurityError(f"发布页缺少有效的 SHA256SUMS.txt 校验记录（{fname}），已拒绝保存安装包。")
         expected_sha = sums[fname].lower()

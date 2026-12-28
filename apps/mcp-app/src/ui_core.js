@@ -4,6 +4,13 @@
  * Security invariant: All dynamic/untrusted data is rendered strictly via textContent.
  */
 
+import {
+  buildCommandPaletteItems,
+  deriveMostConstrainedQuota,
+  filterCommandPaletteItems,
+  resolveSettingsTabForTarget,
+} from "./state_helpers.js";
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const PROTO_OPTIONS = [
@@ -507,7 +514,7 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
-  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.6";
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.6.0";
   if (isDesktop) {
     document.documentElement.classList.add("is-desktop");
     document.body.classList.add("is-desktop");
@@ -628,6 +635,11 @@ export function mountDualAIGlassUI(bridge) {
     usagePeriod: "daily", // "daily" | "weekly" | "cumulative"
     usageFetchEpoch: 0,
     gwTokenReveal: "",
+    settingsTab: "connect", // "connect" | "insights" | "system"
+    cmdkOpen: false,
+    cmdkQuery: "",
+    cmdkFrozenItems: [],
+    cmdkSelectedIdx: 0,
     gwTokenRevealedPlain: false,
     lastScrolledSessionId: "",
     lastSessionsUserScrollMs: 0,
@@ -1325,20 +1337,210 @@ export function mountDualAIGlassUI(bridge) {
       renderTopbar();
     }
   });
+  const topbarQuotaBtn = el("button", {
+    class: "topbar-quota-pill hidden",
+    type: "button",
+    onClick: () => toggleSettings(true, { scrollToUsage: true }),
+  });
+  const topbarCmdkBtn = el("button", {
+    class: "topbar-cmdk-btn",
+    type: "button",
+    text: "⌘K",
+    title: L("打开快捷指令与会话跳转面板 (Ctrl/Cmd+K)", "Open Command & Session Jump Palette (Ctrl/Cmd+K)"),
+    onClick: () => openCmdkPalette(),
+  });
+
+  // ---- Orca-Inspired Ctrl/Cmd+K Frozen-Order Command & Jump Palette ----
+  const cmdkInput = el("input", {
+    class: "cmdk-input",
+    type: "text",
+    placeholder: L("搜索会话、设置页、切换档案或快捷动作…（空输入按 1–6 直达）", "Jump to session, settings tab, profile, or action… (1–6 quick pick)"),
+  });
+  const cmdkList = el("div", { class: "cmdk-list", role: "listbox" });
+  const cmdkModal = el("div", { class: "cmdk-modal", role: "dialog", "aria-modal": "true" }, [
+    el("div", { class: "cmdk-head" }, [
+      cmdkInput,
+      el("span", { class: "cmdk-kbd", text: "ESC" }),
+    ]),
+    cmdkList,
+  ]);
+  const cmdkBackdrop = el(
+    "div",
+    {
+      class: "cmdk-backdrop hidden",
+      onClick: (e) => {
+        if (e.target === cmdkBackdrop) closeCmdkPalette();
+      },
+    },
+    [cmdkModal]
+  );
+
+  function executeCmdkAction(item) {
+    if (!item || !item.action) return;
+    closeCmdkPalette();
+    const act = item.action;
+    if (act.type === "select_session" && act.runId) {
+      if (state.view === "settings") toggleSettings(false);
+      selectSession(act.runId, { pin: true });
+    } else if (act.type === "open_settings_tab" && act.tab) {
+      toggleSettings(true, { tab: act.tab });
+    } else if (act.type === "switch_profile" && act.profileId) {
+      triggerIdentityAction({ action: "profile_use", profile_id: act.profileId });
+    } else if (act.type === "sync_models") {
+      if (bridge.syncModels) {
+        showAppToast(L("正在同步最新模型注册表…", "Syncing latest model registry…"));
+        bridge
+          .syncModels(true)
+          .then((res) => {
+            if (res && res.registry) state.runtime.registry = res.registry;
+            showAppToast(L("模型注册表已刷新", "Model registry synced"));
+            if (state.view === "settings") renderSettings();
+          })
+          .catch(() => {});
+      }
+    } else if (act.type === "check_update") {
+      toggleSettings(true, { scrollToUpdate: true });
+    } else if (act.type === "toggle_capsule") {
+      if (state.collapsed && bridge.expandFull) bridge.expandFull();
+      else if (!state.collapsed && bridge.collapseToPill) bridge.collapseToPill();
+    } else if (act.type === "reset_position") {
+      if (bridge.resetWindowPosition) {
+        bridge.resetWindowPosition().catch(() => {});
+        showAppToast(L("已重置窗口与胶囊位置", "Window & capsule position reset"));
+      }
+    }
+  }
+
+  function renderCmdkList() {
+    const filtered = filterCommandPaletteItems(state.cmdkFrozenItems, state.cmdkQuery);
+    if (state.cmdkSelectedIdx >= filtered.length) state.cmdkSelectedIdx = Math.max(0, filtered.length - 1);
+    cmdkList.textContent = "";
+    if (!filtered.length) {
+      cmdkList.appendChild(el("div", { class: "cmdk-empty", text: L("无匹配指令或会话", "No matching commands or sessions") }));
+      return;
+    }
+    const showQuickNums = !String(state.cmdkQuery || "").trim();
+    filtered.slice(0, 12).forEach((item, idx) => {
+      const row = el(
+        "button",
+        {
+          class: "cmdk-row" + (idx === state.cmdkSelectedIdx ? " active" : ""),
+          type: "button",
+          role: "option",
+          "aria-selected": idx === state.cmdkSelectedIdx ? "true" : "false",
+          onMouseenter: () => {
+            state.cmdkSelectedIdx = idx;
+            Array.from(cmdkList.children).forEach((c, ci) => c.classList.toggle("active", ci === idx));
+          },
+          onClick: () => executeCmdkAction(item),
+        },
+        [
+          el("span", { class: "cmdk-badge", text: item.badge || "›" }),
+          el("span", { class: "cmdk-main" }, [
+            el("span", { class: "cmdk-title", text: item.title }),
+            item.subtitle ? el("span", { class: "cmdk-sub", text: item.subtitle }) : null,
+          ]),
+          showQuickNums && idx < 6
+            ? el("span", { class: "cmdk-kbd", text: String(idx + 1) })
+            : el("span", { class: "cmdk-kbd", text: item.group || "" }),
+        ]
+      );
+      cmdkList.appendChild(row);
+    });
+  }
+
+  function openCmdkPalette() {
+    if (state.collapsed) return;
+    const ident = state.identitySummary || {};
+    state.cmdkFrozenItems = buildCommandPaletteItems(
+      {
+        activeRuns: state.activeRuns || [],
+        profiles: Array.isArray(ident.profiles) ? ident.profiles : [],
+        activeProfileId: ident.active_profile ? ident.active_profile.id : "",
+      },
+      { isZh: state.lang === "zh-CN", isDesktop }
+    );
+    state.cmdkQuery = "";
+    state.cmdkSelectedIdx = 0;
+    state.cmdkOpen = true;
+    cmdkInput.value = "";
+    cmdkBackdrop.classList.remove("hidden");
+    renderCmdkList();
+    requestAnimationFrame(() => cmdkInput.focus());
+  }
+
+  function closeCmdkPalette() {
+    if (!state.cmdkOpen) return;
+    state.cmdkOpen = false;
+    cmdkBackdrop.classList.add("hidden");
+  }
+
+  cmdkInput.addEventListener("input", () => {
+    state.cmdkQuery = cmdkInput.value;
+    state.cmdkSelectedIdx = 0;
+    renderCmdkList();
+  });
+  cmdkInput.addEventListener("keydown", (e) => {
+    const filtered = filterCommandPaletteItems(state.cmdkFrozenItems, state.cmdkQuery);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (filtered.length) {
+        state.cmdkSelectedIdx = (state.cmdkSelectedIdx + 1) % Math.min(filtered.length, 12);
+        renderCmdkList();
+      }
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (filtered.length) {
+        const cap = Math.min(filtered.length, 12);
+        state.cmdkSelectedIdx = (state.cmdkSelectedIdx - 1 + cap) % cap;
+        renderCmdkList();
+      }
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const target = filtered[state.cmdkSelectedIdx];
+      if (target) executeCmdkAction(target);
+      return;
+    }
+    if (!cmdkInput.value && e.key >= "1" && e.key <= "6" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const idx = Number(e.key) - 1;
+      if (filtered[idx]) {
+        e.preventDefault();
+        executeCmdkAction(filtered[idx]);
+      }
+    }
+  });
+
   document.addEventListener("keydown", (e) => {
     const mod = e.metaKey || e.ctrlKey;
+    if (mod && (e.key === "k" || e.key === "K")) {
+      e.preventDefault();
+      if (state.cmdkOpen) closeCmdkPalette();
+      else openCmdkPalette();
+      return;
+    }
     if (mod && e.key === ",") {
       e.preventDefault();
+      closeCmdkPalette();
       toggleSettings(state.view !== "settings");
       return;
     }
     if (isDesktop && mod && (e.key === "m" || e.key === "M")) {
       e.preventDefault();
+      closeCmdkPalette();
       if (state.collapsed && bridge.expandFull) bridge.expandFull();
       else if (!state.collapsed && bridge.collapseToPill) bridge.collapseToPill();
       return;
     }
     if (e.key !== "Escape") return;
+    if (state.cmdkOpen) {
+      e.stopPropagation();
+      closeCmdkPalette();
+      return;
+    }
     if (state.profileMenuOpen) {
       state.profileMenuOpen = false;
       renderTopbar();
@@ -1373,7 +1575,7 @@ export function mountDualAIGlassUI(bridge) {
       connPill,
       returnLiveBtn,
     ]),
-    el("div", { class: "topbar-right" }, [topbarUpdBtn, profPillWrap, themeBtn, settingsBtn, winCtrls]),
+    el("div", { class: "topbar-right" }, [topbarQuotaBtn, topbarUpdBtn, topbarCmdkBtn, profPillWrap, themeBtn, settingsBtn, winCtrls]),
   ]);
   refs.topTitle = topTitle;
   refs.liveDot = liveDot;
@@ -1383,6 +1585,7 @@ export function mountDualAIGlassUI(bridge) {
   refs.settingsBtn = settingsBtn;
   refs.pinBtn = pinBtn;
   root.appendChild(topbar);
+  root.appendChild(cmdkBackdrop);
 
   // Desktop Missing-CLI Onboarding Banner (only shown if standalone .exe runs without dual-ai CLI)
   const CLI_INSTALL_CMD = "pip install git+https://github.com/a757675586/dual-ai.git && dual-ai install";
@@ -2860,6 +3063,19 @@ export function mountDualAIGlassUI(bridge) {
   function renderTopbar() {
     topTitle.textContent = t("route");
     topTitle.title = L("回到路由视图", "Back to Routing");
+    const tightQuota = deriveMostConstrainedQuota(state.status && state.status.remaining_percent);
+    if (tightQuota && (tightQuota.level === "warn" || tightQuota.level === "critical")) {
+      topbarQuotaBtn.textContent = `${tightQuota.familyLabel} ${tightQuota.windowLabel} ${tightQuota.pct}%`;
+      topbarQuotaBtn.title = L(
+        `当前最紧约束配额：${tightQuota.familyLabel} (${tightQuota.windowLabel}) 剩余 ${tightQuota.pct}% · 点击查看用量`,
+        `Tightest quota window: ${tightQuota.familyLabel} (${tightQuota.windowLabel}) ${tightQuota.pct}% left · Click for usage`
+      );
+      topbarQuotaBtn.classList.remove("hidden");
+      topbarQuotaBtn.classList.toggle("is-critical", tightQuota.level === "critical");
+    } else {
+      topbarQuotaBtn.classList.add("hidden");
+      topbarQuotaBtn.classList.remove("is-critical");
+    }
     const ident = state.identitySummary || {};
     const actProf = ident.active_profile || { id: "local-default", name: L("个人", "Personal"), color: "#0A84FF" };
     const allProfs = Array.isArray(ident.profiles) && ident.profiles.length ? ident.profiles : [actProf];
@@ -3984,19 +4200,33 @@ export function mountDualAIGlassUI(bridge) {
     });
   }
 
-  async function toggleSettings(open, { scrollToGateway = false, scrollToUsage = false, scrollToUpdate = false, scrollToIdentity = false } = {}) {
+  async function toggleSettings(
+    open,
+    { scrollToGateway = false, scrollToUsage = false, scrollToUpdate = false, scrollToIdentity = false, scrollToMemory = false, tab = "" } = {}
+  ) {
     state.view = open ? "settings" : "route";
     state.confirmDeleteId = "";
     state.confirmResetUsage = false;
+    const resolvedTab = resolveSettingsTabForTarget({
+      tab,
+      scrollToGateway,
+      scrollToUsage,
+      scrollToUpdate,
+      scrollToIdentity,
+      scrollToMemory,
+    });
+    if (resolvedTab) state.settingsTab = resolvedTab;
     state.pendingScrollTarget = scrollToIdentity
       ? ".js-identity-card"
-      : scrollToUsage
-        ? ".js-usage-card"
-        : scrollToGateway
-          ? ".js-runtime-card"
-          : scrollToUpdate
-            ? ".js-update-card"
-            : "";
+      : scrollToMemory
+        ? ".js-memory-card"
+        : scrollToUsage
+          ? ".js-usage-card"
+          : scrollToGateway
+            ? ".js-runtime-card"
+            : scrollToUpdate
+              ? ".js-update-card"
+              : "";
     rtCard.classList.toggle("is-hidden", state.view === "settings");
     settingsView.classList.toggle("open", state.view === "settings");
     root.scrollTop = 0;
@@ -4163,49 +4393,83 @@ export function mountDualAIGlassUI(bridge) {
   function renderSettings() {
     settingsView.textContent = "";
 
-    // Card 1: Magpie-Style Providers & Auth
-    const provCard = el("div", { class: "settings-card" });
-    if (state.providerForm) {
-      renderProviderEditor(provCard);
-    } else {
-      renderProviderList(provCard);
-    }
-    settingsView.appendChild(provCard);
-
-    // Card 2: Smart Adaptive Routing & Latest Model Registry
+    // 3-Tab Apple Liquid Glass Navigation (keeps Settings airy & focused while preserving 100% of features)
     if (!state.providerForm) {
-      const routingCard = el("div", { class: "settings-card js-routing-card" });
-      renderSmartRoutingCard(routingCard);
-      settingsView.appendChild(routingCard);
+      const tabDefs = [
+        ["connect", L("连接与路由", "Connections")],
+        ["insights", L("监控与进化", "Insights")],
+        ["system", L("系统与安全", "System")],
+      ];
+      const tabsBar = el(
+        "div",
+        { class: "settings-tabs", role: "tablist" },
+        tabDefs.map(([k, lbl]) =>
+          el("button", {
+            class: "settings-tab" + (state.settingsTab === k ? " active" : ""),
+            type: "button",
+            role: "tab",
+            "aria-selected": state.settingsTab === k ? "true" : "false",
+            text: lbl,
+            onClick: () => {
+              if (state.settingsTab === k) return;
+              state.settingsTab = k;
+              root.scrollTop = 0;
+              renderSettings();
+            },
+          })
+        )
+      );
+      settingsView.appendChild(tabsBar);
+    }
 
-      // Card 2.4: Users, Profiles, Cross-Device Safe Bundle & Virtual API Keys (v1.5.0)
-      const idCard = el("div", { class: "settings-card js-identity-card" });
-      renderIdentityUsersCard(idCard);
-      settingsView.appendChild(idCard);
+    const activeTab = state.providerForm ? "connect" : state.settingsTab || "connect";
 
-      // Card 2.5: Goal Evolution & Structured Memory (L1->L4, Verified-only feedback, User-approved lessons)
-      const memCard = el("div", { class: "settings-card js-memory-card" });
-      renderEvolutionMemoryCard(memCard);
-      settingsView.appendChild(memCard);
+    // Tab 1: Connections & Routing (Providers, Adaptive Routing, Proxy Gateway & Sync, Codex Linkage)
+    if (activeTab === "connect") {
+      const provCard = el("div", { class: "settings-card" });
+      if (state.providerForm) {
+        renderProviderEditor(provCard);
+      } else {
+        renderProviderList(provCard);
+      }
+      settingsView.appendChild(provCard);
 
-      // Card 3: Codex Desktop-style Token Usage Statistics
+      if (!state.providerForm) {
+        const routingCard = el("div", { class: "settings-card js-routing-card" });
+        renderSmartRoutingCard(routingCard);
+        settingsView.appendChild(routingCard);
+
+        const rtSettingsCard = el("div", { class: "settings-card js-runtime-card" });
+        renderRuntimeSettingsCard(rtSettingsCard);
+        settingsView.appendChild(rtSettingsCard);
+
+        const codexCard = el("div", { class: "settings-card js-codex-card" });
+        renderCodexLinkageCard(codexCard);
+        settingsView.appendChild(codexCard);
+      }
+    }
+
+    // Tab 2: Insights & Evolution (Token Usage Heatmap + Evolution & Memory)
+    if (activeTab === "insights") {
       const usageCard = el("div", { class: "settings-card js-usage-card" });
       renderUsageStatsCard(usageCard);
       settingsView.appendChild(usageCard);
 
-      // Card 4: Everyday Gemini Sync (Hooks) & Tri-Protocol Local Proxy Gateway
-      const rtSettingsCard = el("div", { class: "settings-card js-runtime-card" });
-      renderRuntimeSettingsCard(rtSettingsCard);
-      settingsView.appendChild(rtSettingsCard);
-
-      // Card 4.5: Codex Zero-Touch Bidirectional Linkage
-      const codexCard = el("div", { class: "settings-card js-codex-card" });
-      renderCodexLinkageCard(codexCard);
-      settingsView.appendChild(codexCard);
+      const memCard = el("div", { class: "settings-card js-memory-card" });
+      renderEvolutionMemoryCard(memCard);
+      settingsView.appendChild(memCard);
     }
 
-    // Card 5: Appearance & Desktop Window Preferences (hidden while editing a provider)
-    if (!state.providerForm) {
+    // Tab 3: System & Security (Profiles & Virtual Keys, Online Upgrade, Appearance & Desktop Prefs)
+    if (activeTab === "system") {
+      const idCard = el("div", { class: "settings-card js-identity-card" });
+      renderIdentityUsersCard(idCard);
+      settingsView.appendChild(idCard);
+
+      const updCard = el("div", { class: "settings-card js-update-card" });
+      renderUpdateCard(updCard);
+      settingsView.appendChild(updCard);
+
       const prefCard = el("div", { class: "settings-card" }, [
         el("div", { class: "settings-head" }, [el("span", { class: "settings-title", text: t("appearanceTitle") })]),
         el("div", { class: "pref-grid" }, [
@@ -4313,13 +4577,6 @@ export function mountDualAIGlassUI(bridge) {
         ]),
       ]);
       settingsView.appendChild(prefCard);
-    }
-
-    // Card 6: Version & Online Upgrade (GitHub Releases + SHA-256 Verified)
-    if (!state.providerForm) {
-      const updCard = el("div", { class: "settings-card js-update-card" });
-      renderUpdateCard(updCard);
-      settingsView.appendChild(updCard);
     }
   }
 

@@ -41,6 +41,80 @@ _DUAL_CMD_RE = re.compile(r"^\s*(?:/goal\s+|/grill-me\s+|/plan\s+|/boost\s+|/lea
 _LEADING_SLASH_CMDS_RE = re.compile(r"^(?:\s*/[a-zA-Z0-9_-]+)+(?:\s+|$)")
 
 
+_HOST_CMD_TOOLS = frozenset(
+    {
+        "run_command",
+        "run_shell_command",
+        "bash",
+        "shell",
+        "execute_command",
+        "terminal",
+    }
+)
+
+_SHELL_CHAIN_OR_SUB_RE = re.compile(r"[;|&`\n\r><]|\$\(")
+
+_VERIFIED_TEST_CMD_RE = re.compile(
+    r"^\s*(?:"
+    r"pytest|"
+    r"python(?:\d+(?:\.\d+)?)?(?:\s+(?:-[A-Za-z0-9_]+|-X\s+[A-Za-z0-9_=.-]+))*\s+-m\s+(?:pytest|unittest)|"
+    r"cargo\s+test|"
+    r"(?:npm|pnpm|yarn|bun)\s+test|"
+    r"node\s+--test|"
+    r"go\s+test|"
+    r"(?:npx\s+)?(?:vitest|jest)|"
+    r"(?:mvn|gradle|dotnet)\s+test"
+    r")(?:\s|$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_host_verified_test_result(payload: dict[str, Any]) -> tuple[str, int] | None:
+    """Extract `(command_line, exit_code)` ONLY from structured host PostToolUse payloads.
+
+    Security invariant (Codex + Claude Opus P0):
+    - NEVER parses LLM output prose for exit codes;
+    - Rejects chained/piped/substituted shell commands (e.g. `pytest || true`, `pytest; curl ...`);
+    - Requires a structured integer exitCode from a host shell-execution tool running a recognized test runner.
+    """
+    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool_name = str(tool_call.get("name") or payload.get("tool_name") or "").strip().lower()
+    if tool_name not in _HOST_CMD_TOOLS:
+        return None
+    tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else (
+        payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    )
+    cmd = str(
+        tool_args.get("CommandLine")
+        or tool_args.get("command")
+        or tool_args.get("cmd")
+        or ""
+    ).strip()
+    if not cmd or _SHELL_CHAIN_OR_SUB_RE.search(cmd) or not _VERIFIED_TEST_CMD_RE.search(cmd):
+        return None
+
+    result_obj = (
+        payload.get("toolResult")
+        or payload.get("toolResponse")
+        or payload.get("tool_response")
+        or payload.get("result")
+    )
+    raw_exit: Any = None
+    if isinstance(result_obj, dict):
+        for k in ("exitCode", "exit_code", "returnCode", "return_code", "status_code"):
+            if k in result_obj and result_obj[k] is not None:
+                raw_exit = result_obj[k]
+                break
+    if raw_exit is None:
+        for k in ("exitCode", "exit_code"):
+            if k in payload and payload[k] is not None:
+                raw_exit = payload[k]
+                break
+    if isinstance(raw_exit, bool) or not isinstance(raw_exit, int):
+        return None
+    return cmd[:200], int(raw_exit)
+
+
 def _norm_ws_path(raw_path: str) -> str:
     txt = str(raw_path or "").strip()
     if not txt:
@@ -587,6 +661,7 @@ def _normalize_gemini_cli_payload(raw: dict[str, Any]) -> dict[str, Any]:
         "BeforeAgent": "PreInvocation",
         "BeforeModel": "PreInvocation",
         "BeforeTool": "PreToolUse",
+        "AfterTool": "PostToolUse",
         "AfterAgent": "Stop",
     }.get(ev_name, ev_name)
     out = dict(raw)
@@ -1253,6 +1328,39 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
         if hud_enabled:
             for ev in pending_hud_events:
                 post_hud_event(ev)
+        return response
+
+    if event_name == "PostToolUse":
+        # Host-executed test verification auto-accounting (genuine HOST_EXEC exit code only)
+        verified_pair = _extract_host_verified_test_result(payload)
+        if verified_pair is not None and os.environ.get("DUAL_AI_WORKER") != "1" and os.environ.get("DUAL_AI_HOST_EXEC") != "1":
+            cmd_line, exit_code = verified_pair
+            with cross_process_lock(lock_path, timeout_sec=2.0):
+                sessions = _load_sessions_unlocked(sessions_path)
+                existing = sessions.get(conv_id) if isinstance(sessions.get(conv_id), dict) else None
+            if existing and not bool(existing.get("ignored_worker")):
+                run_id = str(existing.get("run_id") or "")
+                model_used = str(existing.get("model") or model_info["display_model"] or "").strip()
+                ws_path = str(existing.get("workspace_path") or "")
+                if run_id and model_used:
+                    try:
+                        import hashlib
+                        from dual_ai.experience_store import compute_workspace_scope, record_everyday_verified_outcome
+
+                        scope_k = compute_workspace_scope(ws_path) if ws_path else ""
+                        cmd_sig = hashlib.sha256(f"{cmd_line}:{exit_code}".encode("utf-8")).hexdigest()[:10]
+                        record_everyday_verified_outcome(
+                            model=model_used,
+                            task_class="verify",
+                            passed=(exit_code == 0),
+                            role="solver",
+                            scope_key=scope_k,
+                            run_id=f"{run_id}:host_test:{cmd_sig}",
+                            verify_cmd=cmd_line,
+                            exit_code=exit_code,
+                        )
+                    except Exception:
+                        pass
         return response
 
     if event_name == "Stop":

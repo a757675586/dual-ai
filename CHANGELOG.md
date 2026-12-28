@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.6.0 — Lossless 4-Protocol Streaming Translation, Zero-Subprocess Desktop Admin RPC, Minisign Supply-Chain Security & Elevated UX
+
+### Highlights
+- **Lossless 4-Protocol Canonical IR & Frame-by-Frame Streaming Translator (`src/dual_ai/gateway_translate.py`, `src/dual_ai/gateway.py`)**:
+  - Replaced text-flattening cross-protocol fallback with a pure-stdlib hub-and-spoke Canonical IR (`dataclass`) with native extension passthrough across **OpenAI Chat (`/v1/chat/completions`)**, **OpenAI Responses (`/v1/responses`)**, **Anthropic Messages (`/v1/messages`)**, and **Google Gemini (`/v1beta/models/*`)**.
+  - Preserves `tools`, `tool_calls` / `tool_use` / `functionCall`, `tool_result` / `functionResponse`, base64/URL images, and `thinking` / `reasoning` blocks across all 6 directions, with collision-safe `normalize_tool_call_id()`, recursive `sanitize_gemini_schema()`, explicit capability-matrix rejection (`CapabilityRejectionError` — zero silent semantic downgrade), thread-safe `ThoughtSignatureCache` (LRU 1000), and `ResponseStateStore` (LRU 500 for `previous_response_id` multi-turn chains).
+  - Added true frame-by-frame `CrossProtocolStreamTranslator` emitting live text, thinking, and incremental tool-argument deltas before upstream EOF, strictly honoring OpenAI Responses event lifecycles and Anthropic `tool_result` ordering.
+- **Zero-Subprocess Desktop Admin RPC & Privilege Separation (`src/dual_ai/admin_rpc.py`, `src/dual_ai/gateway.py`, `desktop/src-tauri/src/lib.rs`)**:
+  - Added privileged loopback endpoint `POST /__dual_ai__/admin/rpc` guarded by an ephemeral per-process `admin_token` written to owner-ACL-restricted `gateway.state.json` (Windows `icacls` / POSIX `0600`), strictly rejecting browser `Origin`, forwarding headers, proxy Bearer tokens, Virtual Keys, and lifecycle/shell commands.
+  - Added a direct raw-`TcpStream` loopback client in Tauri Rust that bypasses system proxies (`HTTP_PROXY`/VPN) and executes Settings/status/usage/memory/profile reads in-process in milliseconds (0 Python subprocesses spawned; seamless CLI fallback when offline).
+  - Persists self-healing `~/.dual-ai/endpoint.env` and `endpoint.cmd` on every gateway start so long-lived terminals & hooks survive restarts.
+- **Minisign Manifest Verification & Rust Update Handoff State Machine (`src/dual_ai/minisign.py`, `src/dual_ai/updater.py`, `.github/workflows/release-desktop.yml`, `desktop/src-tauri/src/lib.rs`)**:
+  - Added pure-Python RFC 8032 Ed25519 & Minisign (`Ed` / BLAKE2b-512 `ED`) signature verifier for `SHA256SUMS.txt.minisig` plus optional CI signing hooks (`MINISIGN_SECRET_KEY`).
+  - Refactored Rust update handoff into an explicit testable state machine (`decide_handoff_relaunch`, `verify_handoff_installer_file`) with fault-injection tests covering UAC cancellation rollback, MSI 3010 success, tampered SHA-256 rejection, and outside-directory blocking (Rust unit tests expanded to **8/8**).
+- **Elevated Apple Liquid Glass UX, Modular Frontend & `node:test` (`apps/mcp-app/src/state_helpers.js`, `apps/mcp-app/src/ui_core.js`, `apps/mcp-app/src/glass.css`, `apps/mcp-app/tests/ui_logic.test.mjs`)**:
+  - Reorganized Settings into 3 calm Liquid Glass segmented tabs (**Connections & Routing / Insights & Evolution / System & Security**) preserving 100% of features and deep-link auto-switching.
+  - Added Orca-inspired **`Ctrl/Cmd+K` Frozen-Order Command & Session Jump Palette** (with `1–6` quick-pick keys and fuzzy filtering) and a restrained topbar **Most-Constrained Quota Pill** (only appears when any model family drops ≤ 25% remaining).
+  - Extracted pure helpers into `state_helpers.js` and added zero-dependency Node built-in `node:test` behavioral unit tests (`npm test`).
+- **Automatic Host-Executed Test Verification & Architecture Guardrails (`src/dual_ai/hooks.py`, `tests/test_arch_guardrails.py`)**:
+  - Wired Antigravity `PostToolUse` & Gemini CLI `AfterTool` hooks to automatically record genuine `HOST_EXEC` verified samples when the host runs recognized test suites (`pytest`, `cargo test`, `npm test`, `node --test`, `go test`, etc.) with a structured integer `exitCode` (never trusting LLM prose).
+  - Added AST-based layered import-direction guardrails preventing leaf modules from importing back into monolithic servers/CLI.
+- **Tests**:
+  - Added `test_gateway_translate.py`, `test_admin_rpc.py`, `test_minisign_and_updater.py`, `test_arch_guardrails.py`, `apps/mcp-app/tests/ui_logic.test.mjs`, and 3 new Rust test suites (**120+ pytest**, **8/8 Rust**, **4/4 `node:test`**).
+
 ## v1.5.6 — P0 Gateway Resilience Hardening & Magpie-Inspired Zero-Reset Live Routing Animations
 
 ### Highlights

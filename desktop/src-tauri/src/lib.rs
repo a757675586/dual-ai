@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -255,6 +256,49 @@ fn parse_update_handoff_args(args: &[String]) -> Option<HandoffArgs> {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HandoffRelaunchAction {
+    RelaunchUpgraded,
+    RollbackPrevious,
+    None,
+}
+
+fn decide_handoff_relaunch(
+    install_result: Result<u32, String>,
+    ext: &str,
+    relaunch_exists: bool,
+) -> HandoffRelaunchAction {
+    if !relaunch_exists {
+        return HandoffRelaunchAction::None;
+    }
+    match install_result {
+        Ok(0) => HandoffRelaunchAction::RelaunchUpgraded,
+        Ok(3010) if ext.eq_ignore_ascii_case("msi") => HandoffRelaunchAction::RelaunchUpgraded,
+        _ => HandoffRelaunchAction::RollbackPrevious,
+    }
+}
+
+fn verify_handoff_installer_file(
+    installer: &Path,
+    expected_sha: &str,
+    flavor: &str,
+) -> Result<(PathBuf, String), String> {
+    let (_, canon_inst) = validate_private_update_file(&installer.to_string_lossy())?;
+    let ext = canon_inst
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !platform_flavor_ext_allowed(flavor, &ext) {
+        return Err(format!("不允许的安装包类型：flavor={flavor}, ext={ext}"));
+    }
+    let actual_sha = sha256_file_hex(&canon_inst)?;
+    if actual_sha != expected_sha {
+        return Err("升级接力前 SHA-256 复验失败，已中止安装并回退原程序".into());
+    }
+    Ok((canon_inst, ext))
+}
+
 /// Pure-Rust zero-script self-upgrade handoff mode invoked from `main.rs` BEFORE Tauri/WebView2 starts.
 /// Waits for the old desktop PID to release all file locks, re-verifies SHA-256 inside `~/.dual-ai/updates`,
 /// runs the verified NSIS/MSI installer, and automatically relaunches the upgraded desktop app.
@@ -269,43 +313,33 @@ pub fn try_run_update_handoff() -> bool {
         // Brief settle so Windows releases any remaining WebView2/exe handles
         thread::sleep(Duration::from_millis(350));
 
-        let mut installed_ok = false;
-        if let Ok((_, canon_inst)) = validate_private_update_file(&h.installer.to_string_lossy()) {
-            let ext = canon_inst
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if platform_flavor_ext_allowed(&h.flavor, &ext) {
-                if let Ok(actual_sha) = sha256_file_hex(&canon_inst) {
-                    if actual_sha == h.sha256 {
-                        let launch_target = strip_windows_verbatim_prefix(&canon_inst);
-                        let run_res = if ext == "msi" {
-                            let msiexec = windows_system32_dir().join("msiexec.exe");
-                            let params = format!("/i \"{}\" /passive /norestart", launch_target.display());
-                            windows_shell_execute_wait(&msiexec, Some(&params), 180_000)
-                        } else {
-                            let params = if h.silent { Some("/S") } else { None };
-                            windows_shell_execute_wait(&launch_target, params, 180_000)
-                        };
-                        if let Ok(code) = run_res {
-                            if code == 0 || (ext == "msi" && code == 3010) {
-                                installed_ok = true;
-                            }
-                        }
+        let mut ext_used = String::new();
+        let install_result: Result<u32, String> =
+            match verify_handoff_installer_file(&h.installer, &h.sha256, &h.flavor) {
+                Ok((canon_inst, ext)) => {
+                    ext_used = ext.clone();
+                    let launch_target = strip_windows_verbatim_prefix(&canon_inst);
+                    if ext == "msi" {
+                        let msiexec = windows_system32_dir().join("msiexec.exe");
+                        let params = format!("/i \"{}\" /passive /norestart", launch_target.display());
+                        windows_shell_execute_wait(&msiexec, Some(&params), 180_000)
+                    } else {
+                        let params = if h.silent { Some("/S") } else { None };
+                        windows_shell_execute_wait(&launch_target, params, 180_000)
                     }
                 }
-            }
-        }
+                Err(err) => Err(err),
+            };
 
-        // Always relaunch desktop app: upgraded binary with `--just-updated` on success,
-        // or previous binary without flag if user cancelled UAC / install failed.
-        if h.relaunch.is_file() {
-            let mut cmd = Command::new(&h.relaunch);
-            if installed_ok {
-                cmd.arg("--just-updated");
+        // Always relaunch desktop app cleanly according to state machine outcome.
+        match decide_handoff_relaunch(install_result, &ext_used, h.relaunch.is_file()) {
+            HandoffRelaunchAction::RelaunchUpgraded => {
+                let _ = Command::new(&h.relaunch).arg("--just-updated").spawn();
             }
-            let _ = cmd.spawn();
+            HandoffRelaunchAction::RollbackPrevious => {
+                let _ = Command::new(&h.relaunch).spawn();
+            }
+            HandoffRelaunchAction::None => {}
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -1216,7 +1250,144 @@ fn run_dual_ai_cli_raw(args: &[&str], stdin_payload: Option<&str>) -> Result<Cli
     Err(last_err)
 }
 
+fn gateway_state_file() -> PathBuf {
+    dual_ai_home().join("gateway.state.json")
+}
+
+fn is_admin_rpc_eligible(args: &[&str]) -> bool {
+    let first = match args.first() {
+        Some(s) => s.trim().to_ascii_lowercase(),
+        None => return false,
+    };
+    match first.as_str() {
+        "status" | "provider" | "models" | "usage" | "codex" | "antigravity" | "profile" | "key" => true,
+        "gateway" => matches!(
+            args.get(1).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("status" | "save-settings" | "generate-token" | "get-token" | "install-hooks")
+        ),
+        "update" => {
+            args.contains(&"--check")
+                && !args
+                    .iter()
+                    .any(|a| matches!(*a, "--apply" | "--all" | "--sync-local" | "--download-desktop"))
+        }
+        "memory" => args.get(1).map(|s| s.trim().to_ascii_lowercase()).as_deref() != Some("verify-run"),
+        _ => false,
+    }
+}
+
+fn parse_raw_http_response(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let sep_pos = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..sep_pos]).ok()?;
+    let mut lines = head.lines();
+    let status_line = lines.next()?;
+    let code = status_line.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+    let mut is_chunked = false;
+    for ln in lines {
+        if let Some((k, v)) = ln.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+    let body = &raw[sep_pos + 4..];
+    if !is_chunked {
+        return Some((code, body.to_vec()));
+    }
+    // Minimal RFC 7230 chunked decoder
+    let mut decoded = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let rem = &body[pos..];
+        let crlf = rem.windows(2).position(|w| w == b"\r\n")?;
+        let size_hex = std::str::from_utf8(&rem[..crlf]).ok()?.split(';').next()?.trim();
+        let sz = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += crlf + 2;
+        if sz == 0 {
+            break;
+        }
+        if pos + sz > body.len() {
+            return None;
+        }
+        decoded.extend_from_slice(&body[pos..pos + sz]);
+        pos += sz + 2;
+    }
+    Some((code, decoded))
+}
+
+/// Direct loopback-only Admin RPC client over raw TcpStream (100% bypasses HTTP_PROXY / Clash / VPN proxies).
+/// Returns `None` when the gateway is not running or unreachable so callers seamlessly fall back to CLI.
+fn try_gateway_admin_rpc(
+    args: &[&str],
+    stdin_payload: Option<&str>,
+    allow_code_2: bool,
+) -> Option<Result<Value, String>> {
+    if !is_admin_rpc_eligible(args) {
+        return None;
+    }
+    let st = read_json_with_retry(&gateway_state_file())?;
+    let host = st.get("host").and_then(|v| v.as_str()).unwrap_or("127.0.0.1");
+    if host != "127.0.0.1" && host != "localhost" {
+        return None;
+    }
+    let port = st.get("port").and_then(|v| v.as_u64()).filter(|&p| p > 0 && p <= 65535)? as u16;
+    let admin_token = st.get("admin_token").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if admin_token.is_empty() {
+        return None;
+    }
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600)).ok()?;
+    let timeout = cli_timeout_for_args(args);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let req_json = json!({
+        "args": args,
+        "stdin": stdin_payload,
+        "allow_code_2": allow_code_2,
+    });
+    let body_bytes = serde_json::to_vec(&req_json).ok()?;
+    let req_head = format!(
+        "POST /__dual_ai__/admin/rpc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-DualAI-Admin-Token: {admin_token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    if stream.write_all(req_head.as_bytes()).is_err() || stream.write_all(&body_bytes).is_err() {
+        return None;
+    }
+    let _ = stream.flush();
+
+    let mut raw_resp = Vec::with_capacity(4096);
+    if stream.read_to_end(&mut raw_resp).is_err() || raw_resp.is_empty() {
+        return None;
+    }
+    let (status_code, resp_body) = parse_raw_http_response(&raw_resp)?;
+    // Stale gateway state file (403/404) -> transparently fall back to CLI
+    if status_code == 403 || status_code == 404 {
+        return None;
+    }
+    let env_val: Value = match serde_json::from_slice(&resp_body) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    if status_code == 200 && env_val.get("ok_rpc").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if let Some(data) = env_val.get("data") {
+            return Some(Ok(data.clone()));
+        }
+    }
+    if let Some(err_msg) = env_val.get("error").and_then(|v| v.as_str()) {
+        return Some(Err(err_msg.to_string()));
+    }
+    None
+}
+
 fn run_dual_ai_cli_json(args: &[&str], stdin_payload: Option<&str>, allow_code_2: bool) -> Result<Value, String> {
+    // Fast path: execute allowlisted commands in-process via privileged loopback Admin RPC (0 subprocesses!)
+    if let Some(rpc_res) = try_gateway_admin_rpc(args, stdin_payload, allow_code_2) {
+        return rpc_res;
+    }
     let res = run_dual_ai_cli_raw(args, stdin_payload)?;
     if res.code == 0 || (allow_code_2 && res.code == 2 && !res.stdout.is_empty()) {
         return serde_json::from_str::<Value>(&res.stdout)
@@ -2997,5 +3168,94 @@ mod tests {
         assert_eq!(parsed.sha256, sha);
         assert_eq!(parsed.flavor, "nsis");
         assert!(parsed.silent);
+    }
+
+    #[test]
+    fn test_admin_rpc_allowlist_and_raw_http_parser() {
+        assert!(is_admin_rpc_eligible(&["gateway", "status"]));
+        assert!(is_admin_rpc_eligible(&["provider", "presets"]));
+        assert!(is_admin_rpc_eligible(&["usage", "stats", "--source", "all"]));
+        assert!(is_admin_rpc_eligible(&["memory", "stats"]));
+        assert!(is_admin_rpc_eligible(&["profile", "summary"]));
+        assert!(is_admin_rpc_eligible(&["update", "--check", "--desktop-version", "1.6.0"]));
+
+        // Dangerous or gateway-killing commands MUST stay out of in-process Admin RPC
+        assert!(!is_admin_rpc_eligible(&["gateway", "stop"]));
+        assert!(!is_admin_rpc_eligible(&["gateway", "restart"]));
+        assert!(!is_admin_rpc_eligible(&["upgrade", "--apply"]));
+        assert!(!is_admin_rpc_eligible(&["update", "--apply"]));
+        assert!(!is_admin_rpc_eligible(&["memory", "verify-run", "--cmd", "echo 1"]));
+        assert!(!is_admin_rpc_eligible(&[]));
+
+        // Raw HTTP/1.1 plain body parser
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        let (st, body) = parse_raw_http_response(plain).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(body, b"{\"ok\":true}");
+
+        // Raw HTTP/1.1 chunked body parser
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let (st2, body2) = parse_raw_http_response(chunked).unwrap();
+        assert_eq!(st2, 200);
+        assert_eq!(body2, b"hello world");
+    }
+
+    #[test]
+    fn test_handoff_state_machine_fault_injection_and_rollback() {
+        // 1. Clean NSIS exit 0 -> relaunch upgraded with --just-updated
+        assert_eq!(
+            decide_handoff_relaunch(Ok(0), "exe", true),
+            HandoffRelaunchAction::RelaunchUpgraded
+        );
+        // 2. MSI 3010 (reboot required) counts as install success
+        assert_eq!(
+            decide_handoff_relaunch(Ok(3010), "msi", true),
+            HandoffRelaunchAction::RelaunchUpgraded
+        );
+        // 3. NSIS non-zero / UAC cancel (1223) / verification error -> rollback to previous binary
+        assert_eq!(
+            decide_handoff_relaunch(Ok(1), "exe", true),
+            HandoffRelaunchAction::RollbackPrevious
+        );
+        assert_eq!(
+            decide_handoff_relaunch(Ok(3010), "exe", true),
+            HandoffRelaunchAction::RollbackPrevious
+        );
+        assert_eq!(
+            decide_handoff_relaunch(Err("USER_CANCELLED".into()), "exe", true),
+            HandoffRelaunchAction::RollbackPrevious
+        );
+        // 4. Missing relaunch binary -> no-op (never panic)
+        assert_eq!(
+            decide_handoff_relaunch(Ok(0), "exe", false),
+            HandoffRelaunchAction::None
+        );
+    }
+
+    #[test]
+    fn test_handoff_verifier_rejects_outside_dir_and_tampered_sha() {
+        // File outside ~/.dual-ai/updates must be hard-rejected
+        let outside = std::env::temp_dir().join(format!("dual_ai_outside_{}.exe", std::process::id()));
+        let _ = fs::write(&outside, b"fake-installer");
+        let sha = sha256_file_hex(&outside).unwrap();
+        assert!(verify_handoff_installer_file(&outside, &sha, "nsis").is_err());
+        let _ = fs::remove_file(&outside);
+
+        // File inside ~/.dual-ai/updates with tampered SHA-256 must fail closed
+        let upd_dir = private_updates_dir();
+        if fs::create_dir_all(&upd_dir).is_ok() {
+            let inside = upd_dir.join(format!("test_handoff_{}.exe", std::process::id()));
+            if fs::write(&inside, b"legit-installer-bytes").is_ok() {
+                let good_sha = sha256_file_hex(&inside).unwrap();
+                let bad_sha = "0".repeat(64);
+                assert!(verify_handoff_installer_file(&inside, &bad_sha, "nsis").is_err());
+                #[cfg(target_os = "windows")]
+                {
+                    assert!(verify_handoff_installer_file(&inside, &good_sha, "nsis").is_ok());
+                    assert!(verify_handoff_installer_file(&inside, &good_sha, "msi").is_err());
+                }
+                let _ = fs::remove_file(&inside);
+            }
+        }
     }
 }
