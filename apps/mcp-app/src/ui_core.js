@@ -507,7 +507,7 @@ function evalCubic(p0, p1, p2, p3, t) {
 
 export function mountDualAIGlassUI(bridge) {
   const isDesktop = bridge.platform === "desktop";
-  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.5";
+  const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.6";
   if (isDesktop) {
     document.documentElement.classList.add("is-desktop");
     document.body.classList.add("is-desktop");
@@ -1707,10 +1707,27 @@ export function mountDualAIGlassUI(bridge) {
     renderSettings();
   }
 
-  // ---- Luminous Orb Flight Engine (4th SVG Layer) ----
+  // ---- Magpie-Inspired Unified Routing Animation Engine (Zero-Reset, Zero-Idle-CPU) ----
   const activeOrbs = [];
-  let orbRaf = null;
-  let wireGeometry = { agentToHub: null, hubToAccts: new Map() };
+  const activeShocks = [];
+  const wireBaseMap = new Map();
+  const wireFlowMap = new Map();
+  const heldDotsMap = new Map();
+  const acctNodeMap = new Map();
+  let heldGroup = null;
+  let animRaf = null;
+  let lastSlowTickMs = 0;
+  let lastHeartbeatMs = 0;
+  let liveOrbBeat = 0;
+  let wireGeometry = { agentToHub: null, hubToAccts: new Map(), hubCenter: null, acctPorts: new Map() };
+
+  function isReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function isAnyRouteRunning() {
+    return Boolean(state.running || (state.viewMode === "live" && getRunningSessions().length > 0));
+  }
 
   function makeCurvePoints(x1, y1, x2, y2, vertical = false) {
     if (vertical) {
@@ -1736,15 +1753,89 @@ export function mountDualAIGlassUI(bridge) {
     return `M ${p0.x.toFixed(1)} ${p0.y.toFixed(1)} C ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}, ${p3.x.toFixed(1)} ${p3.y.toFixed(1)}`;
   }
 
+  function buildCometTailD(pts, tStart, tEnd) {
+    const steps = 6;
+    let d = "";
+    for (let i = 0; i <= steps; i++) {
+      const t = tStart + ((tEnd - tStart) * i) / steps;
+      const p = evalCubic(pts[0], pts[1], pts[2], pts[3], t);
+      d += (i === 0 ? "M " : " L ") + p.x.toFixed(1) + " " + p.y.toFixed(1);
+    }
+    return d;
+  }
+
+  function syncSvgPath(layer, map, seen, id, d, cls) {
+    seen.add(id);
+    const existing = map.get(id);
+    if (existing) {
+      if (existing.d !== d) {
+        existing.el.setAttribute("d", d);
+        existing.d = d;
+      }
+      if (existing.cls !== cls) {
+        existing.el.setAttribute("class", cls);
+        existing.cls = cls;
+      }
+      return;
+    }
+    const elPath = svgEl("path", { d, class: cls });
+    layer.appendChild(elPath);
+    map.set(id, { el: elPath, d, cls });
+  }
+
+  function pruneSvgMap(map, seen) {
+    for (const [id, entry] of map.entries()) {
+      if (!seen.has(id)) {
+        entry.el.remove();
+        map.delete(id);
+      }
+    }
+  }
+
+  function ensureHeldGroup() {
+    if (!heldGroup || !heldGroup.isConnected) {
+      heldGroup = svgEl("g", { class: "pkt-held-group" });
+      svgSky.appendChild(heldGroup);
+    }
+    return heldGroup;
+  }
+
+  function syncHeldPorts(activePorts) {
+    const group = ensureHeldGroup();
+    const seen = new Set();
+    activePorts.forEach((pt, key) => {
+      seen.add(key);
+      let entry = heldDotsMap.get(key);
+      const tf = `translate(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})`;
+      if (!entry) {
+        const g = svgEl("g", { transform: tf });
+        g.appendChild(svgEl("circle", { r: "8.5", class: "pkt-held-halo" }));
+        g.appendChild(svgEl("circle", { r: "3.8", class: "pkt-held-core" }));
+        group.appendChild(g);
+        heldDotsMap.set(key, { g, tf });
+      } else if (entry.tf !== tf) {
+        entry.g.setAttribute("transform", tf);
+        entry.tf = tf;
+      }
+    });
+    for (const [key, entry] of heldDotsMap.entries()) {
+      if (!seen.has(key)) {
+        entry.g.remove();
+        heldDotsMap.delete(key);
+      }
+    }
+  }
+
   function redrawWires() {
     if (state.view !== "route" || state.collapsed) return;
     const sr = stageEl.getBoundingClientRect();
     if (!sr.width || !sr.height) return;
-    svgWires.setAttribute("viewBox", `0 0 ${sr.width} ${sr.height}`);
-    svgFlows.setAttribute("viewBox", `0 0 ${sr.width} ${sr.height}`);
-    svgSky.setAttribute("viewBox", `0 0 ${sr.width} ${sr.height}`);
-    svgWires.textContent = "";
-    svgFlows.textContent = "";
+    const vb = `0 0 ${sr.width} ${sr.height}`;
+    if (svgWires.getAttribute("viewBox") !== vb) {
+      svgWires.setAttribute("viewBox", vb);
+      svgFlows.setAttribute("viewBox", vb);
+      svgSky.setAttribute("viewBox", vb);
+    }
 
     const ar = agentNode.getBoundingClientRect();
     const hr = hubNode.getBoundingClientRect();
@@ -1755,173 +1846,299 @@ export function mountDualAIGlassUI(bridge) {
     const hxR = hr.right - sr.left;
     const hxC = hr.left + hr.width / 2 - sr.left;
     const hyB = hr.bottom - sr.top;
+    wireGeometry.hubCenter = { x: hxC, y: hyC };
+
+    const seenBase = new Set();
+    const seenFlow = new Set();
+    const activePorts = new Map();
 
     const a2hPts = makeCurvePoints(ax, ay, hxL, hyC, false);
     wireGeometry.agentToHub = a2hPts;
     const a2hD = curvePathD(a2hPts);
-    const anyRunningNow = state.running || (state.viewMode === "live" && getRunningSessions().length > 0);
-    const a2hClass = anyRunningNow ? "wire-base lit" : (!isIdleView() && state.events.length ? "wire-base done" : "wire-base");
-    svgWires.appendChild(svgEl("path", { d: a2hD, class: a2hClass }));
+    const anyRunningNow = isAnyRouteRunning();
+    const a2hClass = anyRunningNow ? "wire-base lit" : !isIdleView() && state.events.length ? "wire-base done" : "wire-base";
+    syncSvgPath(svgWires, wireBaseMap, seenBase, "a2h", a2hD, a2hClass);
     if (anyRunningNow) {
-      svgFlows.appendChild(svgEl("path", { d: a2hD, class: "wire-flow" }));
+      syncSvgPath(svgFlows, wireFlowMap, seenFlow, "a2h", a2hD, "wire-flow");
     }
 
     wireGeometry.hubToAccts.clear();
-    if (isIdleView()) return;
+    wireGeometry.acctPorts.clear();
 
-    const cards = acctsList.querySelectorAll(".rt-acct");
-    // Use actual rendered geometry instead of brittle width threshold (fixes 621-644px wire routing!)
-    const stacked = cards.length > 0 && cards[0].getBoundingClientRect().top >= hr.bottom - 6;
-    if (stacked && cards.length) {
-      // Clean left-gutter trunk line branching smoothly into each card's left edge (zero card overlap!)
-      const busX = 10;
-      const arB = ar.bottom - sr.top;
-      const trunkStartY = Math.max(hyB, arB) + 8;
-      const hubDropPts = [
-        { x: hxC, y: hyB },
-        { x: hxC, y: trunkStartY },
-        { x: busX, y: trunkStartY },
-        { x: busX, y: trunkStartY + 10 },
-      ];
-      const hubDropD = curvePathD(hubDropPts);
-      const cardArr = Array.from(cards);
-      const anyActive = cardArr.some((c) => c.dataset.state === "active") || state.accts.some((a) => a.state === "active");
-      const anyDone = cardArr.some((c) => c.dataset.state === "done") || state.accts.some((a) => a.state === "done");
-      svgWires.appendChild(svgEl("path", { d: hubDropD, class: anyActive ? "wire-base lit" : anyDone ? "wire-base done" : "wire-base" }));
-      if (anyActive) svgFlows.appendChild(svgEl("path", { d: hubDropD, class: "wire-flow" }));
-
-      cards.forEach((card) => {
-        const key = card.dataset.key || "";
-        const cr = card.getBoundingClientRect();
-        const tx = cr.left - sr.left;
-        const ty = cr.top + cr.height / 2 - sr.top;
-        const pts = [
-          { x: busX, y: trunkStartY + 8 },
-          { x: busX, y: ty },
-          { x: busX + 6, y: ty },
-          { x: tx, y: ty },
+    if (!isIdleView()) {
+      const cards = acctsList.querySelectorAll(".rt-acct");
+      const stacked = cards.length > 0 && cards[0].getBoundingClientRect().top >= hr.bottom - 6;
+      if (stacked && cards.length) {
+        const busX = 10;
+        const arB = ar.bottom - sr.top;
+        const trunkStartY = Math.max(hyB, arB) + 8;
+        const hubDropPts = [
+          { x: hxC, y: hyB },
+          { x: hxC, y: trunkStartY },
+          { x: busX, y: trunkStartY },
+          { x: busX, y: trunkStartY + 10 },
         ];
-        wireGeometry.hubToAccts.set(key, pts);
-        const d = curvePathD(pts);
-        const st = card.dataset.state || "standby";
-        const cls = st === "active" ? "wire-base lit" : st === "done" ? "wire-base done" : st === "error" ? "wire-base err" : "wire-base rest";
-        svgWires.appendChild(svgEl("path", { d, class: cls }));
-        if (st === "active") svgFlows.appendChild(svgEl("path", { d, class: "wire-flow" }));
-      });
-      return;
+        const hubDropD = curvePathD(hubDropPts);
+        const cardArr = Array.from(cards);
+        const anyActive = cardArr.some((c) => c.dataset.state === "active") || state.accts.some((a) => a.state === "active");
+        const anyDone = cardArr.some((c) => c.dataset.state === "done") || state.accts.some((a) => a.state === "done");
+        syncSvgPath(
+          svgWires,
+          wireBaseMap,
+          seenBase,
+          "hub-drop",
+          hubDropD,
+          anyActive ? "wire-base lit" : anyDone ? "wire-base done" : "wire-base"
+        );
+        if (anyActive) syncSvgPath(svgFlows, wireFlowMap, seenFlow, "hub-drop", hubDropD, "wire-flow");
+
+        cards.forEach((card) => {
+          const key = card.dataset.key || "";
+          const cr = card.getBoundingClientRect();
+          const tx = cr.left - sr.left;
+          const ty = cr.top + cr.height / 2 - sr.top;
+          const pts = [
+            { x: busX, y: trunkStartY + 8 },
+            { x: busX, y: ty },
+            { x: busX + 6, y: ty },
+            { x: tx, y: ty },
+          ];
+          wireGeometry.hubToAccts.set(key, pts);
+          const d = curvePathD(pts);
+          const st = card.dataset.state || "standby";
+          const cls = st === "active" ? "wire-base lit" : st === "done" ? "wire-base done" : st === "error" ? "wire-base err" : "wire-base rest";
+          const id = `acct:${key}`;
+          syncSvgPath(svgWires, wireBaseMap, seenBase, id, d, cls);
+          if (st === "active") {
+            syncSvgPath(svgFlows, wireFlowMap, seenFlow, id, d, "wire-flow");
+            activePorts.set(key, { x: tx + 1, y: ty });
+          }
+        });
+      } else {
+        cards.forEach((card) => {
+          const key = card.dataset.key || "";
+          const cr = card.getBoundingClientRect();
+          const tx = cr.left - sr.left;
+          const ty = cr.top + cr.height / 2 - sr.top;
+          const pts = makeCurvePoints(hxR, hyC, tx, ty, false);
+          wireGeometry.hubToAccts.set(key, pts);
+          const d = curvePathD(pts);
+          const st = card.dataset.state || "standby";
+          const cls =
+            st === "active"
+              ? "wire-base lit"
+              : st === "done"
+                ? "wire-base done"
+                : st === "error"
+                  ? "wire-base err"
+                  : "wire-base rest";
+          const id = `acct:${key}`;
+          syncSvgPath(svgWires, wireBaseMap, seenBase, id, d, cls);
+          if (st === "active") {
+            syncSvgPath(svgFlows, wireFlowMap, seenFlow, id, d, "wire-flow");
+            activePorts.set(key, { x: tx + 1, y: ty });
+          }
+        });
+      }
     }
 
-    cards.forEach((card) => {
-      const key = card.dataset.key || "";
-      const cr = card.getBoundingClientRect();
-      const pts = makeCurvePoints(hxR, hyC, cr.left - sr.left, cr.top + cr.height / 2 - sr.top, false);
-      wireGeometry.hubToAccts.set(key, pts);
-      const d = curvePathD(pts);
-      const st = card.dataset.state || "standby";
-      const cls =
-        st === "active"
-          ? "wire-base lit"
-          : st === "done"
-            ? "wire-base done"
-            : st === "error"
-              ? "wire-base err"
-              : "wire-base rest";
-      svgWires.appendChild(svgEl("path", { d, class: cls }));
-      if (st === "active") {
-        svgFlows.appendChild(svgEl("path", { d, class: "wire-flow" }));
-      }
-    });
+    pruneSvgMap(wireBaseMap, seenBase);
+    pruneSvgMap(wireFlowMap, seenFlow);
+    wireGeometry.acctPorts = activePorts;
+    syncHeldPorts(anyRunningNow ? activePorts : new Map());
+    if (anyRunningNow) ensureAnimLoop();
   }
 
-  function spawnOrb(pts, { durationMs = 760, variant = "forward", reverse = false } = {}) {
-    if (!pts || document.hidden || state.collapsed || state.view !== "route") return;
-    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  function spawnHubShock(variant = "forward") {
+    if (document.hidden || state.collapsed || state.view !== "route" || isReducedMotion()) return;
+    if (!wireGeometry.hubCenter || activeShocks.length >= 6) return;
+    const { x, y } = wireGeometry.hubCenter;
+    const cls = variant === "error" ? "hub-shock err" : variant === "back" ? "hub-shock back" : "hub-shock";
+    const ring = svgEl("circle", { cx: x.toFixed(1), cy: y.toFixed(1), r: "22", class: cls });
+    svgSky.appendChild(ring);
+    activeShocks.push({ el: ring, start: performance.now(), durationMs: 600 });
+    pulseNode(hubNode);
+    ensureAnimLoop();
+  }
+
+  function spawnOrb(pts, { durationMs = 650, variant = "forward", reverse = false, onArrive = null } = {}) {
+    if (!pts || document.hidden || state.collapsed || state.view !== "route" || isReducedMotion()) return;
     if (activeOrbs.length >= 16) return;
     const g = svgEl("g");
+    const tail = svgEl("path", {
+      d: "",
+      class: variant === "error" ? "pkt-tail err" : variant === "back" ? "pkt-tail back" : "pkt-tail",
+    });
+    const head = svgEl("g");
     const halo = svgEl("circle", {
-      r: variant === "back" ? "8" : "8.5",
+      r: variant === "back" ? "7.5" : "9.0",
       class: variant === "error" ? "pkt-halo err" : variant === "back" ? "pkt-halo back" : "pkt-halo",
     });
     const core = svgEl("circle", {
-      r: variant === "forward" ? "3.8" : "4.0",
+      r: variant === "forward" ? "4.5" : "4.0",
       class: variant === "error" ? "pkt-core err" : variant === "back" ? "pkt-core back" : "pkt-core",
     });
-    g.appendChild(halo);
-    g.appendChild(core);
+    head.appendChild(halo);
+    head.appendChild(core);
+    g.appendChild(tail);
+    g.appendChild(head);
     svgSky.appendChild(g);
     activeOrbs.push({
       g,
+      tail,
+      head,
       pts: reverse ? [pts[3], pts[2], pts[1], pts[0]] : pts,
       start: performance.now(),
       durationMs,
+      onArrive,
     });
-    if (!orbRaf) orbRaf = requestAnimationFrame(stepOrbs);
+    ensureAnimLoop();
   }
 
-  function stepOrbs(now) {
-    if (document.hidden || state.collapsed) {
-      activeOrbs.splice(0).forEach((o) => o.g.remove());
-      orbRaf = null;
-      return;
-    }
-    for (let i = activeOrbs.length - 1; i >= 0; i--) {
-      const o = activeOrbs[i];
-      const rawT = Math.min(1, (now - o.start) / o.durationMs);
-      const eased = rawT < 0.5 ? 2 * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 2) / 2;
-      const pos = evalCubic(o.pts[0], o.pts[1], o.pts[2], o.pts[3], eased);
-      const edgeFade = Math.sin(Math.PI * Math.min(1, Math.max(0, rawT)));
-      o.g.setAttribute("transform", `translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})`);
-      o.g.setAttribute("opacity", Math.min(1, edgeFade * 1.45).toFixed(2));
-      if (rawT >= 1) {
-        o.g.remove();
-        activeOrbs.splice(i, 1);
-      }
-    }
-    orbRaf = activeOrbs.length ? requestAnimationFrame(stepOrbs) : null;
-  }
-
-  // Continuous living luminous energy flow across active Agent <-> Hub <-> Model links while running
-  let liveOrbBeat = 0;
-  setInterval(() => {
-    if (document.hidden || state.collapsed || state.view !== "route" || isIdleView()) return;
-    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const anyRunningNow = state.running || (state.viewMode === "live" && getRunningSessions().length > 0);
-    if (!anyRunningNow) return;
-
-    liveOrbBeat += 1;
+  function fireLiveRelayPulse(now) {
+    lastHeartbeatMs = now;
+    if (isIdleView() || isReducedMotion()) return;
     const a2h = wireGeometry.agentToHub;
-    const activeKeys = state.accts.filter((a) => a.state === "active").map((a) => a.key);
+    const activeKeys =
+      wireGeometry.acctPorts.size > 0
+        ? Array.from(wireGeometry.acctPorts.keys())
+        : state.accts.filter((a) => a.state === "active").map((a) => a.key);
     if (!activeKeys.length && wireGeometry.hubToAccts.size > 0) {
       const firstKey = wireGeometry.hubToAccts.keys().next().value;
       if (firstKey) activeKeys.push(firstKey);
     }
 
+    liveOrbBeat += 1;
     if (liveOrbBeat % 2 === 1) {
-      // Forward call pulse: Agent -> Dual AI Swarm -> Active Model(s)
-      if (a2h) spawnOrb(a2h, { durationMs: 620, variant: "forward", reverse: false });
-      if (activeKeys.length) {
-        setTimeout(() => {
-          if (document.hidden || state.collapsed || state.view !== "route") return;
-          activeKeys.forEach((k) => {
-            const pts = wireGeometry.hubToAccts.get(k);
-            if (pts) spawnOrb(pts, { durationMs: 680, variant: "forward", reverse: false });
-          });
-        }, 250);
+      // Forward request relay: solid blue comet orb Agent -> Hub -> Active Model(s)
+      if (a2h) {
+        spawnOrb(a2h, {
+          durationMs: 540,
+          variant: "forward",
+          reverse: false,
+          onArrive: () => {
+            spawnHubShock("forward");
+            activeKeys.forEach((k) => {
+              const pts = wireGeometry.hubToAccts.get(k);
+              if (pts) spawnOrb(pts, { durationMs: 650, variant: "forward", reverse: false });
+            });
+          },
+        });
+      } else {
+        activeKeys.forEach((k) => {
+          const pts = wireGeometry.hubToAccts.get(k);
+          if (pts) spawnOrb(pts, { durationMs: 650, variant: "forward", reverse: false });
+        });
       }
     } else {
-      // Subtle streaming response pulse: Active Model(s) -> Dual AI Swarm -> Agent
-      activeKeys.forEach((k) => {
-        const pts = wireGeometry.hubToAccts.get(k);
-        if (pts) spawnOrb(pts, { durationMs: 700, variant: "back", reverse: true });
-      });
-      if (a2h) {
-        setTimeout(() => {
-          if (document.hidden || state.collapsed || state.view !== "route") return;
-          spawnOrb(a2h, { durationMs: 640, variant: "back", reverse: true });
-        }, 280);
+      // Streaming response relay: Magpie-style hollow emerald ring Model -> Hub -> Agent
+      if (activeKeys.length) {
+        let relayedBack = false;
+        activeKeys.forEach((k) => {
+          const pts = wireGeometry.hubToAccts.get(k);
+          if (!pts) return;
+          const shouldRelay = !relayedBack;
+          relayedBack = true;
+          spawnOrb(pts, {
+            durationMs: 760,
+            variant: "back",
+            reverse: true,
+            onArrive: shouldRelay
+              ? () => {
+                  spawnHubShock("back");
+                  if (wireGeometry.agentToHub) {
+                    spawnOrb(wireGeometry.agentToHub, { durationMs: 600, variant: "back", reverse: true });
+                  }
+                }
+              : null,
+          });
+        });
+      } else if (a2h) {
+        spawnOrb(a2h, { durationMs: 600, variant: "back", reverse: true });
       }
     }
-  }, 1250);
+  }
+
+  function ensureAnimLoop() {
+    if (animRaf) return;
+    if (document.hidden || state.collapsed || state.view !== "route") return;
+    animRaf = requestAnimationFrame(animStep);
+  }
+
+  function animStep(now) {
+    if (document.hidden || state.collapsed || state.view !== "route") {
+      activeOrbs.splice(0).forEach((o) => o.g.remove());
+      activeShocks.splice(0).forEach((s) => s.el.remove());
+      animRaf = null;
+      return;
+    }
+
+    const runningNow = isAnyRouteRunning() && !isIdleView();
+    const reduced = isReducedMotion();
+
+    // 15fps throttled phase updates (Magpie pattern: zero 60fps stroke-dashoffset CPU burn)
+    if (runningNow && !reduced && now - lastSlowTickMs >= 66) {
+      lastSlowTickMs = now;
+      // 8px dash cycle (3 5) at 24px/s => 333.33ms per cycle
+      const dashOffset = -(((now % 333.33) / 333.33) * 8);
+      svgFlows.style.setProperty("--rt-dash", `${dashOffset.toFixed(2)}px`);
+      if (heldGroup && heldDotsMap.size > 0) {
+        // 1200ms cosine breathing opacity (0.45 <-> 1.0)
+        const breath = 0.45 + 0.55 * (0.5 + 0.5 * Math.cos((now / 1200) * Math.PI * 2));
+        heldGroup.setAttribute("opacity", breath.toFixed(2));
+      }
+    }
+
+    // Continuous living relay beat every 920ms while active (fires immediately on first active frame)
+    if (runningNow && !reduced && (lastHeartbeatMs === 0 || now - lastHeartbeatMs >= 920)) {
+      fireLiveRelayPulse(now);
+    } else if (!runningNow) {
+      lastHeartbeatMs = 0;
+    }
+
+    // 60fps smooth comet orbs
+    for (let i = activeOrbs.length - 1; i >= 0; i--) {
+      const o = activeOrbs[i];
+      const rawT = Math.min(1, (now - o.start) / o.durationMs);
+      // Magpie cosine ease-in-out glide
+      const eased = (1 - Math.cos(Math.PI * rawT)) / 2;
+      const pos = evalCubic(o.pts[0], o.pts[1], o.pts[2], o.pts[3], eased);
+      const tTail = Math.max(0, eased - 0.34);
+      const edgeFade = Math.min(1, rawT / 0.08, (1 - rawT) / 0.08);
+      o.head.setAttribute("transform", `translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})`);
+      o.tail.setAttribute("d", buildCometTailD(o.pts, tTail, eased));
+      o.g.setAttribute("opacity", Math.max(0, edgeFade).toFixed(2));
+      if (rawT >= 1) {
+        const cb = o.onArrive;
+        o.g.remove();
+        activeOrbs.splice(i, 1);
+        if (cb) cb();
+      }
+    }
+
+    // 60fps Hub shockwave rings
+    for (let i = activeShocks.length - 1; i >= 0; i--) {
+      const s = activeShocks[i];
+      const rawT = Math.min(1, (now - s.start) / s.durationMs);
+      const eased = 1 - Math.pow(1 - rawT, 3);
+      const radius = 22 + 38 * eased;
+      const alpha = (1 - rawT) * 0.62;
+      const sw = 2.1 - 1.5 * rawT;
+      s.el.setAttribute("r", radius.toFixed(1));
+      s.el.setAttribute("opacity", Math.max(0, alpha).toFixed(2));
+      s.el.setAttribute("stroke-width", Math.max(0.4, sw).toFixed(2));
+      if (rawT >= 1) {
+        s.el.remove();
+        activeShocks.splice(i, 1);
+      }
+    }
+
+    if ((runningNow && !reduced) || activeOrbs.length > 0 || activeShocks.length > 0) {
+      animRaf = requestAnimationFrame(animStep);
+    } else {
+      animRaf = null;
+    }
+  }
 
   function pulseNode(nodeEl) {
     if (!nodeEl) return;
@@ -3201,9 +3418,13 @@ export function mountDualAIGlassUI(bridge) {
           : t("hubDone");
     }
 
-    // Right Column: ALWAYS focuses on the models invoked by the currently selected dialog!
-    acctsList.textContent = "";
-    if (!idle) {
+    // Right Column: Incremental DOM reuse by stable account key so active CSS animations NEVER reset!
+    if (idle) {
+      if (acctNodeMap.size > 0 || acctsList.childElementCount > 0) {
+        acctNodeMap.clear();
+        acctsList.textContent = "";
+      }
+    } else {
       const arFallback = activeRunMeta;
       const list = state.accts.length
         ? state.accts
@@ -3243,16 +3464,15 @@ export function mountDualAIGlassUI(bridge) {
             ];
       const stateOrder = { active: 0, error: 1, done: 2, standby: 3 };
       const sortedList = [...list].sort((a, b) => (stateOrder[a.state] ?? 9) - (stateOrder[b.state] ?? 9));
-      sortedList.forEach((a) => {
+      const seenKeys = new Set();
+
+      sortedList.forEach((a, idx) => {
+        const key = String(a.key || `acct-${idx}`);
+        seenKeys.add(key);
         const expandableStep = [...state.steps]
           .reverse()
           .find((s) => s.acctKey === a.key && (s.response || (s.files && s.files.length)));
         const hasExpandable = Boolean(expandableStep);
-        const cls =
-          "rt-acct " +
-          (a.state === "active" ? "now" : a.state === "done" ? "done" : a.state === "error" ? "err" : "standby") +
-          (a.hit ? " hit" : "") +
-          (hasExpandable ? " clickable" : "");
         const statusText =
           a.state === "active"
             ? L("推理中…", "Thinking…")
@@ -3267,52 +3487,100 @@ export function mountDualAIGlassUI(bridge) {
             : localizeI18nObj(a.reasonI18n, a.reason || a.summary, { stripModel: a.displayName });
         const errBadge = a.errorTag || (a.state === "error" ? L("改道", "Reroute") : "");
         const subLineText = [a.model && a.model !== a.displayName ? a.model : "", acctSubText].filter(Boolean).join(" · ");
-        const toggleExpandStep = () => {
-          if (!expandableStep) return;
-          if (state.openSteps.has(expandableStep.id)) state.openSteps.delete(expandableStep.id);
-          else state.openSteps.add(expandableStep.id);
-          renderSteps();
-        };
-        const li = el(
-          "li",
-          {
-            class: cls,
-            dataset: { key: a.key, state: a.state },
-            ...(hasExpandable
-              ? {
-                  role: "button",
-                  tabindex: "0",
-                  onClick: toggleExpandStep,
-                  onKeydown: (e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      toggleExpandStep();
-                    }
-                  },
-                }
-              : {}),
-          },
-          [
-            el("div", { class: "rt-acct-top" }, [
-              el("span", { class: "acct-dot" }),
-              el("span", { class: "acct-name", text: a.displayName, title: a.displayName }),
-              a.isSubagent
-                ? el("span", {
-                    class: "acct-sub-badge",
-                    text: L("子代理", "Sub"),
-                    title: a.subagentRole ? L(`子代理 · ${a.subagentRole}`, `Subagent · ${a.subagentRole}`) : L("当前对话子代理", "Active subagent"),
-                  })
-                : null,
-              a.effort ? el("span", { class: "acct-mdl", text: formatEffortLabel(a.effort), title: String(a.effort).toUpperCase() }) : null,
-              errBadge && a.state === "error" ? el("span", { class: "acct-tag", text: errBadge }) : null,
-              el("span", { class: "acct-status tabular", text: statusText }),
-            ]),
-            subLineText ? el("div", { class: "acct-why", text: subLineText, title: subLineText }) : null,
-          ]
-        );
-        a.hit = false;
-        acctsList.appendChild(li);
+
+        let rec = acctNodeMap.get(key);
+        if (!rec) {
+          const dotEl = el("span", { class: "acct-dot" });
+          const nameEl = el("span", { class: "acct-name" });
+          const subBadgeEl = el("span", { class: "acct-sub-badge hidden", text: L("子代理", "Sub") });
+          const mdlEl = el("span", { class: "acct-mdl hidden" });
+          const tagEl = el("span", { class: "acct-tag hidden" });
+          const statusEl = el("span", { class: "acct-status tabular" });
+          const whyEl = el("div", { class: "acct-why hidden" });
+          const topEl = el("div", { class: "rt-acct-top" }, [dotEl, nameEl, subBadgeEl, mdlEl, tagEl, statusEl]);
+          const li = el("li", { class: "rt-acct", dataset: { key, state: a.state } }, [topEl, whyEl]);
+          li.addEventListener("click", () => {
+            if (li._onExpand) li._onExpand();
+          });
+          li.addEventListener("keydown", (e) => {
+            if ((e.key === "Enter" || e.key === " ") && li._onExpand) {
+              e.preventDefault();
+              li._onExpand();
+            }
+          });
+          rec = { li, nameEl, subBadgeEl, mdlEl, tagEl, statusEl, whyEl };
+          acctNodeMap.set(key, rec);
+        }
+
+        const { li, nameEl, subBadgeEl, mdlEl, tagEl, statusEl, whyEl } = rec;
+        li._onExpand = hasExpandable
+          ? () => {
+              if (state.openSteps.has(expandableStep.id)) state.openSteps.delete(expandableStep.id);
+              else state.openSteps.add(expandableStep.id);
+              renderSteps();
+            }
+          : null;
+
+        if (li.dataset.state !== a.state) li.dataset.state = a.state;
+        li.classList.toggle("now", a.state === "active");
+        li.classList.toggle("done", a.state === "done");
+        li.classList.toggle("err", a.state === "error");
+        li.classList.toggle("standby", a.state !== "active" && a.state !== "done" && a.state !== "error");
+        li.classList.toggle("clickable", hasExpandable);
+        if (hasExpandable) {
+          if (li.getAttribute("role") !== "button") li.setAttribute("role", "button");
+          if (li.getAttribute("tabindex") !== "0") li.setAttribute("tabindex", "0");
+        } else {
+          li.removeAttribute("role");
+          li.removeAttribute("tabindex");
+        }
+        if (a.hit) {
+          li.classList.remove("hit");
+          void li.offsetWidth;
+          li.classList.add("hit");
+          li.addEventListener("animationend", () => li.classList.remove("hit"), { once: true });
+          a.hit = false;
+        }
+
+        if (nameEl.textContent !== a.displayName) {
+          nameEl.textContent = a.displayName;
+          nameEl.title = a.displayName;
+        }
+        subBadgeEl.classList.toggle("hidden", !a.isSubagent);
+        if (a.isSubagent) {
+          const subTitle = a.subagentRole
+            ? L(`子代理 · ${a.subagentRole}`, `Subagent · ${a.subagentRole}`)
+            : L("当前对话子代理", "Active subagent");
+          if (subBadgeEl.title !== subTitle) subBadgeEl.title = subTitle;
+        }
+        const effortLbl = a.effort ? formatEffortLabel(a.effort) : "";
+        mdlEl.classList.toggle("hidden", !effortLbl);
+        if (effortLbl && mdlEl.textContent !== effortLbl) {
+          mdlEl.textContent = effortLbl;
+          mdlEl.title = String(a.effort).toUpperCase();
+        }
+        const showTag = Boolean(errBadge && a.state === "error");
+        tagEl.classList.toggle("hidden", !showTag);
+        if (showTag && tagEl.textContent !== errBadge) tagEl.textContent = errBadge;
+        if (statusEl.textContent !== statusText) statusEl.textContent = statusText;
+        whyEl.classList.toggle("hidden", !subLineText);
+        if (subLineText && whyEl.textContent !== subLineText) {
+          whyEl.textContent = subLineText;
+          whyEl.title = subLineText;
+        }
+
+        // Only mutate DOM order when actually needed so CSS animations stay 100% continuous
+        if (acctsList.children[idx] !== li) {
+          acctsList.insertBefore(li, acctsList.children[idx] || null);
+        }
       });
+
+      for (const [key, rec] of acctNodeMap.entries()) {
+        if (!seenKeys.has(key)) {
+          rec.li.remove();
+          acctNodeMap.delete(key);
+        }
+      }
     }
 
     // Idle Slot vs Decision Timeline
@@ -8775,7 +9043,12 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) requestAnimationFrame(() => redrawWires());
+    if (!document.hidden) {
+      requestAnimationFrame(() => {
+        redrawWires();
+        if (isAnyRouteRunning()) ensureAnimLoop();
+      });
+    }
   });
 
   document.addEventListener("keydown", (e) => {

@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.5.6 — P0 Gateway Resilience Hardening & Magpie-Inspired Zero-Reset Live Routing Animations
+
+### Highlights
+- **P0 Local Proxy Gateway Resilience (`src/dual_ai/gateway_resilience.py`, `src/dual_ai/gateway.py`, `src/dual_ai/config.py`)**:
+  - **First-Byte Commit Gate & Independent TTFB Timeout (`ttfb_timeout_sec`, default 25s)**: Separates connect/header/first-byte timeout from full stream transfer timeout (`180s`). Buffers pre-commit SSE bytes before sending HTTP 200 to the client so fake-200 empty streams (`0` bytes) and immediate pre-commit SSE error frames (`overloaded_error`, `rate_limit_error`, etc.) transparently fail over to the next candidate; once committed, expands socket timeout and never replays mid-stream.
+  - **Per-Candidate Tiered Cooldown Book (`CandidateCooldownBook`)**: Cools down failed relays in memory (401/403 provider-wide `180s`, 429 honoring `Retry-After` seconds/HTTP-date or `15s` exponential backoff up to `300s`, quota 400/402 `60s` backoff, transient 5xx/network `10s` backoff), clears instantly on recovery, and includes an anti-deadlock probe picking the least-recently-failed candidate if all candidates are cooling.
+  - **Semantic HTTP 400 Failover & `max_completion_tokens` Downgrade**: Decodes both raw UTF-8 and JSON-escaped `\uXXXX` relay error bodies to fail over on quota/balance/concurrency/model-unavailable 400s while blocking retries on client faults (`context_length_exceeded`, JSON schema, safety, `previous_response_not_found`); automatically downgrades `max_completion_tokens` → `max_tokens` on 400 incompatibility for a single pre-commit retry.
+  - **Cross-Chunk Sliding-Window Stream Secret Redactor (`StreamSecretRedactor`)**: Uses suffix-prefix overlap buffering on native SSE and JSON responses so active upstream API keys split across arbitrary TCP chunk boundaries are redacted to `[REDACTED]` with zero false positives.
+  - **Anthropic `POST /v1/messages/count_tokens` & Channel-Isolated Prompt Cache Affinity**: Added `/v1/messages/count_tokens` (native Anthropic upstream passthrough with automatic ASCII/CJK + tools/media local heuristic fallback) and deterministic per-provider `SHA-256` Prompt Cache key isolation (`dai_pc_<hash>`).
+- **Magpie-Inspired Zero-Reset Live Routing Animations (`apps/mcp-app/src/ui_core.js`, `apps/mcp-app/src/glass.css`)**:
+  - Replaced destructive `textContent = ""` refreshes with stable-key incremental DOM reuse (`acctNodeMap`, `wireBaseMap`, `wireFlowMap`) so active animations never reset on high-frequency tool/snapshot updates.
+  - Widened active routing links to `48px` and unified all motion into a single on-demand `requestAnimationFrame` engine (zero idle CPU): 15fps `--rt-dash` (`3 5`, `24px/s`), solid blue comet orbs with live Bézier tails + hollow emerald streaming return rings, `1200ms` cosine breathing docked port orbs, expanding Hub shockwave rings + logo micro-spring, and crisp visible liquid card sweep (`1.85s`).
+- **Tests**:
+  - Added `tests/test_gateway_resilience.py` (5 unit + real loopback E2E tests covering empty-200 failover, SSE error failover, escaped Chinese 400 quota failover, non-retryable 400 guard, `max_completion_tokens` downgrade, cross-chunk key redaction, cache key isolation, and `/v1/messages/count_tokens`); full suite **110/110 pytest**, **5/5 Rust**.
+
 ## v1.5.5 — Seamless Desktop Self-Upgrade, Transparent Dynamic Island Capsule & Live Call Animations
 
 ### Highlights

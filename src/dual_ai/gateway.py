@@ -71,6 +71,18 @@ from dual_ai.security import (
     validate_endpoint,
     verify_provider_binding,
 )
+from dual_ai.gateway_resilience import (
+    CandidateCooldownBook,
+    StreamSecretRedactor,
+    classify_http_400_retryable,
+    derive_channel_prompt_cache_key,
+    detect_retryable_sse_error,
+    estimate_anthropic_input_tokens,
+    extract_client_cache_affinity,
+    has_meaningful_sse_payload,
+    is_official_openai_base_url,
+    maybe_downgrade_max_completion_tokens,
+)
 from dual_ai.sse_tap import BoundedSSETap, extract_usage_from_json, is_param_rejection_400
 from dual_ai.types import InvokeResult, ProviderConfig, TokenUsage
 from dual_ai.usage_store import record_usage
@@ -1278,6 +1290,27 @@ def _inject_effort_into_payload(
     return False
 
 
+def _collect_upstream_secrets(headers: dict[str, str]) -> list[str]:
+    """Extract active upstream credential tokens from outbound headers for stream redaction."""
+    secrets_out: list[str] = []
+    for hk, hv in (headers or {}).items():
+        lk = str(hk or "").strip().lower()
+        val = str(hv or "").strip()
+        if not val:
+            continue
+        if lk == "authorization":
+            if val.lower().startswith("bearer "):
+                tok = val[7:].strip()
+                if len(tok) >= 8:
+                    secrets_out.append(tok)
+            elif len(val) >= 8:
+                secrets_out.append(val)
+        elif lk in ("x-api-key", "x-goog-api-key", "api-key") or "token" in lk or "secret" in lk or "key" in lk:
+            if len(val) >= 8:
+                secrets_out.append(val)
+    return secrets_out
+
+
 def _build_upstream_request(
     *,
     candidate: GatewayCandidate,
@@ -1364,6 +1397,16 @@ def _build_upstream_request(
             ):
                 auto_injected.add("thinking")
                 applied_effort = candidate.effort
+
+        # Channel-isolated Prompt Cache affinity key (never leak raw client session IDs across relays)
+        raw_cache_key, cache_from_body = extract_client_cache_affinity(in_body, inbound_headers)
+        if raw_cache_key and is_native:
+            derived_cache_key = derive_channel_prompt_cache_key(p.id, raw_cache_key)
+            if cache_from_body:
+                payload["prompt_cache_key"] = derived_cache_key
+            elif is_official_openai_base_url(p.base_url):
+                payload["prompt_cache_key"] = derived_cache_key
+                auto_injected.add("prompt_cache_key")
 
         # Inject stream_options.include_usage on native OpenAI chat streaming for accurate token accounting
         if (
@@ -1507,6 +1550,7 @@ class DualAIGatewayServer:
         self._stop_event = threading.Event()
         self._request_count = 0
         self._lock = threading.Lock()
+        self.cooldown_book = CandidateCooldownBook()
         self._codex_watcher: Any = None
         self._agy_watcher: Any = None
 
@@ -1631,7 +1675,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Goog-Api-Key, Anthropic-Version, Anthropic-Beta")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Goog-Api-Key, Anthropic-Version, Anthropic-Beta, X-Session-Id, Session-Id, X-Prompt-Cache-Key")
 
         def _send_json(self, status: int, payload: Any) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1816,6 +1860,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         "uptime_sec": round(time.time() - gw.started_at, 1),
                         "requests_served": gw._request_count,
                         "providers_enabled": enabled_count,
+                        "cooling_candidates": len(gw.cooldown_book.snapshot_active()),
                         "protocols": ["openai", "gemini", "anthropic"],
                         "endpoints": {
                             "openai": f"http://{gw.host}:{gw.port}/v1",
@@ -1919,6 +1964,9 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
             elif path in ("/v1/messages", "/messages"):
                 protocol = "anthropic"
                 endpoint = "messages"
+            elif path in ("/v1/messages/count_tokens", "/messages/count_tokens"):
+                protocol = "anthropic"
+                endpoint = "count_tokens"
             elif gem_m:
                 protocol = "gemini"
                 requested_model = unquote(gem_m.group(1))
@@ -1943,6 +1991,37 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
             if protocol != "gemini":
                 requested_model = str(body.get("model") or "").strip()
                 stream = bool(body.get("stream", False))
+
+            if endpoint == "count_tokens":
+                vk_allowed_ct: list[str] = []
+                if principal["kind"] == "virtual_key":
+                    vk_ct = principal["key"]
+                    vk_allowed_ct = list(vk_ct.get("allowed_models") or [])
+                    prov_ids_ct = {
+                        p.id.lower()
+                        for p in (cfg.get("providers") or [])
+                        if isinstance(p, ProviderConfig) and p.enabled
+                    }
+                    gw_cfg_ct = cfg.get("gateway") or default_gateway_config()
+                    eff_req_ct = requested_model or str(gw_cfg_ct.get("default_model") or "").strip()
+                    if vk_allowed_ct and not _is_model_allowed_by_acl(vk_allowed_ct, eff_req_ct, prov_ids_ct):
+                        self._send_json(
+                            403,
+                            _format_error_envelope(
+                                "anthropic",
+                                403,
+                                f"虚拟密钥 {vk_ct['prefix']} 未获授权访问模型：{eff_req_ct or '(empty)'}",
+                            ),
+                        )
+                        return
+                self._handle_anthropic_count_tokens(
+                    cfg=cfg,
+                    requested_model=requested_model,
+                    body=body,
+                    profile_id=str(principal.get("profile_id") or ""),
+                    allowed_models=vk_allowed_ct,
+                )
+                return
 
             reservation_id = ""
             est_req_tok = 0
@@ -1989,8 +2068,10 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 reservation_id = str(qres.get("reservation_id") or "")
 
             inbound_hdrs: dict[str, str] = {}
-            if self.headers.get("anthropic-beta"):
-                inbound_hdrs["anthropic-beta"] = str(self.headers.get("anthropic-beta") or "").strip()
+            for hdr_name in ("anthropic-beta", "x-session-id", "session-id", "x-prompt-cache-key"):
+                hv = str(self.headers.get(hdr_name) or "").strip()
+                if hv:
+                    inbound_hdrs[hdr_name] = hv
 
             usage_tracker: dict[str, Any] = {"tokens": 0, "started": False, "out_bytes": 0}
             try:
@@ -2037,6 +2118,94 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 return "curl"
             return {"openai": "OpenAI 客户端", "gemini": "Gemini 客户端", "anthropic": "Anthropic 客户端"}.get(protocol, "外部客户端")
 
+        def _handle_anthropic_count_tokens(
+            self,
+            *,
+            cfg: dict[str, Any],
+            requested_model: str,
+            body: dict[str, Any],
+            profile_id: str = "",
+            allowed_models: list[str] | None = None,
+        ) -> None:
+            """Serve Anthropic POST /v1/messages/count_tokens via native passthrough or local heuristic."""
+            gw_cfg = cfg.get("gateway") or default_gateway_config()
+            timeout_sec = max(5, min(15, int(gw_cfg.get("ttfb_timeout_sec") or 15)))
+            reg = load_registry()
+            cands = rank_gateway_candidates(
+                protocol="anthropic",
+                requested_model=requested_model,
+                cfg=cfg,
+                body=body,
+                registry=reg,
+                profile_id=profile_id or None,
+            )
+            acl_list = list(allowed_models or [])
+            if acl_list:
+                prov_ids = {c.provider.id.lower() for c in cands}
+                cands = [
+                    c
+                    for c in cands
+                    if _is_model_allowed_by_acl(
+                        acl_list,
+                        f"{c.provider.id}/{c.model}",
+                        prov_ids,
+                        candidate_provider_id=c.provider.id,
+                    )
+                ]
+            ready_cands, _ = gw.cooldown_book.select_candidates(cands)
+            for cand in ready_cands:
+                if cand.is_cli or cand.provider.kind != "anthropic_compat":
+                    continue
+                conn: http.client.HTTPConnection | None = None
+                resp: http.client.HTTPResponse | None = None
+                try:
+                    p = cand.provider
+                    parsed_ep = validate_endpoint(p.base_url, allow_path=True)
+                    is_local = (parsed_ep.hostname or "").lower() in LOCAL_HOSTS
+                    verify_provider_binding(
+                        get_bindings_dir() / f"{p.id}.sha256",
+                        p.id,
+                        provider_binding_settings(p),
+                        require_binding=not is_local,
+                    )
+                    api_key = _resolve_provider_api_key(p)
+                    hdrs: dict[str, str] = dict(p.extra_headers or {})
+                    if api_key:
+                        hdrs["x-api-key"] = api_key
+                    hdrs.setdefault("anthropic-version", "2023-06-01")
+                    if self.headers.get("anthropic-beta"):
+                        hdrs["anthropic-beta"] = str(self.headers.get("anthropic-beta") or "").strip()
+                    up_body = dict(body)
+                    up_body["model"] = cand.model
+                    conn, resp = _open_upstream_http(
+                        p.base_url,
+                        "/v1/messages/count_tokens",
+                        headers=hdrs,
+                        body_bytes=json.dumps(up_body, ensure_ascii=False).encode("utf-8"),
+                        timeout_sec=timeout_sec,
+                    )
+                    if 200 <= int(resp.status) < 300:
+                        raw = resp.read(65536)
+                        data = json.loads(raw.decode("utf-8", errors="replace"))
+                        if isinstance(data, dict) and isinstance(data.get("input_tokens"), int):
+                            self._send_json(200, data)
+                            return
+                except Exception:
+                    pass
+                finally:
+                    if resp is not None:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                break
+            self._send_json(200, {"input_tokens": estimate_anthropic_input_tokens(body)})
+
         def _handle_proxy_request(
             self,
             *,
@@ -2060,7 +2229,8 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
             gw_cfg = cfg.get("gateway") or default_gateway_config()
             rt_cfg = cfg.get("routing") or default_routing_config()
             auto_reroute = bool(gw_cfg.get("auto_reroute", True))
-            timeout_sec = int(gw_cfg.get("timeout_sec") or 180)
+            timeout_sec = max(5, int(gw_cfg.get("timeout_sec") or 180))
+            ttfb_timeout_sec = max(5, min(timeout_sec, int(gw_cfg.get("ttfb_timeout_sec") or 25)))
             hud_cfg = cfg.get("hud") or {}
             reg = load_registry()
 
@@ -2095,6 +2265,9 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         ),
                     )
                     return
+            cooling_skipped: list[tuple[Any, str, float]] = []
+            if candidates:
+                candidates, cooling_skipped = gw.cooldown_book.select_candidates(candidates)
             est_in_tokens = max(0, len(json.dumps(body, ensure_ascii=False)) // 6)
             run_id = f"gw_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
             client_label = self._detect_client_label(protocol)
@@ -2159,6 +2332,8 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
             fallback_cnt = max(0, len(candidates) - 1) if auto_reroute else 0
             if fallback_cnt > 0:
                 route_summary += f"，备选 {fallback_cnt} 个渠道"
+            if cooling_skipped:
+                route_summary += f"（已跳过 {len(cooling_skipped)} 个冷却中渠道）"
             bus.emit(
                 "phase.route",
                 phase="route",
@@ -2287,6 +2462,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             resp_obj = _format_text_as_protocol_json(protocol, model=used_model, text=reply_text, response_endpoint=endpoint, usage=cli_usage)
                             response_started = True
                             self._send_json(200, resp_obj)
+                        gw.cooldown_book.record_success(cand.provider.id, cand.model)
                         ev_done_payload: dict[str, Any] = {
                             "duration_ms": dur_ms,
                             "response": reply_text[:1200],
@@ -2331,6 +2507,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         err_msg = redact_secrets(str(disc_exc))
                         last_status = 502
                         last_error = err_msg
+                        gw.cooldown_book.record_failure(cand.provider.id, cand.model, status=502, category="cli_error")
                         bus.emit(
                             "worker.failed",
                             phase="review",
@@ -2345,6 +2522,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         err_msg = redact_secrets(str(exc))
                         last_status = 502
                         last_error = err_msg
+                        gw.cooldown_book.record_failure(cand.provider.id, cand.model, status=502, category="cli_error")
                         bus.emit(
                             "worker.failed",
                             phase="review",
@@ -2375,18 +2553,20 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         registry=reg,
                     )
                     body_bytes = json.dumps(up_payload, ensure_ascii=False).encode("utf-8")
+                    # Use independent TTFB timeout for TCP connect + headers + first meaningful byte
                     conn, up_resp = _open_upstream_http(
                         cand.provider.base_url,
                         rel_path,
                         headers=up_headers,
                         body_bytes=body_bytes,
-                        timeout_sec=timeout_sec,
+                        timeout_sec=ttfb_timeout_sec,
                     )
                     status = int(up_resp.status)
                     prefetched_err_body: str | None = None
+                    upstream_redactor = StreamSecretRedactor(_collect_upstream_secrets(up_headers))
 
-                    # Pre-header-commit single retry if upstream 400 explicitly rejects an auto-injected field
-                    if status == 400 and auto_injected:
+                    # Pre-header-commit single retry if upstream 400 rejects an auto-injected or newer field
+                    if status == 400 and (auto_injected or "max_completion_tokens" in up_payload):
                         raw_err_400 = up_resp.read(4096).decode("utf-8", errors="replace")
                         prefetched_err_body = raw_err_400
                         try:
@@ -2400,6 +2580,12 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             up_payload.pop("stream_options", None)
                             auto_injected.discard("stream_options")
                             record_negative_capability(cand.provider.id, cand.model, "stream_options", base_url=cand.provider.base_url)
+                            stripped_any = True
+                        if "prompt_cache_key" in auto_injected and is_param_rejection_400(
+                            400, err_json_400, raw_err_400, ("prompt_cache_key",)
+                        ):
+                            up_payload.pop("prompt_cache_key", None)
+                            auto_injected.discard("prompt_cache_key")
                             stripped_any = True
                         if "thinking" in auto_injected and is_param_rejection_400(
                             400,
@@ -2418,6 +2604,8 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             applied_effort = ""
                             record_negative_capability(cand.provider.id, cand.model, "thinking", base_url=cand.provider.base_url)
                             stripped_any = True
+                        if maybe_downgrade_max_completion_tokens(up_payload, raw_err_400):
+                            stripped_any = True
                         if stripped_any:
                             prefetched_err_body = None
                             try:
@@ -2431,7 +2619,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 rel_path,
                                 headers=up_headers,
                                 body_bytes=body_bytes,
-                                timeout_sec=timeout_sec,
+                                timeout_sec=ttfb_timeout_sec,
                             )
                             status = int(up_resp.status)
 
@@ -2446,6 +2634,66 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 else ("gemini" if cand.provider.kind == "gemini_api" else "openai")
                             )
                             sse_tap = None if is_compressed else BoundedSSETap(tap_proto)
+                            read_chunk = getattr(up_resp, "read1", up_resp.read)
+
+                            # First-Byte Commit Gate: inspect initial bytes under TTFB timeout BEFORE committing HTTP 200!
+                            pre_chunks: list[bytes] = []
+                            pre_raw = bytearray()
+                            pre_eof = False
+                            pre_sse_err: str | None = None
+                            while True:
+                                chunk = read_chunk(4096)
+                                if not chunk:
+                                    pre_eof = True
+                                    break
+                                pre_chunks.append(chunk)
+                                pre_raw.extend(chunk)
+                                if is_compressed:
+                                    break
+                                pre_sse_err = detect_retryable_sse_error(bytes(pre_raw))
+                                if pre_sse_err is not None:
+                                    break
+                                if has_meaningful_sse_payload(bytes(pre_raw)) or len(pre_raw) >= 65536:
+                                    break
+
+                            if not pre_raw:
+                                dur_ms = int((time.monotonic() - t0) * 1000)
+                                last_status = 502
+                                last_error = f"{cand.display_name} 返回空流（HTTP {status} · 0 字节）"
+                                gw.cooldown_book.record_failure(cand.provider.id, cand.model, status=502, category="empty_stream")
+                                bus.emit(
+                                    "worker.failed",
+                                    phase="review",
+                                    node=cand.node_id,
+                                    model=cand.model,
+                                    summary=f"{cand.display_name} 返回空流，自动改道",
+                                    payload={"duration_ms": dur_ms, "error_tag": "EMPTY_STREAM", "status_code": status},
+                                )
+                                continue
+
+                            if pre_sse_err is not None:
+                                dur_ms = int((time.monotonic() - t0) * 1000)
+                                safe_sse_err = redact_secrets(pre_sse_err)[:160]
+                                last_status = 502
+                                last_error = f"{cand.display_name} 流首帧错误: {safe_sse_err}"
+                                gw.cooldown_book.record_failure(cand.provider.id, cand.model, status=503, category="sse_error")
+                                bus.emit(
+                                    "worker.failed",
+                                    phase="review",
+                                    node=cand.node_id,
+                                    model=cand.model,
+                                    summary=f"{cand.display_name} 流首帧异常，自动改道：{safe_sse_err[:100]}",
+                                    payload={"duration_ms": dur_ms, "error_tag": "SSE_ERR", "status_code": status},
+                                )
+                                continue
+
+                            # First meaningful payload verified: expand socket timeout for full long-stream transfer
+                            if conn is not None and getattr(conn, "sock", None) is not None:
+                                try:
+                                    conn.sock.settimeout(timeout_sec)
+                                except OSError:
+                                    pass
+
                             response_started = True
                             self.send_response(status)
                             self._send_cors_headers()
@@ -2459,18 +2707,40 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             self.close_connection = True
                             self.end_headers()
                             total_bytes = 0
-                            read_chunk = getattr(up_resp, "read1", up_resp.read)
-                            while True:
-                                chunk = read_chunk(4096)
-                                if not chunk:
-                                    break
-                                total_bytes += len(chunk)
+
+                            def _emit_stream_chunk(raw_part: bytes) -> None:
+                                nonlocal total_bytes
+                                out_part = raw_part if is_compressed else upstream_redactor.feed(raw_part)
+                                if not out_part:
+                                    return
+                                total_bytes += len(out_part)
                                 if usage_tracker is not None:
-                                    usage_tracker["out_bytes"] = int(usage_tracker.get("out_bytes") or 0) + len(chunk)
+                                    usage_tracker["out_bytes"] = int(usage_tracker.get("out_bytes") or 0) + len(out_part)
                                 if sse_tap is not None:
-                                    sse_tap.feed(chunk)
-                                self.wfile.write(chunk)
+                                    sse_tap.feed(out_part)
+                                self.wfile.write(out_part)
                                 self.wfile.flush()
+
+                            for pre_ch in pre_chunks:
+                                _emit_stream_chunk(pre_ch)
+                            if not pre_eof:
+                                while True:
+                                    chunk = read_chunk(4096)
+                                    if not chunk:
+                                        break
+                                    _emit_stream_chunk(chunk)
+                            if not is_compressed:
+                                tail_part = upstream_redactor.flush()
+                                if tail_part:
+                                    total_bytes += len(tail_part)
+                                    if usage_tracker is not None:
+                                        usage_tracker["out_bytes"] = int(usage_tracker.get("out_bytes") or 0) + len(tail_part)
+                                    if sse_tap is not None:
+                                        sse_tap.feed(tail_part)
+                                    self.wfile.write(tail_part)
+                                    self.wfile.flush()
+
+                            gw.cooldown_book.record_success(cand.provider.id, cand.model)
                             dur_ms = int((time.monotonic() - t0) * 1000)
                             if sse_tap is not None:
                                 stream_usage = sse_tap.finalize(fallback_input_tokens=est_in_tokens)
@@ -2519,7 +2789,27 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             )
                             return
 
+                        # Expand socket timeout before reading full non-streaming body
+                        if conn is not None and getattr(conn, "sock", None) is not None:
+                            try:
+                                conn.sock.settimeout(timeout_sec)
+                            except OSError:
+                                pass
                         raw_up = up_resp.read(_MAX_REQUEST_BYTES)
+                        if not raw_up:
+                            dur_ms = int((time.monotonic() - t0) * 1000)
+                            last_status = 502
+                            last_error = f"{cand.display_name} 返回空响应体（HTTP {status} · 0 字节）"
+                            gw.cooldown_book.record_failure(cand.provider.id, cand.model, status=502, category="empty_body")
+                            bus.emit(
+                                "worker.failed",
+                                phase="review",
+                                node=cand.node_id,
+                                model=cand.model,
+                                summary=f"{cand.display_name} 返回空响应，自动改道",
+                                payload={"duration_ms": dur_ms, "error_tag": "EMPTY_BODY", "status_code": status},
+                            )
+                            continue
                         up_ce = str(up_resp.getheader("Content-Encoding") or "").strip().lower()
                         if up_ce == "gzip" and raw_up[:2] == b"\x1f\x8b":
                             try:
@@ -2534,6 +2824,8 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                     raw_up = zlib.decompress(raw_up, -zlib.MAX_WBITS)
                                 except Exception:
                                     pass
+                        if upstream_redactor.active:
+                            raw_up = upstream_redactor.feed(raw_up) + upstream_redactor.flush()
                         dur_ms = int((time.monotonic() - t0) * 1000)
                         up_proto = (
                             "anthropic"
@@ -2602,6 +2894,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                                 response_started = True
                                 self._send_json(200, translated)
 
+                        gw.cooldown_book.record_success(cand.provider.id, cand.model)
                         ev_http_payload: dict[str, Any] = {
                             "duration_ms": dur_ms,
                             "status_code": status,
@@ -2637,10 +2930,21 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         else up_resp.read(4096).decode("utf-8", errors="replace")
                     )
                     dur_ms = int((time.monotonic() - t0) * 1000)
-                    err_tag = f"HTTP {status}" + (" 限流" if status == 429 else "")
+                    retryable_400, cat_400 = classify_http_400_retryable(status, err_body)
+                    retry_after_hdr = up_resp.getheader("Retry-After")
+                    err_tag = f"HTTP {status}" + (" 限流" if status == 429 else (f" {cat_400}" if retryable_400 else ""))
                     safe_err = redact_secrets(err_body.strip())[:180] or err_tag
                     last_status = status
                     last_error = f"{cand.display_name} 返回 {err_tag}: {safe_err}"
+                    should_cooldown = (status in _RETRYABLE_STATUSES) or (status in (401, 403, 404)) or retryable_400
+                    if should_cooldown:
+                        gw.cooldown_book.record_failure(
+                            cand.provider.id,
+                            cand.model,
+                            status=status,
+                            category=cat_400,
+                            retry_after_header=retry_after_hdr,
+                        )
                     bus.emit(
                         "worker.failed",
                         phase="review",
@@ -2654,7 +2958,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             "i18n": {"key": "gw.http_fail", "provider": cand.display_name, "status": status},
                         },
                     )
-                    if status not in _RETRYABLE_STATUSES and not (status in (401, 403, 404) and idx + 1 < max_attempts):
+                    if status not in _RETRYABLE_STATUSES and not retryable_400 and not (status in (401, 403, 404) and idx + 1 < max_attempts):
                         break
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as io_exc:
                     if response_started:
@@ -2699,20 +3003,29 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         )
                         return
                     dur_ms = int((time.monotonic() - t0) * 1000)
-                    last_status = 502
+                    is_ttfb_to = isinstance(io_exc, (TimeoutError, socket.timeout))
+                    last_status = 504 if is_ttfb_to else 502
                     last_error = redact_secrets(str(io_exc))
+                    gw.cooldown_book.record_failure(
+                        cand.provider.id,
+                        cand.model,
+                        status=last_status,
+                        category="ttfb_timeout" if is_ttfb_to else "net_err",
+                    )
                     bus.emit(
                         "worker.failed",
                         phase="review",
                         node=cand.node_id,
                         model=cand.model,
-                        summary=f"{cand.display_name} 连接异常：{last_error[:140]}",
-                        payload={"duration_ms": dur_ms, "error_tag": "NET_ERR", "i18n": {"key": "gw.net_err", "provider": cand.display_name, "detail": last_error[:140]}},
+                        summary=f"{cand.display_name} {'首字节超时' if is_ttfb_to else '连接异常'}：{last_error[:140]}",
+                        payload={"duration_ms": dur_ms, "error_tag": "TTFB_TIMEOUT" if is_ttfb_to else "NET_ERR", "i18n": {"key": "gw.net_err", "provider": cand.display_name, "detail": last_error[:140]}},
                     )
                 except Exception as exc:
                     dur_ms = int((time.monotonic() - t0) * 1000)
                     last_status = 502
                     last_error = redact_secrets(str(exc))
+                    if not response_started:
+                        gw.cooldown_book.record_failure(cand.provider.id, cand.model, status=502, category="net_err")
                     bus.emit(
                         "worker.failed",
                         phase="review",

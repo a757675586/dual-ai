@@ -26,7 +26,7 @@
   --border-hi: rgba(15, 23, 42, 0.16);
   --border-glass: rgba(255, 255, 255, 0.88);
   --hub-border: rgba(15, 23, 42, 0.78);
-  --hub-halo: rgba(0, 122, 255, 0.10);
+  --hub-halo: rgba(0, 122, 255, 0.22);
   --rim-top: inset 0 1px 0 rgba(255, 255, 255, 0.96);
   --rim-bottom: inset 0 -1px 0 rgba(15, 23, 42, 0.04);
   --shadow-card: 0 22px 54px -16px rgba(15, 23, 42, 0.11), 0 4px 14px -4px rgba(15, 23, 42, 0.05), 0 0 0 0.5px rgba(15, 23, 42, 0.06);
@@ -100,7 +100,7 @@
   --border-hi: rgba(255, 255, 255, 0.20);
   --border-glass: rgba(255, 255, 255, 0.14);
   --hub-border: rgba(255, 255, 255, 0.72);
-  --hub-halo: rgba(10, 132, 255, 0.20);
+  --hub-halo: rgba(10, 132, 255, 0.30);
   --rim-top: inset 0 1px 0 rgba(255, 255, 255, 0.17);
   --rim-bottom: inset 0 -1px 0 rgba(0, 0, 0, 0.30);
   --shadow-card: 0 26px 64px -18px rgba(0, 0, 0, 0.62), 0 6px 18px -6px rgba(0, 0, 0, 0.36), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
@@ -825,8 +825,8 @@ body.is-desktop .win-ctrls {
 }
 
 .rt-stage.is-active {
-  grid-template-columns: minmax(112px, 148px) minmax(136px, 174px) minmax(0, 1fr);
-  column-gap: 34px;
+  grid-template-columns: minmax(110px, 142px) minmax(134px, 168px) minmax(0, 1fr);
+  column-gap: 48px;
   padding: 6px 0 4px;
 }
 
@@ -846,6 +846,7 @@ body.is-desktop .win-ctrls {
 .rt-flows {
   z-index: 1;
   will-change: transform;
+  --rt-dash: 0px;
 }
 
 .rt-sky {
@@ -862,8 +863,8 @@ body.is-desktop .win-ctrls {
 
 .wire-base.lit {
   stroke: var(--wire-lit);
-  stroke-width: 2.1;
-  filter: drop-shadow(0 0 4px rgba(0, 122, 255, 0.34));
+  stroke-width: 2.2;
+  filter: drop-shadow(0 0 5px rgba(0, 122, 255, 0.38));
 }
 
 .wire-base.done {
@@ -887,43 +888,99 @@ body.is-desktop .win-ctrls {
   stroke: var(--accent);
   stroke-width: 2.6;
   stroke-linecap: round;
-  stroke-dasharray: 5 9;
-  animation: flowDash 0.62s linear infinite;
-  opacity: 0.96;
-  filter: drop-shadow(0 0 3px rgba(0, 122, 255, 0.45));
+  stroke-dasharray: 3 5;
+  stroke-dashoffset: var(--rt-dash, 0px);
+  opacity: 0.98;
+  filter: drop-shadow(0 0 4px rgba(0, 122, 255, 0.55));
+}
+
+.pkt-tail {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 3.4;
+  stroke-linecap: round;
+  opacity: 0.56;
+  filter: drop-shadow(0 0 5px rgba(0, 122, 255, 0.65));
+}
+
+.pkt-tail.back {
+  stroke: var(--green);
+  stroke-width: 2.8;
+  opacity: 0.50;
+  filter: drop-shadow(0 0 4px rgba(40, 205, 65, 0.58));
+}
+
+.pkt-tail.err {
+  stroke: var(--red);
+  opacity: 0.54;
 }
 
 .pkt-halo {
   fill: var(--accent);
-  opacity: 0.26;
+  opacity: 0.34;
 }
 
 .pkt-halo.back {
   fill: var(--green);
-  opacity: 0.24;
+  opacity: 0.30;
 }
 
 .pkt-halo.err {
   fill: var(--red);
-  opacity: 0.26;
+  opacity: 0.32;
 }
 
 .pkt-core {
   fill: var(--accent);
   stroke: #ffffff;
-  stroke-width: 1.4;
+  stroke-width: 1.6;
+  filter: drop-shadow(0 0 4px rgba(0, 122, 255, 0.75));
 }
 
 .pkt-core.back {
   fill: var(--bg);
   stroke: var(--green);
-  stroke-width: 2.2;
+  stroke-width: 2.4;
+  filter: drop-shadow(0 0 4px rgba(40, 205, 65, 0.65));
 }
 
 .pkt-core.err {
   fill: var(--bg);
   stroke: var(--red);
-  stroke-width: 2.2;
+  stroke-width: 2.4;
+}
+
+.pkt-held-group {
+  pointer-events: none;
+  will-change: opacity;
+}
+
+.pkt-held-halo {
+  fill: var(--accent);
+  opacity: 0.28;
+}
+
+.pkt-held-core {
+  fill: var(--accent);
+  stroke: #ffffff;
+  stroke-width: 1.5;
+  filter: drop-shadow(0 0 4px rgba(0, 122, 255, 0.65));
+}
+
+.hub-shock {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  filter: drop-shadow(0 0 5px rgba(0, 122, 255, 0.5));
+}
+
+.hub-shock.back {
+  stroke: var(--green);
+  filter: drop-shadow(0 0 5px rgba(40, 205, 65, 0.45));
+}
+
+.hub-shock.err {
+  stroke: var(--red);
 }
 
 /* Topology Glass Nodes */
@@ -1005,7 +1062,21 @@ body.is-desktop .win-ctrls {
 .rt-hub.running {
   border-color: var(--accent);
   box-shadow: var(--shadow-hub), 0 0 0 5px var(--hub-halo), var(--rim-top);
-  animation: hubBreathe 2.4s ease-in-out infinite;
+}
+
+.rt-hub.running::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 20px;
+  border: 1.5px solid var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  animation: hubRingPulse 1.9s cubic-bezier(0.22, 0.61, 0.36, 1) infinite;
+}
+
+.rt-hub.tick .rt-hub-logo {
+  animation: hubLogoSpring 0.44s var(--ease-spring);
 }
 
 .rt-hub-logo {
@@ -1122,13 +1193,27 @@ body.is-desktop .win-ctrls {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  background: linear-gradient(108deg, transparent 25%, rgba(0, 122, 255, 0.08) 48%, rgba(255, 255, 255, 0.28) 52%, transparent 72%);
-  transform: translateX(-120%);
-  animation: cardSweep 3.2s cubic-bezier(0.35, 0.05, 0.25, 1) infinite;
+  background: linear-gradient(
+    108deg,
+    transparent 20%,
+    rgba(0, 122, 255, 0.14) 42%,
+    rgba(0, 122, 255, 0.22) 50%,
+    rgba(255, 255, 255, 0.62) 54%,
+    transparent 76%
+  );
+  transform: translateX(-125%);
+  animation: cardSweep 1.85s cubic-bezier(0.35, 0.05, 0.25, 1) infinite;
 }
 
 :root[data-theme="dark"] .rt-acct.now::before {
-  background: linear-gradient(108deg, transparent 25%, rgba(10, 132, 255, 0.14) 48%, rgba(255, 255, 255, 0.10) 52%, transparent 72%);
+  background: linear-gradient(
+    108deg,
+    transparent 20%,
+    rgba(10, 132, 255, 0.20) 42%,
+    rgba(10, 132, 255, 0.30) 50%,
+    rgba(255, 255, 255, 0.22) 54%,
+    transparent 76%
+  );
 }
 
 .rt-acct.done {
@@ -1175,8 +1260,8 @@ body.is-desktop .win-ctrls {
   inset: -1px;
   border-radius: 50%;
   background: var(--accent);
-  opacity: 0.5;
-  animation: dotRipple 1.4s var(--ease-spring) infinite;
+  opacity: 0.85;
+  animation: dotRipple 1.6s cubic-bezier(0.22, 0.61, 0.36, 1) infinite;
 }
 
 .rt-acct.done .acct-dot {
@@ -4469,34 +4554,49 @@ summary:focus-visible,
 @keyframes dotRipple {
   0% {
     transform: scale(1);
-    opacity: 0.55;
+    opacity: 0.85;
   }
-  100% {
-    transform: scale(2.5);
+  75%, 100% {
+    transform: scale(2.65);
     opacity: 0;
   }
 }
 
-@keyframes flowDash {
-  to {
-    stroke-dashoffset: -28;
+@keyframes hubRingPulse {
+  0% {
+    transform: scale(0.98);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.065, 1.095);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.065, 1.095);
+    opacity: 0;
   }
 }
 
-@keyframes hubBreathe {
-  0%, 100% {
-    box-shadow: var(--shadow-hub), 0 0 0 4px var(--hub-halo), var(--rim-top);
+@keyframes hubLogoSpring {
+  0% {
+    transform: scale(1) rotate(0deg);
   }
-  50% {
-    box-shadow: var(--shadow-hub), 0 0 0 8px var(--hub-halo), var(--rim-top);
+  32% {
+    transform: scale(0.90) rotate(-4deg);
+  }
+  68% {
+    transform: scale(1.10) rotate(2deg);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
   }
 }
 
 @keyframes cardSweep {
   0% {
-    transform: translateX(-120%);
+    transform: translateX(-125%);
   }
-  55%, 100% {
+  68%, 100% {
     transform: translateX(130%);
   }
 }

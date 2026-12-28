@@ -222,6 +222,7 @@ def default_gateway_config() -> dict[str, Any]:
         "auto_reroute": True,
         "default_model": "",
         "timeout_sec": 180,
+        "ttfb_timeout_sec": 25,
     }
 
 

@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "dual-ai-swarm"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "dirs 5.0.1",
  "serde",
