@@ -530,7 +530,7 @@ def _detect_installed_host_targets(*, home: Path | None = None) -> dict[str, Any
         "codex": h / ".codex" / "skills" / "dual-ai" / "SKILL.md",
         "claude": h / ".claude" / "skills" / "dual-ai" / "SKILL.md",
         "gemini": h / ".gemini" / "skills" / "dual-ai" / "SKILL.md",
-        "mcp": get_dual_ai_home() / "mcp.json",
+        "mcp": get_dual_ai_home() / "mcp-snippet.json",
     }
     present_targets: list[str] = []
     plugin_version = ""
@@ -721,7 +721,7 @@ def collect_component_inventory(
     repo_root = _detect_git_repo_root()
     install_mode = "git_editable" if repo_root is not None else "pip_package"
 
-    engine_restart_needed = parse_semver(disk_ver) != parse_semver(loaded_ver)
+    engine_restart_needed = _parse_semver_strict(disk_ver) != _parse_semver_strict(loaded_ver)
     if is_newer_version(ref_latest, disk_ver):
         engine_status = "outdated"
     elif engine_restart_needed:
@@ -736,7 +736,7 @@ def collect_component_inventory(
         plugin_status = "not_installed"
     elif not p_ver or parse_semver(p_ver) == (0, 0, 0):
         plugin_status = "unknown"
-    elif is_newer_version(disk_ver, p_ver):
+    elif _parse_semver_strict(disk_ver) != _parse_semver_strict(p_ver):
         plugin_status = "sync_required"
     elif is_newer_version(ref_latest, p_ver):
         plugin_status = "outdated"
@@ -750,7 +750,7 @@ def collect_component_inventory(
         gw_status = "stopped"
     elif not gw_ver or parse_semver(gw_ver) == (0, 0, 0):
         gw_status = "unknown"
-    elif is_newer_version(disk_ver, gw_ver):
+    elif _parse_semver_strict(disk_ver) != _parse_semver_strict(gw_ver):
         gw_status = "restart_required"
     elif is_newer_version(ref_latest, gw_ver):
         gw_status = "outdated"
@@ -1046,6 +1046,9 @@ def _fetch_checksums_map(
 
     pubkey = get_pinned_minisign_pubkey()
     require_sig = os.environ.get("DUAL_AI_REQUIRE_MINISIGN", "").strip() == "1"
+    allow_unsigned = os.environ.get("DUAL_AI_ALLOW_UNSIGNED_RELEASE", "").strip() == "1"
+    if require_sig and not pubkey:
+        raise SecurityError("已启用 DUAL_AI_REQUIRE_MINISIGN=1 强制验签，但尚未配置 Minisign 公钥。")
     if pubkey:
         if checksums_sig_asset and checksums_sig_asset.get("url"):
             sig_raw = _https_get_bytes(str(checksums_sig_asset["url"]), timeout_sec=20, max_bytes=16 * 1024)
@@ -1053,9 +1056,21 @@ def _fetch_checksums_map(
                 verify_minisign_bytes(raw, sig_raw.decode("utf-8", errors="replace"), pubkey)
             except MinisignError as exc:
                 raise SecurityError(f"SHA256SUMS.txt Minisign 签名校验失败：{exc}") from exc
-        elif require_sig:
-            raise SecurityError("已启用强制 Minisign 验签，但发布页缺少 SHA256SUMS.txt.minisig 签名文件。")
+        elif require_sig or not allow_unsigned:
+            raise SecurityError("已配置 Minisign 公钥，但发布页缺少 SHA256SUMS.txt.minisig 签名文件，已拒绝降级为无签名安装。")
     return parse_sha256sums(raw.decode("utf-8", errors="replace"))
+
+
+def _replace_with_windows_retry(src: Path, dst: Path) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows Defender file-scan locks."""
+    for attempt in range(8):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 7:
+                raise
+            time.sleep(0.08 * (attempt + 1))
 
 
 def _run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout_sec: int = 120) -> subprocess.CompletedProcess[str]:
@@ -1413,7 +1428,7 @@ def perform_engine_upgrade(*, check_result: dict[str, Any] | None = None, allow_
                     if actual_sha != sums[whl_name].lower():
                         part_path.unlink(missing_ok=True)
                         raise SecurityError(f"文件 {whl_name} SHA-256 校验失败，已中止安装以保障安全。")
-                    part_path.replace(whl_path)
+                    _replace_with_windows_retry(part_path, whl_path)
                     _, whl_ver = _inspect_wheel_metadata(whl_path)
                     if not allow_downgrade and is_older_version(whl_ver, disk_ver_before):
                         raise SecurityError(
@@ -1619,7 +1634,7 @@ def download_desktop_update(
             if actual_sha != expected_sha:
                 part_path.unlink(missing_ok=True)
                 raise SecurityError(f"文件 {fname} SHA-256 校验失败，已中止保存以保障安全。")
-            part_path.replace(out_path)
+            _replace_with_windows_retry(part_path, out_path)
             if os.name != "nt" and fname.lower().endswith(".appimage"):
                 os.chmod(out_path, 0o755)
         except Exception:

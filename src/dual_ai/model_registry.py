@@ -15,7 +15,7 @@ from dual_ai.types import ModelCapabilities, ProviderConfig, ProviderStatus
 
 SCHEMA_VERSION = 1
 DEFAULT_NEGATIVE_TTL_SEC = 3600
-_REPLACE_RETRIES = 6
+_REPLACE_RETRIES = 8
 
 
 def _registry_lock_path(path: Path) -> Path:
@@ -24,8 +24,29 @@ def _registry_lock_path(path: Path) -> Path:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Opportunistically prune stale orphaned .tmp files (>300s old) left by killed processes
+    try:
+        now_ts = time.time()
+        prefix = f".{path.name}."
+        for cand in path.parent.iterdir():
+            if cand.name.startswith(prefix) and cand.name.endswith(".tmp"):
+                try:
+                    if (now_ts - cand.stat().st_mtime) > 300.0:
+                        cand.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     last_exc: OSError | None = None
     for attempt in range(_REPLACE_RETRIES):
         try:
@@ -34,7 +55,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             break
         except PermissionError as exc:
             last_exc = exc
-            time.sleep(0.008 * (2**min(attempt, 3)))
+            time.sleep(0.015 * (2**min(attempt, 4)))
     if last_exc is not None:
         try:
             tmp.unlink(missing_ok=True)

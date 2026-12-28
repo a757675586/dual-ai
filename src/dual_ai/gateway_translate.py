@@ -18,6 +18,7 @@ Key guarantees (zero mandatory third-party deps, Python 3.10+):
 from __future__ import annotations
 
 from collections import OrderedDict
+import codecs
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -1603,6 +1604,7 @@ class CrossProtocolStreamTranslator:
         self.model = model
         self.thought_cache = thought_cache
 
+        self._utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._line_buf = ""
         self._cur_event = ""
         self._created = int(time.time())
@@ -1672,7 +1674,7 @@ class CrossProtocolStreamTranslator:
     def feed(self, chunk: bytes) -> list[bytes]:
         if not chunk:
             return []
-        self._line_buf += chunk.decode("utf-8", errors="replace")
+        self._line_buf += self._utf8_dec.decode(chunk, final=False)
         out: list[bytes] = []
         while "\n" in self._line_buf:
             line, self._line_buf = self._line_buf.split("\n", 1)
@@ -1681,6 +1683,9 @@ class CrossProtocolStreamTranslator:
 
     def flush(self) -> list[bytes]:
         out: list[bytes] = []
+        tail_txt = self._utf8_dec.decode(b"", final=True)
+        if tail_txt:
+            self._line_buf += tail_txt
         if self._line_buf.strip():
             out.extend(self._process_line(self._line_buf.rstrip("\r")))
             self._line_buf = ""
@@ -1749,10 +1754,13 @@ class CrossProtocolStreamTranslator:
                 if not isinstance(tc, dict):
                     continue
                 tidx = int(tc.get("index") or 0)
+                raw_tc_id = str(tc.get("id") or "").strip()
+                norm_incoming_id = normalize_tool_call_id(raw_tc_id) if raw_tc_id else ""
                 key = self._oai_tool_idx_to_key.get(tidx)
-                if key is None:
-                    cid = normalize_tool_call_id(str(tc.get("id") or f"call_oai_{tidx}_{uuid.uuid4().hex[:8]}"))
-                    key = f"oai_{tidx}_{cid}"
+                if key is None or (norm_incoming_id and self._tools[key].call_id != norm_incoming_id):
+                    cid = norm_incoming_id or normalize_tool_call_id(f"call_oai_{tidx}_{uuid.uuid4().hex[:8]}")
+                    eff_idx = tidx if key is None else (max(self._oai_tool_idx_to_key.keys(), default=-1) + 1)
+                    key = f"oai_{eff_idx}_{cid}"
                     self._oai_tool_idx_to_key[tidx] = key
                     fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                     out.extend(self._emit_tool_start(key, cid, str(fn.get("name") or "")))
@@ -2212,6 +2220,9 @@ class CrossProtocolStreamTranslator:
         sr = "tool_use" if has_tools else self._stop_reason
 
         if self.client_proto == PROTO_OPENAI_CHAT:
+            for k in self._tool_order:
+                if not self._tools[k].args_buf:
+                    out.extend(self._emit_tool_args_delta(k, "{}"))
             fr = "tool_calls" if has_tools else ("length" if sr == "length" else ("content_filter" if sr == "content_filter" else "stop"))
             out.append(
                 self._sse(
@@ -2351,6 +2362,8 @@ class CrossProtocolStreamTranslator:
             if ts.signature:
                 p["thoughtSignature"] = ts.signature
             final_parts.append(p)
+        if not final_parts:
+            final_parts.append({"text": ""})
         fr = "MAX_TOKENS" if sr == "length" else ("SAFETY" if sr == "content_filter" else "STOP")
         cand_obj: dict[str, Any] = {"content": {"role": "model", "parts": final_parts}, "finishReason": fr, "index": 0}
         chunk_g: dict[str, Any] = {"candidates": [cand_obj], "modelVersion": self.model}

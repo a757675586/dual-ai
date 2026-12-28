@@ -559,7 +559,7 @@ class DualAIOrchestrator:
         if target and (target == leader or target == current):
             raise ValueError("目标为当前负责人，请直接处理，不要重复调用。")
 
-        files = load_safe_materials(list(file_names), brief)
+        files = load_safe_materials(list(file_names), brief, root=Path(cwd) if cwd else None)
         resolved_mode = classify_intent(brief, files) if mode == "auto" else mode
         resolved_run_id, attached, upgraded_chat = _resolve_orchestrator_run(run_id, prefix="run", dry_run=dry_run)
         bus = RunEventBus(
@@ -843,7 +843,7 @@ class DualAIOrchestrator:
         self._guard_recursion()
         if not (brief or "").strip():
             raise ValueError("请提供三方讨论的问题说明。")
-        files = load_safe_materials(list(file_names), brief)
+        files = load_safe_materials(list(file_names), brief, root=Path(cwd) if cwd else None)
         file_list = list(files.keys())
         resolved_run_id, attached, upgraded_chat = _resolve_orchestrator_run(run_id, prefix="debate", dry_run=dry_run)
         run_id = resolved_run_id
@@ -1050,7 +1050,7 @@ class DualAIOrchestrator:
         self._guard_recursion()
         if not (brief or "").strip():
             raise ValueError("请提供 Swarm 协作任务说明。")
-        files = load_safe_materials(list(file_names), brief)
+        files = load_safe_materials(list(file_names), brief, root=Path(cwd) if cwd else None)
         file_list = list(files.keys())
         resolved_run_id, attached, upgraded_chat = _resolve_orchestrator_run(run_id, prefix="swarm", dry_run=dry_run)
         run_id = resolved_run_id
@@ -1184,6 +1184,7 @@ class DualAIOrchestrator:
         stage_obs: list[tuple[str, str, str, str]] = []
         accumulated = ""
         failed_stage: dict[str, Any] | None = None
+        budget_deadline = (time.monotonic() + float(timeout_cap_sec)) if timeout_cap_sec else None
         for phase, sub_mode, directive, stage_cands in plan_stages:
             prompt = _build_worker_prompt(
                 leader,
@@ -1198,6 +1199,13 @@ class DualAIOrchestrator:
             last_dec = stage_cands[0]
             for decision in stage_cands[:3]:
                 last_dec = decision
+                rem_cap = timeout_cap_sec
+                if budget_deadline is not None:
+                    rem = int(budget_deadline - time.monotonic())
+                    if rem < 8:
+                        last_err = "Swarm 总超时预算已耗尽。"
+                        break
+                    rem_cap = rem
                 try:
                     res = self._run_worker(
                         decision,
@@ -1206,7 +1214,7 @@ class DualAIOrchestrator:
                         bus=bus,
                         files=file_list,
                         stage_summary=f"[{phase.upper()}] {decision.alias} ({decision.model} · {decision.effort}) 执行中…",
-                        timeout_cap_sec=timeout_cap_sec,
+                        timeout_cap_sec=rem_cap,
                     )
                     stage_outputs.append(res.to_dict())
                     stage_obs.append((res.model, decision.family or res.alias, sub_mode, phase))

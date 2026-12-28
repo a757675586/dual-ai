@@ -70,11 +70,21 @@ async function apiPost(path, body = {}, { timeoutMs = 45000 } = {}) {
   return parseJsonResponse(resp);
 }
 
-const ui = mountDualAIGlassUI({
+const _bootQs = new URLSearchParams(window.location.search);
+const _bootTheme = _bootQs.get("theme");
+let ui = null;
+
+ui = mountDualAIGlassUI({
   platform: "hud",
   hubSubtitle: `${window.location.host || "127.0.0.1:4299"}`,
   iconSvgUri: APP_ICON_SVG,
-  defaultHostTheme: null,
+  defaultHostTheme: _bootTheme === "light" || _bootTheme === "dark" ? _bootTheme : null,
+  expandFull() {
+    if (ui) ui.setCollapsed(false);
+  },
+  collapseToPill() {
+    if (ui) ui.setCollapsed(true);
+  },
 
   async getSnapshot() {
     return apiGet("/api/snapshot");
@@ -158,6 +168,13 @@ const ui = mountDualAIGlassUI({
 });
 
 window.__DUAL_AI_UI__ = ui;
+if (_bootTheme === "light" || _bootTheme === "dark") {
+  ui.state.themePref = "auto";
+  ui.setHostTheme(_bootTheme);
+}
+if (_bootQs.get("collapsed") === "1") {
+  ui.setCollapsed(true);
+}
 
 async function bootHud() {
   try {

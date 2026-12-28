@@ -191,6 +191,18 @@ def _render_antigravity_hooks_json() -> str:
                         ],
                     }
                 ],
+                "PostToolUse": [
+                    {
+                        "matcher": "run_command|Bash|bash|shell|execute_command|terminal",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": cmd,
+                                "timeout": 5,
+                            }
+                        ],
+                    }
+                ],
                 "Stop": [
                     {
                         "type": "command",

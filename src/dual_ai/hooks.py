@@ -55,16 +55,17 @@ _HOST_CMD_TOOLS = frozenset(
 _SHELL_CHAIN_OR_SUB_RE = re.compile(r"[;|&`\n\r><]|\$\(")
 
 _VERIFIED_TEST_CMD_RE = re.compile(
-    r"^\s*(?:"
-    r"pytest|"
-    r"python(?:\d+(?:\.\d+)?)?(?:\s+(?:-[A-Za-z0-9_]+|-X\s+[A-Za-z0-9_=.-]+))*\s+-m\s+(?:pytest|unittest)|"
-    r"cargo\s+test|"
-    r"(?:npm|pnpm|yarn|bun)\s+test|"
-    r"node\s+--test|"
-    r"go\s+test|"
-    r"(?:npx\s+)?(?:vitest|jest)|"
-    r"(?:mvn|gradle|dotnet)\s+test"
-    r")(?:\s|$)",
+    r"^\s*(?:[\"'A-Za-z0-9_./\\:-]*?(?:[/\\]|^))?(?:"
+    r"pytest(?:\.exe)?|"
+    r"(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?(?:\s+(?:-[A-Za-z0-9_]+|-X\s+[A-Za-z0-9_=.-]+))*\s+-m\s+(?:pytest|unittest)|"
+    r"uv(?:\.exe)?\s+run\s+(?:pytest|python\s+-m\s+pytest)|"
+    r"cargo(?:\.exe)?\s+test|"
+    r"(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+test|"
+    r"node(?:\.exe)?\s+--test|"
+    r"go(?:\.exe)?\s+test|"
+    r"(?:npx(?:\.cmd)?\s+)?(?:vitest|jest)|"
+    r"(?:mvn|gradle|dotnet)(?:\.exe)?\s+test"
+    r")(?:\s|\"|'|$)",
     re.IGNORECASE,
 )
 
@@ -78,7 +79,7 @@ def _extract_host_verified_test_result(payload: dict[str, Any]) -> tuple[str, in
     - Requires a structured integer exitCode from a host shell-execution tool running a recognized test runner.
     """
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-    tool_name = str(tool_call.get("name") or payload.get("tool_name") or "").strip().lower()
+    tool_name = str(tool_call.get("name") or payload.get("tool_name") or payload.get("toolName") or "").strip().lower()
     if tool_name not in _HOST_CMD_TOOLS:
         return None
     tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else (
@@ -110,7 +111,11 @@ def _extract_host_verified_test_result(payload: dict[str, Any]) -> tuple[str, in
             if k in payload and payload[k] is not None:
                 raw_exit = payload[k]
                 break
-    if isinstance(raw_exit, bool) or not isinstance(raw_exit, int):
+    if isinstance(raw_exit, bool):
+        return None
+    if isinstance(raw_exit, str) and re.fullmatch(r"-?\d+", raw_exit.strip()):
+        raw_exit = int(raw_exit.strip())
+    if not isinstance(raw_exit, int):
         return None
     return cmd[:200], int(raw_exit)
 
@@ -676,7 +681,7 @@ def _normalize_gemini_cli_payload(raw: dict[str, Any]) -> dict[str, Any]:
         out["invocationNum"] = 0
     elif ev_name == "BeforeModel" and "invocationNum" not in out:
         out["invocationNum"] = 1
-    if ev_name == "BeforeTool" and not out.get("toolCall"):
+    if ev_name in ("BeforeTool", "AfterTool") and not out.get("toolCall"):
         out["toolCall"] = {
             "name": str(raw.get("tool_name") or raw.get("toolName") or ""),
             "args": raw.get("tool_input") or raw.get("args") or {},
@@ -689,7 +694,19 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
     if not isinstance(raw_payload, dict):
         return {}
     payload = _normalize_gemini_cli_payload(raw_payload) if host == "gemini-cli" else raw_payload
-    event_name = str(payload.get("hookEventName") or "").strip()
+    raw_ev = str(
+        payload.get("hookEventName")
+        or payload.get("hook_event_name")
+        or payload.get("event")
+        or ""
+    ).strip()
+    event_name = {
+        "BeforeAgent": "PreInvocation",
+        "BeforeModel": "PreInvocation",
+        "BeforeTool": "PreToolUse",
+        "AfterTool": "PostToolUse",
+        "AfterAgent": "Stop",
+    }.get(raw_ev, raw_ev)
     response = _hook_noop_response(event_name)
     if not event_name:
         return response
@@ -1555,22 +1572,44 @@ def is_antigravity_hooks_installed(*, home: Path | None = None) -> bool:
     return hooks_path.is_file()
 
 
+_HOOK_EVENT_SNIFF_RE = re.compile(r'"(?:hookEventName|hook_event_name|event)"\s*:\s*"([A-Za-z_]+)"')
+
+
 def run_hook_cli(*, host: str = "antigravity") -> int:
-    """Entry point invoked by Antigravity / Gemini CLI hooks via stdin/stdout."""
+    """Entry point invoked by Antigravity / Gemini CLI / Claude Code hooks via stdin/stdout."""
     event_name = ""
     try:
-        raw_text = sys.stdin.read(256 * 1024)
+        max_hook_bytes = 4 * 1024 * 1024
+        if hasattr(sys.stdin, "buffer"):
+            raw_bytes = sys.stdin.buffer.read(max_hook_bytes)
+            # Drain any oversized tail so the parent host writer never hits WinError 109 (ERROR_BROKEN_PIPE)
+            if len(raw_bytes) == max_hook_bytes:
+                while sys.stdin.buffer.read(65536):
+                    pass
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
+        else:
+            raw_text = sys.stdin.read(max_hook_bytes)
+        m_ev = _HOOK_EVENT_SNIFF_RE.search(raw_text[:8192])
+        if m_ev:
+            event_name = m_ev.group(1)
         payload = json.loads(raw_text) if raw_text.strip() else {}
         if isinstance(payload, dict):
             event_name = str(
                 payload.get("hookEventName")
                 or payload.get("hook_event_name")
                 or payload.get("event")
-                or ""
+                or event_name
             )
         out = process_hook_payload(payload if isinstance(payload, dict) else {}, host=host)
     except Exception:
-        out = _hook_noop_response(event_name)
+        mapped_ev = {
+            "BeforeAgent": "PreInvocation",
+            "BeforeModel": "PreInvocation",
+            "BeforeTool": "PreToolUse",
+            "AfterTool": "PostToolUse",
+            "AfterAgent": "Stop",
+        }.get(event_name, event_name)
+        out = _hook_noop_response(mapped_ev)
     try:
         sys.stdout.write(json.dumps(out, ensure_ascii=True) + "\n")
         sys.stdout.flush()

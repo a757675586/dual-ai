@@ -207,6 +207,17 @@ def load_safe_materials(
 ) -> dict[str, str]:
     """Read explicitly authorized project-relative UTF-8 files with strict containment & secret scanning."""
     workspace_root = (root or Path.cwd()).resolve()
+    has_files = any(str(fn or "").strip() for fn in (file_names or ()))
+    if has_files:
+        home_dir = Path.home().resolve()
+        low_parts = {pt.lower() for pt in workspace_root.parts}
+        if (
+            workspace_root.parent == workspace_root
+            or workspace_root == home_dir
+            or ".gemini" in low_parts
+            or workspace_root.name.lower() in ("system32", "syswow64", "windows")
+        ):
+            raise SecurityError("缺少明确的项目工作目录 cwd，已安全拒绝以用户主目录或系统目录作为附件根目录。")
     content: dict[str, str] = {}
     size = len((brief or "").encode("utf-8"))
     if size > max_bytes:

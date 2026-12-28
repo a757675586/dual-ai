@@ -27,8 +27,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const FULL_W_LOGICAL: f64 = 780.0;
 const FULL_H_LOGICAL: f64 = 540.0;
-const PILL_W_LOGICAL: f64 = 296.0;
-const PILL_H_LOGICAL: f64 = 64.0;
+const PILL_W_LOGICAL: f64 = 326.0;
+const PILL_H_LOGICAL: f64 = 72.0;
 const MARGIN_LOGICAL: f64 = 18.0;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -158,39 +158,77 @@ fn windows_shell_execute_wait(file: &Path, params: Option<&str>, wait_ms: u32) -
         }
         return Err(format!("通过系统 ShellExecuteExW 启动安装程序失败（Win32 错误码 {err_code}）。"));
     }
+    if sei.h_process == 0 {
+        return Err("安装程序未返回有效进程句柄（h_process == 0）。".into());
+    }
     let mut exit_code: u32 = 0;
-    if sei.h_process != 0 {
-        if wait_ms > 0 {
-            unsafe {
-                WaitForSingleObject(sei.h_process, wait_ms);
+    let mut wait_res: u32 = 0;
+    if wait_ms > 0 {
+        unsafe {
+            wait_res = WaitForSingleObject(sei.h_process, wait_ms);
+            if wait_res == 0 {
                 GetExitCodeProcess(sei.h_process, &mut exit_code);
             }
         }
-        unsafe {
-            CloseHandle(sei.h_process);
-        }
+    }
+    unsafe {
+        CloseHandle(sei.h_process);
+    }
+    if wait_ms > 0 && wait_res != 0 {
+        // WAIT_TIMEOUT (258) or WAIT_FAILED: installer is STILL RUNNING — must NOT relaunch and lock .exe!
+        return Err("INSTALL_STILL_RUNNING".into());
     }
     Ok(exit_code)
 }
 
 #[cfg(target_os = "windows")]
 fn windows_shell_execute(file: &Path, params: Option<&str>) -> Result<(), String> {
-    windows_shell_execute_wait(file, params, 0).map(|_| ())
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
+    let op_w = to_wide_null("open");
+    let file_w = to_wide_null_os(file.as_os_str());
+    let params_w = params.map(to_wide_null);
+    let dir_w = file.parent().map(|p| to_wide_null_os(p.as_os_str()));
+    let mut sei = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: SEE_MASK_FLAG_NO_UI,
+        hwnd: 0,
+        lp_verb: op_w.as_ptr(),
+        lp_file: file_w.as_ptr(),
+        lp_parameters: params_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+        lp_directory: dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+        n_show: 1,
+        h_inst_app: 0,
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: 0,
+        dw_hot_key: 0,
+        h_icon_or_monitor: 0,
+        h_process: 0,
+    };
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let err_code = unsafe { GetLastError() };
+        return Err(format!("ShellExecuteExW 失败（Win32 错误码 {err_code}）。"));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+fn wait_for_pid_exit(pid: u32, timeout_ms: u32) -> bool {
     const SYNCHRONIZE: u32 = 0x0010_0000;
     if pid == 0 {
-        return;
+        return true;
     }
     let h = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
     if h != 0 {
-        unsafe {
-            WaitForSingleObject(h, timeout_ms);
+        let rc = unsafe {
+            let r = WaitForSingleObject(h, timeout_ms);
             CloseHandle(h);
-        }
+            r
+        };
+        return rc == 0;
     }
+    true
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -274,6 +312,7 @@ fn decide_handoff_relaunch(
     match install_result {
         Ok(0) => HandoffRelaunchAction::RelaunchUpgraded,
         Ok(3010) if ext.eq_ignore_ascii_case("msi") => HandoffRelaunchAction::RelaunchUpgraded,
+        Err(ref msg) if msg == "INSTALL_STILL_RUNNING" => HandoffRelaunchAction::None,
         _ => HandoffRelaunchAction::RollbackPrevious,
     }
 }
@@ -309,10 +348,13 @@ pub fn try_run_update_handoff() -> bool {
     };
     #[cfg(target_os = "windows")]
     {
-        wait_for_pid_exit(h.parent_pid, 15_000);
+        if !wait_for_pid_exit(h.parent_pid, 15_000) {
+            return true;
+        }
         // Brief settle so Windows releases any remaining WebView2/exe handles
         thread::sleep(Duration::from_millis(350));
 
+        let wait_limit_ms: u32 = if h.silent { 240_000 } else { 0xFFFF_FFFF };
         let mut ext_used = String::new();
         let install_result: Result<u32, String> =
             match verify_handoff_installer_file(&h.installer, &h.sha256, &h.flavor) {
@@ -322,10 +364,10 @@ pub fn try_run_update_handoff() -> bool {
                     if ext == "msi" {
                         let msiexec = windows_system32_dir().join("msiexec.exe");
                         let params = format!("/i \"{}\" /passive /norestart", launch_target.display());
-                        windows_shell_execute_wait(&msiexec, Some(&params), 180_000)
+                        windows_shell_execute_wait(&msiexec, Some(&params), wait_limit_ms)
                     } else {
                         let params = if h.silent { Some("/S") } else { None };
-                        windows_shell_execute_wait(&launch_target, params, 180_000)
+                        windows_shell_execute_wait(&launch_target, params, wait_limit_ms)
                     }
                 }
                 Err(err) => Err(err),
@@ -958,19 +1000,64 @@ fn find_monitor_by_name_or_fallback(window: &WebviewWindow, name: &str) -> Optio
     current_or_primary_monitor(window)
 }
 
+fn schedule_window_state_flush(snapshot: WindowPersistState) {
+    use std::sync::OnceLock;
+    static PENDING_STATE: OnceLock<Arc<Mutex<Option<(Instant, WindowPersistState)>>>> = OnceLock::new();
+    let slot = PENDING_STATE
+        .get_or_init(|| {
+            let shared: Arc<Mutex<Option<(Instant, WindowPersistState)>>> = Arc::new(Mutex::new(None));
+            let worker_ref = Arc::clone(&shared);
+            thread::spawn(move || loop {
+                thread::sleep(Duration::from_millis(200));
+                let ready = {
+                    let Ok(mut g) = worker_ref.lock() else {
+                        continue;
+                    };
+                    if let Some((ts, _)) = g.as_ref() {
+                        if ts.elapsed() >= Duration::from_millis(360) {
+                            g.take().map(|(_, st)| st)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(st) = ready {
+                    save_window_persist_state(&st);
+                }
+            });
+            shared
+        })
+        .clone();
+    if let Ok(mut g) = slot.lock() {
+        *g = Some((Instant::now(), snapshot));
+    };
+}
+
 fn capture_current_window_geometry(window: &WebviewWindow, state: &Arc<AppState>) {
     if state.transitioning.load(Ordering::SeqCst) {
+        return;
+    }
+    if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(false) {
         return;
     }
     let Ok(pos) = window.outer_position() else {
         return;
     };
+    // Win32 parks minimized/offscreen windows at (-32000, -32000) — never overwrite user's saved coordinates!
+    if pos.x <= -25000 || pos.y <= -25000 {
+        return;
+    }
     let Ok(size) = window.outer_size() else {
         return;
     };
     let Some(mon) = current_or_primary_monitor(window) else {
         return;
     };
+    let scale = mon.scale_factor();
+    let min_exp_w = (400.0 * scale).round().max(360.0) as u32;
+    let min_exp_h = (360.0 * scale).round().max(300.0) as u32;
     let wa = mon.work_area();
     let mon_name = mon.name().cloned().unwrap_or_default();
     let rel_x = pos.x - wa.position.x;
@@ -988,7 +1075,7 @@ fn capture_current_window_geometry(window: &WebviewWindow, state: &Arc<AppState>
                 rel_x,
                 rel_y,
             });
-        } else if size.width >= 360 && size.height >= 300 {
+        } else if size.width >= min_exp_w && size.height >= min_exp_h {
             guard.expanded = Some(SavedExpandedRect {
                 monitor: mon_name,
                 rel_x,
@@ -1001,7 +1088,7 @@ fn capture_current_window_geometry(window: &WebviewWindow, state: &Arc<AppState>
         }
         guard.clone()
     };
-    save_window_persist_state(&snapshot);
+    schedule_window_state_flush(snapshot);
 }
 
 /// Multi-monitor-aware positioning on whichever monitor currently holds `window`.
@@ -1109,7 +1196,6 @@ fn apply_collapse(app: &AppHandle) {
         state.transitioning.store(true, Ordering::SeqCst);
         let _ = win.set_shadow(false);
         let _ = win.set_min_size(Some(LogicalSize::new(220.0, 56.0)));
-        let _ = win.set_resizable(false);
         let saved = state.window_state.lock().ok().and_then(|g| g.capsule.clone());
         if let Some(pos) = saved {
             if let Some(mon) = find_monitor_by_name_or_fallback(&win, &pos.monitor) {
@@ -1134,6 +1220,7 @@ fn apply_collapse(app: &AppHandle) {
         } else if let Some(mon) = current_or_primary_monitor(&win) {
             position_on_monitor(&win, &mon, true);
         }
+        let _ = win.set_resizable(false);
         let _ = win.show();
         let _ = win.set_always_on_top(true);
         state.collapsed.store(true, Ordering::SeqCst);
@@ -1255,23 +1342,68 @@ fn gateway_state_file() -> PathBuf {
 }
 
 fn is_admin_rpc_eligible(args: &[&str]) -> bool {
-    let first = match args.first() {
-        Some(s) => s.trim().to_ascii_lowercase(),
-        None => return false,
-    };
+    if args.is_empty()
+        || args
+            .iter()
+            .any(|a| a.trim().is_empty() || matches!(a.trim(), "-h" | "--help"))
+    {
+        return false;
+    }
+    let first = args[0].trim().to_ascii_lowercase();
     match first.as_str() {
         "status" | "provider" | "models" | "usage" | "codex" | "antigravity" | "profile" | "key" => true,
-        "gateway" => matches!(
-            args.get(1).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-            Some("status" | "save-settings" | "generate-token" | "get-token" | "install-hooks")
-        ),
-        "update" => {
-            args.contains(&"--check")
-                && !args
-                    .iter()
-                    .any(|a| matches!(*a, "--apply" | "--all" | "--sync-local" | "--download-desktop"))
+        "gateway" => {
+            matches!(
+                args.get(1).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                Some("status" | "generate-token" | "get-token" | "install-hooks")
+            ) && !args.iter().skip(2).any(|a| a.trim().starts_with("--port"))
         }
-        "memory" => args.get(1).map(|s| s.trim().to_ascii_lowercase()).as_deref() != Some("verify-run"),
+        "update" => {
+            let mut has_check = false;
+            let mut idx = 1usize;
+            while idx < args.len() {
+                let tok = args[idx].trim().to_ascii_lowercase();
+                match tok.as_str() {
+                    "--check" => {
+                        has_check = true;
+                        idx += 1;
+                    }
+                    "--force" | "--json" => {
+                        idx += 1;
+                    }
+                    "--desktop-version" | "--desktop-flavor" => {
+                        if idx + 1 >= args.len() || args[idx + 1].trim().starts_with('-') {
+                            return false;
+                        }
+                        idx += 2;
+                    }
+                    _ => return false,
+                }
+            }
+            has_check
+        }
+        "memory" => {
+            let tail: Vec<String> = args.iter().skip(1).map(|s| s.trim().to_ascii_lowercase()).collect();
+            if tail.iter().any(|t| t == "verify-run" || t.starts_with("--cmd")) {
+                return false;
+            }
+            let first_pos = tail.iter().find(|t| !t.starts_with('-')).map(|s| s.as_str());
+            matches!(
+                first_pos,
+                Some(
+                    "stats"
+                        | "list"
+                        | "inbox"
+                        | "approve"
+                        | "dismiss"
+                        | "mute"
+                        | "retire"
+                        | "purge"
+                        | "feedback-mode"
+                        | "record-override"
+                )
+            )
+        }
         _ => false,
     }
 }
@@ -1296,9 +1428,10 @@ fn parse_raw_http_response(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
     if !is_chunked {
         return Some((code, body.to_vec()));
     }
-    // Minimal RFC 7230 chunked decoder
+    // Minimal RFC 7230 chunked decoder (requires terminating 0-size chunk)
     let mut decoded = Vec::new();
     let mut pos = 0usize;
+    let mut saw_zero = false;
     while pos < body.len() {
         let rem = &body[pos..];
         let crlf = rem.windows(2).position(|w| w == b"\r\n")?;
@@ -1306,6 +1439,7 @@ fn parse_raw_http_response(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
         let sz = usize::from_str_radix(size_hex, 16).ok()?;
         pos += crlf + 2;
         if sz == 0 {
+            saw_zero = true;
             break;
         }
         if pos + sz > body.len() {
@@ -1313,6 +1447,9 @@ fn parse_raw_http_response(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
         }
         decoded.extend_from_slice(&body[pos..pos + sz]);
         pos += sz + 2;
+    }
+    if !saw_zero {
+        return None;
     }
     Some((code, decoded))
 }
@@ -1360,7 +1497,16 @@ fn try_gateway_admin_rpc(
     let _ = stream.flush();
 
     let mut raw_resp = Vec::with_capacity(4096);
-    if stream.read_to_end(&mut raw_resp).is_err() || raw_resp.is_empty() {
+    if let Err(err) = stream.take(8 * 1024 * 1024).read_to_end(&mut raw_resp) {
+        if err.kind() == std::io::ErrorKind::TimedOut || err.kind() == std::io::ErrorKind::WouldBlock {
+            return Some(Err(format!(
+                "Admin RPC 执行超时（>{}s），已中止等待以免重复执行。",
+                timeout.as_secs()
+            )));
+        }
+        return None;
+    }
+    if raw_resp.is_empty() {
         return None;
     }
     let (status_code, resp_body) = parse_raw_http_response(&raw_resp)?;
@@ -1378,6 +1524,14 @@ fn try_gateway_admin_rpc(
         }
     }
     if let Some(err_msg) = env_val.get("error").and_then(|v| v.as_str()) {
+        if let Ok(inner) = serde_json::from_str::<Value>(err_msg) {
+            if allow_code_2 && inner.get("requires_base_url_confirm").and_then(|b| b.as_bool()).unwrap_or(false) {
+                return Some(Ok(inner));
+            }
+            if let Some(clean_e) = inner.get("error").and_then(|x| x.as_str()) {
+                return Some(Err(clean_e.to_string()));
+            }
+        }
         return Some(Err(err_msg.to_string()));
     }
     None
@@ -2833,7 +2987,10 @@ fn move_to_next_monitor(app: AppHandle) -> Value {
                 .and_then(|cp| monitors.iter().position(|m| *m.position() == cp))
                 .unwrap_or(0);
             let next_mon = &monitors[(cur_idx + 1) % monitors.len()];
+            state.transitioning.store(true, Ordering::SeqCst);
             position_on_monitor(&win, next_mon, collapsed);
+            state.transitioning.store(false, Ordering::SeqCst);
+            capture_current_window_geometry(&win, &state);
             return json!({ "moved": true, "monitor_count": monitors.len(), "index": (cur_idx + 1) % monitors.len() });
         }
         return json!({ "moved": false, "monitor_count": monitors.len() });
@@ -3177,14 +3334,19 @@ mod tests {
         assert!(is_admin_rpc_eligible(&["usage", "stats", "--source", "all"]));
         assert!(is_admin_rpc_eligible(&["memory", "stats"]));
         assert!(is_admin_rpc_eligible(&["profile", "summary"]));
-        assert!(is_admin_rpc_eligible(&["update", "--check", "--desktop-version", "1.6.0"]));
+        assert!(is_admin_rpc_eligible(&["update", "--check", "--desktop-version", "1.6.1"]));
 
-        // Dangerous or gateway-killing commands MUST stay out of in-process Admin RPC
+        // Dangerous or gateway-killing commands MUST stay out of in-process Admin RPC (including argparse prefix & flag-order tricks!)
         assert!(!is_admin_rpc_eligible(&["gateway", "stop"]));
         assert!(!is_admin_rpc_eligible(&["gateway", "restart"]));
+        assert!(!is_admin_rpc_eligible(&["gateway", "save-settings"]));
         assert!(!is_admin_rpc_eligible(&["upgrade", "--apply"]));
         assert!(!is_admin_rpc_eligible(&["update", "--apply"]));
+        assert!(!is_admin_rpc_eligible(&["update", "--check", "--app"]));
+        assert!(!is_admin_rpc_eligible(&["update", "--check", "--sync"]));
         assert!(!is_admin_rpc_eligible(&["memory", "verify-run", "--cmd", "echo 1"]));
+        assert!(!is_admin_rpc_eligible(&["memory", "--cmd", "echo 1", "verify-run"]));
+        assert!(!is_admin_rpc_eligible(&["status", "--help"]));
         assert!(!is_admin_rpc_eligible(&[]));
 
         // Raw HTTP/1.1 plain body parser
@@ -3193,11 +3355,13 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(body, b"{\"ok\":true}");
 
-        // Raw HTTP/1.1 chunked body parser
+        // Raw HTTP/1.1 chunked body parser (must reject truncated stream missing 0-chunk!)
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let (st2, body2) = parse_raw_http_response(chunked).unwrap();
         assert_eq!(st2, 200);
         assert_eq!(body2, b"hello world");
+        let truncated_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+        assert!(parse_raw_http_response(truncated_chunked).is_none());
     }
 
     #[test]
@@ -3211,6 +3375,11 @@ mod tests {
         assert_eq!(
             decide_handoff_relaunch(Ok(3010), "msi", true),
             HandoffRelaunchAction::RelaunchUpgraded
+        );
+        // 2b. Installer still running after wait timeout -> NEVER relaunch and lock .exe!
+        assert_eq!(
+            decide_handoff_relaunch(Err("INSTALL_STILL_RUNNING".into()), "exe", true),
+            HandoffRelaunchAction::None
         );
         // 3. NSIS non-zero / UAC cancel (1223) / verification error -> rollback to previous binary
         assert_eq!(

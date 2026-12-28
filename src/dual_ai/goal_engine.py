@@ -316,7 +316,7 @@ class GoalEngine:
     ) -> dict[str, Any]:
         self._orch._guard_recursion()
         file_list = list(files or [])
-        materials = load_safe_materials(file_list, brief) if file_list else {}
+        materials = load_safe_materials(file_list, brief, root=Path(cwd) if cwd else None) if file_list else {}
         task_class = classify_intent(brief, materials)
         contract = draft_goal_contract(
             brief,

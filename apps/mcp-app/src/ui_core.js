@@ -308,10 +308,14 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
-function svgEl(tag, attrs = {}) {
+function svgEl(tag, attrs = {}, children = []) {
   const n = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (v !== undefined && v !== null) n.setAttribute(k, String(v));
+  }
+  for (const c of Array.isArray(children) ? children : [children]) {
+    if (c === null || c === undefined || c === false) continue;
+    n.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
   }
   return n;
 }
@@ -1109,36 +1113,118 @@ export function mountDualAIGlassUI(bridge) {
 
   const refs = {};
 
-  // Dynamic Island Liquid Glass Floating Capsule (Tauri Collapsed Mode — freely draggable with 4px click-vs-drag)
-  const capsuleGrip = el("span", { class: "capsule-grip", "aria-hidden": "true", text: "⋮⋮" });
-  const capsuleDot = el("span", { class: "rt-livedot" });
-  const capsuleTitle = el("span", { class: "capsule-title", text: "Dual AI" });
+  // Dynamic Island Obsidian Liquid Glass Floating Capsule (Tauri Collapsed Mode — freely draggable with 4px click-vs-drag)
+  function createCapsuleExpandSvg() {
+    return svgEl("svg", { viewBox: "0 0 16 16", class: "capsule-ico", "aria-hidden": "true" }, [
+      svgEl("path", {
+        d: "M9.5 2.75h3.75V6.5M13 3L8.75 7.25M6.5 13.25H2.75V9.5M3 13l4.25-4.25",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.55",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      }),
+    ]);
+  }
+  function createCapsuleGearSvg() {
+    return svgEl("svg", { viewBox: "0 0 16 16", class: "capsule-ico", "aria-hidden": "true" }, [
+      svgEl("circle", {
+        cx: "8",
+        cy: "8",
+        r: "2.3",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.5",
+      }),
+      svgEl("path", {
+        d: "M8 1.9v1.35M8 12.75v1.35M1.9 8h1.35M12.75 8h1.35M3.68 3.68l.96.96M11.36 11.36l.96.96M12.32 3.68l-.96.96M4.64 11.36l-.96.96",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.5",
+        "stroke-linecap": "round",
+      }),
+    ]);
+  }
+
+  const capsulePrism = el("div", { class: "capsule-prism" }, [el("div", { class: "capsule-prism-spin" })]);
+  const capsuleBrand = el("div", { class: "capsule-brand" });
+  if (bridge.iconSvgUri) {
+    capsuleBrand.appendChild(el("img", { src: bridge.iconSvgUri, alt: "" }));
+  } else {
+    capsuleBrand.appendChild(createSwarmSvg());
+  }
+  const capsuleBrandDot = el("span", { class: "capsule-brand-dot" });
+  capsuleBrand.appendChild(capsuleBrandDot);
+
+  const capsuleOrbSlots = [
+    el("span", { class: "capsule-orb hidden" }),
+    el("span", { class: "capsule-orb hidden" }),
+    el("span", { class: "capsule-orb hidden" }),
+  ];
+  const capsuleOrbs = el("div", { class: "capsule-orbs hidden" }, capsuleOrbSlots);
+  const capsuleOrbWrap = el("div", { class: "capsule-orb-wrap" }, [capsuleBrand, capsuleOrbs]);
+
+  const capsuleTitle = el("span", { class: "capsule-title", text: "Dual AI Swarm" });
+  const capsuleSub = el("span", { class: "capsule-sub", text: "" });
+  const capsuleBody = el("div", { class: "capsule-body" }, [capsuleTitle, capsuleSub]);
+
+  const capsuleEq = el("span", { class: "capsule-eq hidden", "aria-hidden": "true" }, [
+    el("i", { class: "capsule-eq-bar" }),
+    el("i", { class: "capsule-eq-bar" }),
+    el("i", { class: "capsule-eq-bar" }),
+    el("i", { class: "capsule-eq-bar" }),
+  ]);
   const capsuleMeta = el("span", { class: "capsule-meta tabular", text: "" });
-  const capsuleExpandBtn = el("button", {
-    class: "capsule-act-btn",
-    type: "button",
-    title: L("展开主面板", "Expand panel"),
-    "aria-label": L("展开主面板", "Expand panel"),
-    text: "⤢",
-    onPointerdown: (e) => e.stopPropagation(),
-    onClick: (e) => {
-      e.stopPropagation();
-      if (bridge.expandFull) bridge.expandFull();
+  function setCollapsedState(collapsed) {
+    state.collapsed = Boolean(collapsed);
+    if (state.collapsed) {
+      closeCmdkPalette();
+      hideHmTip();
+      state.profileMenuOpen = false;
+      profPopover.classList.add("hidden");
+    }
+    document.documentElement.classList.toggle("is-collapsed", state.collapsed);
+    document.body.classList.toggle("is-collapsed", state.collapsed);
+    renderCapsule();
+    if (!state.collapsed) scheduleRedrawWires();
+  }
+
+  function expandFromCapsule() {
+    if (bridge.expandFull) bridge.expandFull();
+    else setCollapsedState(false);
+  }
+
+  const capsuleExpandBtn = el(
+    "button",
+    {
+      class: "capsule-act-btn",
+      type: "button",
+      title: L("展开主面板", "Expand panel"),
+      "aria-label": L("展开主面板", "Expand panel"),
+      onPointerdown: (e) => e.stopPropagation(),
+      onClick: (e) => {
+        e.stopPropagation();
+        expandFromCapsule();
+      },
     },
-  });
-  const capsuleSettingsBtn = el("button", {
-    class: "capsule-act-btn",
-    type: "button",
-    title: L("打开设置", "Open settings"),
-    "aria-label": L("打开设置", "Open settings"),
-    text: "⚙",
-    onPointerdown: (e) => e.stopPropagation(),
-    onClick: (e) => {
-      e.stopPropagation();
-      if (bridge.expandFull) bridge.expandFull();
-      toggleSettings(true);
+    [createCapsuleExpandSvg()]
+  );
+  const capsuleSettingsBtn = el(
+    "button",
+    {
+      class: "capsule-act-btn",
+      type: "button",
+      title: L("打开设置", "Open settings"),
+      "aria-label": L("打开设置", "Open settings"),
+      onPointerdown: (e) => e.stopPropagation(),
+      onClick: (e) => {
+        e.stopPropagation();
+        expandFromCapsule();
+        toggleSettings(true);
+      },
     },
-  });
+    [createCapsuleGearSvg()]
+  );
   const capsuleActions = el("div", { class: "capsule-actions" }, [capsuleExpandBtn, capsuleSettingsBtn]);
 
   let capPtr = null;
@@ -1178,8 +1264,8 @@ export function mountDualAIGlassUI(bridge) {
         try {
           if (capsuleBar.hasPointerCapture(e.pointerId)) capsuleBar.releasePointerCapture(e.pointerId);
         } catch {}
-        if (!wasDragged && bridge.expandFull) {
-          bridge.expandFull();
+        if (!wasDragged) {
+          expandFromCapsule();
         }
       },
       onPointercancel: () => {
@@ -1195,18 +1281,19 @@ export function mountDualAIGlassUI(bridge) {
       onKeydown: (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          if (bridge.expandFull) bridge.expandFull();
+          expandFromCapsule();
         }
       },
     },
     [
-      el("div", { class: "capsule-left" }, [capsuleGrip, capsuleDot, capsuleTitle]),
-      el("div", { class: "capsule-right" }, [capsuleMeta, capsuleActions]),
+      capsulePrism,
+      el("div", { class: "capsule-left" }, [capsuleOrbWrap, capsuleBody]),
+      el("div", { class: "capsule-right" }, [capsuleEq, capsuleMeta, capsuleActions]),
     ]
   );
   refs.capsuleBar = capsuleBar;
-  refs.capsuleDot = capsuleDot;
   refs.capsuleTitle = capsuleTitle;
+  refs.capsuleSub = capsuleSub;
   refs.capsuleMeta = capsuleMeta;
   root.appendChild(capsuleBar);
 
@@ -1360,7 +1447,7 @@ export function mountDualAIGlassUI(bridge) {
   const cmdkModal = el("div", { class: "cmdk-modal", role: "dialog", "aria-modal": "true" }, [
     el("div", { class: "cmdk-head" }, [
       cmdkInput,
-      el("span", { class: "cmdk-kbd", text: "ESC" }),
+      el("button", { class: "cmdk-kbd", type: "button", text: "ESC", title: L("关闭 (Esc)", "Close (Esc)"), onClick: () => closeCmdkPalette() }),
     ]),
     cmdkList,
   ]);
@@ -1400,9 +1487,11 @@ export function mountDualAIGlassUI(bridge) {
       }
     } else if (act.type === "check_update") {
       toggleSettings(true, { scrollToUpdate: true });
+      handleCheckUpdate(true);
     } else if (act.type === "toggle_capsule") {
-      if (state.collapsed && bridge.expandFull) bridge.expandFull();
-      else if (!state.collapsed && bridge.collapseToPill) bridge.collapseToPill();
+      if (state.collapsed) expandFromCapsule();
+      else if (bridge.collapseToPill) bridge.collapseToPill();
+      else setCollapsedState(true);
     } else if (act.type === "reset_position") {
       if (bridge.resetWindowPosition) {
         bridge.resetWindowPosition().catch(() => {});
@@ -1447,6 +1536,12 @@ export function mountDualAIGlassUI(bridge) {
       );
       cmdkList.appendChild(row);
     });
+    requestAnimationFrame(() => {
+      const activeRow = cmdkList.querySelector(".cmdk-row.active");
+      if (activeRow && typeof activeRow.scrollIntoView === "function") {
+        activeRow.scrollIntoView({ block: "nearest" });
+      }
+    });
   }
 
   function openCmdkPalette() {
@@ -1470,7 +1565,6 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   function closeCmdkPalette() {
-    if (!state.cmdkOpen) return;
     state.cmdkOpen = false;
     cmdkBackdrop.classList.add("hidden");
   }
@@ -1481,6 +1575,7 @@ export function mountDualAIGlassUI(bridge) {
     renderCmdkList();
   });
   cmdkInput.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     const filtered = filterCommandPaletteItems(state.cmdkFrozenItems, state.cmdkQuery);
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -1531,8 +1626,8 @@ export function mountDualAIGlassUI(bridge) {
     if (isDesktop && mod && (e.key === "m" || e.key === "M")) {
       e.preventDefault();
       closeCmdkPalette();
-      if (state.collapsed && bridge.expandFull) bridge.expandFull();
-      else if (!state.collapsed && bridge.collapseToPill) bridge.collapseToPill();
+      if (state.collapsed) expandFromCapsule();
+      else if (bridge.collapseToPill) bridge.collapseToPill();
       return;
     }
     if (e.key !== "Escape") return;
@@ -1547,8 +1642,43 @@ export function mountDualAIGlassUI(bridge) {
       profPillBtn.focus();
       return;
     }
-    if (state.view === "settings" && !state.providerForm && !isSettingsInputFocused()) {
-      toggleSettings(false);
+    if (state.routeOverrideOpen) {
+      state.routeOverrideOpen = false;
+      renderRouteCard();
+      return;
+    }
+    if (state.confirmResetUsage) {
+      state.confirmResetUsage = false;
+      renderSettings();
+      return;
+    }
+    if (state.confirmDeleteId) {
+      state.confirmDeleteId = "";
+      renderSettings();
+      return;
+    }
+    if (state.view === "settings") {
+      if (state.providerForm) {
+        state.providerForm = null;
+        state.probeResult = null;
+        renderSettings();
+      } else if (isSettingsInputFocused()) {
+        if (document.activeElement && typeof document.activeElement.blur === "function") {
+          document.activeElement.blur();
+        }
+      } else {
+        toggleSettings(false);
+      }
+      return;
+    }
+    if (state.expanded) {
+      state.expanded = false;
+      renderExpandPane();
+      return;
+    }
+    if (state.briefExpanded) {
+      state.briefExpanded = false;
+      renderRouteCard();
     }
   });
 
@@ -1704,6 +1834,7 @@ export function mountDualAIGlassUI(bridge) {
     agentMetaEl,
   ]);
 
+  const hubPrismEl = el("div", { class: "rt-hub-prism" }, [el("div", { class: "rt-hub-prism-spin" })]);
   const hubLogoWrap = el("div", { class: "rt-hub-logo" });
   if (bridge.iconSvgUri) {
     hubLogoWrap.appendChild(el("img", { src: bridge.iconSvgUri, alt: "Dual AI" }));
@@ -1719,8 +1850,17 @@ export function mountDualAIGlassUI(bridge) {
       }
     },
   });
-  const hubPillEl = el("span", { class: "rt-hub-pill" });
-  const hubNode = el("div", { class: "rt-node rt-hub" }, [hubLogoWrap, hubNameEl, hubAddrEl, hubPillEl]);
+  function createThinkWave(hidden = true) {
+    return el("span", { class: hidden ? "think-wave hidden" : "think-wave" }, [
+      el("i", { class: "think-wave-dot" }),
+      el("i", { class: "think-wave-dot" }),
+      el("i", { class: "think-wave-dot" }),
+    ]);
+  }
+  const hubPillTxtEl = el("span", { class: "acct-status-txt" });
+  const hubPillWaveEl = createThinkWave(true);
+  const hubPillEl = el("span", { class: "rt-hub-pill" }, [hubPillTxtEl, hubPillWaveEl]);
+  const hubNode = el("div", { class: "rt-node rt-hub" }, [hubPrismEl, hubLogoWrap, hubNameEl, hubAddrEl, hubPillEl]);
 
   const acctsList = el("ol", { class: "rt-accts" });
   const stageEl = el("div", { class: "rt-stage is-idle" }, [svgWires, svgFlows, agentNode, hubNode, acctsList, svgSky]);
@@ -1910,22 +2050,40 @@ export function mountDualAIGlassUI(bridge) {
     renderSettings();
   }
 
-  // ---- Magpie-Inspired Unified Routing Animation Engine (Zero-Reset, Zero-Idle-CPU) ----
+  // ---- Fiber-Optic Unified Routing Animation Engine (Zero-Reset, Zero-Idle-CPU) ----
   const activeOrbs = [];
   const activeShocks = [];
   const wireBaseMap = new Map();
-  const wireFlowMap = new Map();
-  const heldDotsMap = new Map();
+  const beamMap = new Map();
   const acctNodeMap = new Map();
-  let heldGroup = null;
+  const BEAM_LENGTHS = [28, 34, 23, 13, 6];
+  const BRANCH_PERIODS = [1760, 2060, 2340, 1910];
   let animRaf = null;
-  let lastSlowTickMs = 0;
   let lastHeartbeatMs = 0;
-  let liveOrbBeat = 0;
   let wireGeometry = { agentToHub: null, hubToAccts: new Map(), hubCenter: null, acctPorts: new Map() };
 
+  function inferModelFamily(key, model, displayName) {
+    const primary = `${key || ""} ${model || ""}`.toLowerCase();
+    const full = `${primary} ${displayName || ""}`.toLowerCase();
+    // Match unambiguous model slugs first, using strict word boundaries for short code-names (`sol` must NEVER match `console`!)
+    for (const hay of [primary, full]) {
+      if (!hay.trim()) continue;
+      if (/\b(?:claude|anthropic|opus|sonnet|haiku)\b|claude-|opus-|sonnet-|haiku-/.test(hay)) return "claude";
+      if (/\b(?:codex|openai|astra|sol|terra|luna|o[134])\b|gpt-|o[134]-/.test(hay)) return "codex";
+      if (/\b(?:gemini|google|neon|carbon|hydrogen|helium|flash)\b|gemini-/.test(hay)) return "gemini";
+    }
+    return "default";
+  }
+
+  function familyClass(fam) {
+    if (fam === "claude") return "fam-claude";
+    if (fam === "codex") return "fam-codex";
+    if (fam === "gemini") return "fam-gemini";
+    return "fam-default";
+  }
+
   function isReducedMotion() {
-    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    return Boolean(state.reducedMotion || document.documentElement.dataset.motion === "reduced");
   }
 
   function isAnyRouteRunning() {
@@ -1995,36 +2153,75 @@ export function mountDualAIGlassUI(bridge) {
     }
   }
 
-  function ensureHeldGroup() {
-    if (!heldGroup || !heldGroup.isConnected) {
-      heldGroup = svgEl("g", { class: "pkt-held-group" });
-      svgSky.appendChild(heldGroup);
+  function syncFiberBeam(seenBeams, id, d, famCls, { periodMs = 1760, phaseOffset = 0, withEcho = false } = {}) {
+    seenBeams.add(id);
+    const baseRec = wireBaseMap.get(id);
+    let rec = beamMap.get(id);
+    const gCls = `fiber-beam ${famCls}`;
+    if (!rec) {
+      const g = svgEl("g", { class: gCls });
+      const segs = BEAM_LENGTHS.map((L, idx) => {
+        const p = svgEl("path", {
+          d,
+          pathLength: "100",
+          class: `beam-seg seg-${idx}`,
+          "stroke-dasharray": `${L} 240`,
+          "stroke-dashoffset": String(L),
+        });
+        g.appendChild(p);
+        return p;
+      });
+      const echoEl = svgEl("circle", { r: "2.6", class: "beam-echo", opacity: "0" });
+      g.appendChild(echoEl);
+      const tipG = svgEl("g", { class: "beam-tip", opacity: "0" }, [
+        svgEl("circle", { r: "7.6", class: "beam-tip-halo" }),
+        svgEl("circle", { r: "2.8", class: "beam-tip-core" }),
+      ]);
+      g.appendChild(tipG);
+      svgFlows.appendChild(g);
+      let totalLen = 0;
+      const geomEl = (baseRec && baseRec.el) || segs[0];
+      try {
+        totalLen = geomEl.getTotalLength();
+      } catch (_) {}
+      rec = { g, gCls, segs, echoEl, tipG, d, totalLen, geomEl, periodMs, phaseOffset, withEcho };
+      beamMap.set(id, rec);
+      return;
     }
-    return heldGroup;
+    if (rec.gCls !== gCls) {
+      rec.g.setAttribute("class", gCls);
+      rec.gCls = gCls;
+    }
+    rec.periodMs = periodMs;
+    rec.phaseOffset = phaseOffset;
+    rec.withEcho = withEcho;
+    if (!withEcho) {
+      rec.echoEl.setAttribute("opacity", "0");
+    }
+    if (rec.d !== d) {
+      rec.d = d;
+      for (let i = 0; i < rec.segs.length; i++) {
+        rec.segs[i].setAttribute("d", d);
+      }
+      rec.geomEl = (baseRec && baseRec.el) || rec.segs[0];
+      try {
+        rec.totalLen = rec.geomEl.getTotalLength();
+      } catch (_) {
+        rec.totalLen = 0;
+      }
+    } else if (!rec.totalLen && baseRec && baseRec.el) {
+      rec.geomEl = baseRec.el;
+      try {
+        rec.totalLen = rec.geomEl.getTotalLength();
+      } catch (_) {}
+    }
   }
 
-  function syncHeldPorts(activePorts) {
-    const group = ensureHeldGroup();
-    const seen = new Set();
-    activePorts.forEach((pt, key) => {
-      seen.add(key);
-      let entry = heldDotsMap.get(key);
-      const tf = `translate(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})`;
-      if (!entry) {
-        const g = svgEl("g", { transform: tf });
-        g.appendChild(svgEl("circle", { r: "8.5", class: "pkt-held-halo" }));
-        g.appendChild(svgEl("circle", { r: "3.8", class: "pkt-held-core" }));
-        group.appendChild(g);
-        heldDotsMap.set(key, { g, tf });
-      } else if (entry.tf !== tf) {
-        entry.g.setAttribute("transform", tf);
-        entry.tf = tf;
-      }
-    });
-    for (const [key, entry] of heldDotsMap.entries()) {
-      if (!seen.has(key)) {
-        entry.g.remove();
-        heldDotsMap.delete(key);
+  function pruneBeamMap(seenBeams) {
+    for (const [id, rec] of beamMap.entries()) {
+      if (!seenBeams.has(id)) {
+        rec.g.remove();
+        beamMap.delete(id);
       }
     }
   }
@@ -2052,17 +2249,27 @@ export function mountDualAIGlassUI(bridge) {
     wireGeometry.hubCenter = { x: hxC, y: hyC };
 
     const seenBase = new Set();
-    const seenFlow = new Set();
+    const seenBeams = new Set();
     const activePorts = new Map();
+    const reduced = isReducedMotion();
 
     const a2hPts = makeCurvePoints(ax, ay, hxL, hyC, false);
     wireGeometry.agentToHub = a2hPts;
     const a2hD = curvePathD(a2hPts);
     const anyRunningNow = isAnyRouteRunning();
-    const a2hClass = anyRunningNow ? "wire-base lit" : !isIdleView() && state.events.length ? "wire-base done" : "wire-base";
+    const curViewRunning = !isIdleView() && (state.runId ? Boolean(state.running) : anyRunningNow);
+    const a2hClass = curViewRunning
+      ? "wire-base lit fam-default"
+      : !isIdleView() && state.events.length
+        ? "wire-base done"
+        : "wire-base";
     syncSvgPath(svgWires, wireBaseMap, seenBase, "a2h", a2hD, a2hClass);
-    if (anyRunningNow) {
-      syncSvgPath(svgFlows, wireFlowMap, seenFlow, "a2h", a2hD, "wire-flow");
+    if (curViewRunning && !reduced) {
+      syncFiberBeam(seenBeams, "a2h", a2hD, "fam-default", {
+        periodMs: 1520,
+        phaseOffset: 0,
+        withEcho: true,
+      });
     }
 
     wireGeometry.hubToAccts.clear();
@@ -2075,15 +2282,10 @@ export function mountDualAIGlassUI(bridge) {
         const busX = 10;
         const arB = ar.bottom - sr.top;
         const trunkStartY = Math.max(hyB, arB) + 8;
-        const hubDropPts = [
-          { x: hxC, y: hyB },
-          { x: hxC, y: trunkStartY },
-          { x: busX, y: trunkStartY },
-          { x: busX, y: trunkStartY + 10 },
-        ];
-        const hubDropD = curvePathD(hubDropPts);
+        const rCorner = 8;
+        const hubDropD = `M ${hxC.toFixed(1)} ${hyB.toFixed(1)} L ${hxC.toFixed(1)} ${(trunkStartY - rCorner).toFixed(1)} Q ${hxC.toFixed(1)} ${trunkStartY.toFixed(1)} ${(hxC - rCorner).toFixed(1)} ${trunkStartY.toFixed(1)} L ${(busX + rCorner).toFixed(1)} ${trunkStartY.toFixed(1)} Q ${busX.toFixed(1)} ${trunkStartY.toFixed(1)} ${busX.toFixed(1)} ${(trunkStartY + rCorner).toFixed(1)}`;
         const cardArr = Array.from(cards);
-        const anyActive = cardArr.some((c) => c.dataset.state === "active") || state.accts.some((a) => a.state === "active");
+        const anyActive = curViewRunning && (cardArr.some((c) => c.dataset.state === "active") || state.accts.some((a) => a.state === "active"));
         const anyDone = cardArr.some((c) => c.dataset.state === "done") || state.accts.some((a) => a.state === "done");
         syncSvgPath(
           svgWires,
@@ -2091,35 +2293,53 @@ export function mountDualAIGlassUI(bridge) {
           seenBase,
           "hub-drop",
           hubDropD,
-          anyActive ? "wire-base lit" : anyDone ? "wire-base done" : "wire-base"
+          anyActive ? "wire-base lit fam-default" : anyDone ? "wire-base done" : "wire-base"
         );
-        if (anyActive) syncSvgPath(svgFlows, wireFlowMap, seenFlow, "hub-drop", hubDropD, "wire-flow");
+        if (anyActive && !reduced) {
+          syncFiberBeam(seenBeams, "hub-drop", hubDropD, "fam-default", {
+            periodMs: 1640,
+            phaseOffset: 0.18,
+            withEcho: false,
+          });
+        }
 
-        cards.forEach((card) => {
+        cards.forEach((card, idx) => {
           const key = card.dataset.key || "";
+          const famCls = familyClass(card.dataset.family || "default");
           const cr = card.getBoundingClientRect();
           const tx = cr.left - sr.left;
           const ty = cr.top + cr.height / 2 - sr.top;
-          const pts = [
-            { x: busX, y: trunkStartY + 8 },
-            { x: busX, y: ty },
-            { x: busX + 6, y: ty },
-            { x: tx, y: ty },
-          ];
+          const branchStartY = trunkStartY + rCorner;
+          const rc = Math.min(rCorner, Math.max(2, (ty - branchStartY) * 0.45), Math.max(2, (tx - busX) * 0.45));
+          const d = `M ${busX.toFixed(1)} ${branchStartY.toFixed(1)} L ${busX.toFixed(1)} ${(ty - rc).toFixed(1)} Q ${busX.toFixed(1)} ${ty.toFixed(1)} ${(busX + rc).toFixed(1)} ${ty.toFixed(1)} L ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+          const pts = makeCurvePoints(hxC, hyB, tx, ty, true);
           wireGeometry.hubToAccts.set(key, pts);
-          const d = curvePathD(pts);
           const st = card.dataset.state || "standby";
-          const cls = st === "active" ? "wire-base lit" : st === "done" ? "wire-base done" : st === "error" ? "wire-base err" : "wire-base rest";
+          const cls =
+            st === "active" && curViewRunning
+              ? `wire-base lit ${famCls}`
+              : st === "done"
+                ? "wire-base done"
+                : st === "error"
+                  ? "wire-base err"
+                  : "wire-base rest";
           const id = `acct:${key}`;
           syncSvgPath(svgWires, wireBaseMap, seenBase, id, d, cls);
-          if (st === "active") {
-            syncSvgPath(svgFlows, wireFlowMap, seenFlow, id, d, "wire-flow");
+          if (st === "active" && curViewRunning) {
             activePorts.set(key, { x: tx + 1, y: ty });
+            if (!reduced) {
+              syncFiberBeam(seenBeams, id, d, famCls, {
+                periodMs: BRANCH_PERIODS[idx % BRANCH_PERIODS.length],
+                phaseOffset: (idx * 0.37) % 1,
+                withEcho: true,
+              });
+            }
           }
         });
       } else {
-        cards.forEach((card) => {
+        cards.forEach((card, idx) => {
           const key = card.dataset.key || "";
+          const famCls = familyClass(card.dataset.family || "default");
           const cr = card.getBoundingClientRect();
           const tx = cr.left - sr.left;
           const ty = cr.top + cr.height / 2 - sr.top;
@@ -2128,8 +2348,8 @@ export function mountDualAIGlassUI(bridge) {
           const d = curvePathD(pts);
           const st = card.dataset.state || "standby";
           const cls =
-            st === "active"
-              ? "wire-base lit"
+            st === "active" && curViewRunning
+              ? `wire-base lit ${famCls}`
               : st === "done"
                 ? "wire-base done"
                 : st === "error"
@@ -2137,19 +2357,24 @@ export function mountDualAIGlassUI(bridge) {
                   : "wire-base rest";
           const id = `acct:${key}`;
           syncSvgPath(svgWires, wireBaseMap, seenBase, id, d, cls);
-          if (st === "active") {
-            syncSvgPath(svgFlows, wireFlowMap, seenFlow, id, d, "wire-flow");
+          if (st === "active" && curViewRunning) {
             activePorts.set(key, { x: tx + 1, y: ty });
+            if (!reduced) {
+              syncFiberBeam(seenBeams, id, d, famCls, {
+                periodMs: BRANCH_PERIODS[idx % BRANCH_PERIODS.length],
+                phaseOffset: (idx * 0.37) % 1,
+                withEcho: true,
+              });
+            }
           }
         });
       }
     }
 
     pruneSvgMap(wireBaseMap, seenBase);
-    pruneSvgMap(wireFlowMap, seenFlow);
+    pruneBeamMap(seenBeams);
     wireGeometry.acctPorts = activePorts;
-    syncHeldPorts(anyRunningNow ? activePorts : new Map());
-    if (anyRunningNow) ensureAnimLoop();
+    if (curViewRunning) ensureAnimLoop();
   }
 
   function spawnHubShock(variant = "forward") {
@@ -2198,70 +2423,6 @@ export function mountDualAIGlassUI(bridge) {
     ensureAnimLoop();
   }
 
-  function fireLiveRelayPulse(now) {
-    lastHeartbeatMs = now;
-    if (isIdleView() || isReducedMotion()) return;
-    const a2h = wireGeometry.agentToHub;
-    const activeKeys =
-      wireGeometry.acctPorts.size > 0
-        ? Array.from(wireGeometry.acctPorts.keys())
-        : state.accts.filter((a) => a.state === "active").map((a) => a.key);
-    if (!activeKeys.length && wireGeometry.hubToAccts.size > 0) {
-      const firstKey = wireGeometry.hubToAccts.keys().next().value;
-      if (firstKey) activeKeys.push(firstKey);
-    }
-
-    liveOrbBeat += 1;
-    if (liveOrbBeat % 2 === 1) {
-      // Forward request relay: solid blue comet orb Agent -> Hub -> Active Model(s)
-      if (a2h) {
-        spawnOrb(a2h, {
-          durationMs: 540,
-          variant: "forward",
-          reverse: false,
-          onArrive: () => {
-            spawnHubShock("forward");
-            activeKeys.forEach((k) => {
-              const pts = wireGeometry.hubToAccts.get(k);
-              if (pts) spawnOrb(pts, { durationMs: 650, variant: "forward", reverse: false });
-            });
-          },
-        });
-      } else {
-        activeKeys.forEach((k) => {
-          const pts = wireGeometry.hubToAccts.get(k);
-          if (pts) spawnOrb(pts, { durationMs: 650, variant: "forward", reverse: false });
-        });
-      }
-    } else {
-      // Streaming response relay: Magpie-style hollow emerald ring Model -> Hub -> Agent
-      if (activeKeys.length) {
-        let relayedBack = false;
-        activeKeys.forEach((k) => {
-          const pts = wireGeometry.hubToAccts.get(k);
-          if (!pts) return;
-          const shouldRelay = !relayedBack;
-          relayedBack = true;
-          spawnOrb(pts, {
-            durationMs: 760,
-            variant: "back",
-            reverse: true,
-            onArrive: shouldRelay
-              ? () => {
-                  spawnHubShock("back");
-                  if (wireGeometry.agentToHub) {
-                    spawnOrb(wireGeometry.agentToHub, { durationMs: 600, variant: "back", reverse: true });
-                  }
-                }
-              : null,
-          });
-        });
-      } else if (a2h) {
-        spawnOrb(a2h, { durationMs: 600, variant: "back", reverse: true });
-      }
-    }
-  }
-
   function ensureAnimLoop() {
     if (animRaf) return;
     if (document.hidden || state.collapsed || state.view !== "route") return;
@@ -2269,41 +2430,76 @@ export function mountDualAIGlassUI(bridge) {
   }
 
   function animStep(now) {
+    // Clear animRaf upfront so an unexpected SVG geometry exception can NEVER permanently deadlock ensureAnimLoop()!
+    animRaf = null;
     if (document.hidden || state.collapsed || state.view !== "route") {
       activeOrbs.splice(0).forEach((o) => o.g.remove());
       activeShocks.splice(0).forEach((s) => s.el.remove());
-      animRaf = null;
       return;
     }
 
-    const runningNow = isAnyRouteRunning() && !isIdleView();
+    const runningNow = !isIdleView() && (state.runId ? Boolean(state.running) : isAnyRouteRunning());
     const reduced = isReducedMotion();
 
-    // 15fps throttled phase updates (Magpie pattern: zero 60fps stroke-dashoffset CPU burn)
-    if (runningNow && !reduced && now - lastSlowTickMs >= 66) {
-      lastSlowTickMs = now;
-      // 8px dash cycle (3 5) at 24px/s => 333.33ms per cycle
-      const dashOffset = -(((now % 333.33) / 333.33) * 8);
-      svgFlows.style.setProperty("--rt-dash", `${dashOffset.toFixed(2)}px`);
-      if (heldGroup && heldDotsMap.size > 0) {
-        // 1200ms cosine breathing opacity (0.45 <-> 1.0)
-        const breath = 0.45 + 0.55 * (0.5 + 0.5 * Math.cos((now / 1200) * Math.PI * 2));
-        heldGroup.setAttribute("opacity", breath.toFixed(2));
+    // 60fps silky tapered fiber-optic beams + leading specular sparks + return response echo
+    if (runningNow && !reduced && beamMap.size > 0) {
+      for (const rec of beamMap.values()) {
+        const uRaw = ((now / rec.periodMs + rec.phaseOffset) % 1 + 1) % 1;
+        const uQuad = uRaw < 0.5 ? 2 * uRaw * uRaw : 1 - Math.pow(-2 * uRaw + 2, 2) / 2;
+        const u = 0.55 * uRaw + 0.45 * uQuad;
+        const pos = u * 134;
+        for (let i = 0; i < rec.segs.length; i++) {
+          const offset = BEAM_LENGTHS[i] - pos;
+          rec.segs[i].setAttribute("stroke-dashoffset", offset.toFixed(2));
+        }
+        try {
+          if (!rec.totalLen && rec.geomEl && rec.geomEl.isConnected) {
+            rec.totalLen = rec.geomEl.getTotalLength();
+          }
+          if (rec.totalLen > 0 && rec.geomEl && rec.geomEl.isConnected) {
+            if (pos > 1.5 && pos < 99.2) {
+              const frac = Math.max(0, Math.min(1, pos / 100));
+              const pt = rec.geomEl.getPointAtLength(frac * rec.totalLen);
+              const tipAlpha = Math.min(1, (pos - 1.5) / 8.5, (99.2 - pos) / 7.5);
+              rec.tipG.setAttribute("transform", `translate(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})`);
+              rec.tipG.setAttribute("opacity", Math.max(0, tipAlpha).toFixed(2));
+            } else {
+              rec.tipG.setAttribute("opacity", "0");
+            }
+            if (rec.withEcho) {
+              const eRaw = ((now / (rec.periodMs * 1.24) + rec.phaseOffset + 0.52) % 1 + 1) % 1;
+              const eEased = (1 - Math.cos(Math.PI * eRaw)) / 2;
+              const eFrac = 1 - eEased;
+              const ePt = rec.geomEl.getPointAtLength(eFrac * rec.totalLen);
+              const eAlpha = Math.sin(Math.PI * eRaw) * 0.72;
+              rec.echoEl.setAttribute("cx", ePt.x.toFixed(1));
+              rec.echoEl.setAttribute("cy", ePt.y.toFixed(1));
+              rec.echoEl.setAttribute("opacity", Math.max(0, eAlpha).toFixed(2));
+            }
+          } else {
+            rec.tipG.setAttribute("opacity", "0");
+            rec.echoEl.setAttribute("opacity", "0");
+          }
+        } catch (_) {
+          rec.totalLen = 0;
+          rec.tipG.setAttribute("opacity", "0");
+          rec.echoEl.setAttribute("opacity", "0");
+        }
       }
     }
 
-    // Continuous living relay beat every 920ms while active (fires immediately on first active frame)
-    if (runningNow && !reduced && (lastHeartbeatMs === 0 || now - lastHeartbeatMs >= 920)) {
-      fireLiveRelayPulse(now);
+    // Gentle periodic Hub ripple every 3.4s while actively collaborating
+    if (runningNow && !reduced && (lastHeartbeatMs === 0 || now - lastHeartbeatMs >= 3400)) {
+      lastHeartbeatMs = now;
+      spawnHubShock("forward");
     } else if (!runningNow) {
       lastHeartbeatMs = 0;
     }
 
-    // 60fps smooth comet orbs
+    // 60fps event-driven discrete comet orbs (on worker start / finish / error)
     for (let i = activeOrbs.length - 1; i >= 0; i--) {
       const o = activeOrbs[i];
       const rawT = Math.min(1, (now - o.start) / o.durationMs);
-      // Magpie cosine ease-in-out glide
       const eased = (1 - Math.cos(Math.PI * rawT)) / 2;
       const pos = evalCubic(o.pts[0], o.pts[1], o.pts[2], o.pts[3], eased);
       const tTail = Math.max(0, eased - 0.34);
@@ -2324,9 +2520,9 @@ export function mountDualAIGlassUI(bridge) {
       const s = activeShocks[i];
       const rawT = Math.min(1, (now - s.start) / s.durationMs);
       const eased = 1 - Math.pow(1 - rawT, 3);
-      const radius = 22 + 38 * eased;
-      const alpha = (1 - rawT) * 0.62;
-      const sw = 2.1 - 1.5 * rawT;
+      const radius = 24 + 34 * eased;
+      const alpha = (1 - rawT) * 0.42;
+      const sw = 1.8 - 1.3 * rawT;
       s.el.setAttribute("r", radius.toFixed(1));
       s.el.setAttribute("opacity", Math.max(0, alpha).toFixed(2));
       s.el.setAttribute("stroke-width", Math.max(0.4, sw).toFixed(2));
@@ -2343,8 +2539,12 @@ export function mountDualAIGlassUI(bridge) {
     }
   }
 
+  function canRunStageEffects(live = true) {
+    return Boolean(live && !document.hidden && !state.collapsed && state.view === "route" && !isReducedMotion());
+  }
+
   function pulseNode(nodeEl) {
-    if (!nodeEl) return;
+    if (!nodeEl || !canRunStageEffects(true)) return;
     nodeEl.classList.remove("tick");
     requestAnimationFrame(() => nodeEl.classList.add("tick"));
     nodeEl.addEventListener("animationend", () => nodeEl.classList.remove("tick"), { once: true });
@@ -2352,7 +2552,7 @@ export function mountDualAIGlassUI(bridge) {
 
   let wireRafPending = false;
   function scheduleRedrawWires() {
-    if (wireRafPending) return;
+    if (wireRafPending || document.hidden || state.collapsed || state.view !== "route") return;
     wireRafPending = true;
     requestAnimationFrame(() => {
       wireRafPending = false;
@@ -3042,6 +3242,9 @@ export function mountDualAIGlassUI(bridge) {
     } else if (ev.type === "run.error") {
       state.running = false;
       state.phase = "verify";
+      state.accts.forEach((a) => {
+        if (a.state === "active") a.state = "error";
+      });
       if (live && state.view === "settings") scheduleMemoryStatsRefresh();
       state.steps.push({
         id: `s-${seq}`,
@@ -3053,7 +3256,7 @@ export function mountDualAIGlassUI(bridge) {
         files: ev.files || [],
         response: "",
       });
-      if (live) {
+      if (canRunStageEffects(live)) {
         requestAnimationFrame(() => spawnOrb(wireGeometry.agentToHub, { durationMs: 760, variant: "error", reverse: true }));
       }
     }
@@ -3194,17 +3397,102 @@ export function mountDualAIGlassUI(bridge) {
     const isErr = !anyRunning && state.events.some((e) => e.type === "run.error");
     capsuleBar.classList.toggle("is-running", anyRunning);
     capsuleBar.classList.toggle("is-err", isErr);
-    capsuleDot.className = "rt-livedot" + (anyRunning ? " pulsing" : isErr ? " error" : "");
-    const activeAcct = state.accts.find((a) => a.state === "active") || state.accts[0];
-    capsuleTitle.textContent =
-      runningSessions.length >= 2
-        ? `${runningSessions.length} ${t("multiLive")}`
-        : anyRunning
-          ? `${activeAcct ? activeAcct.displayName : t("hubWorking")}`
-          : `Dual AI · ${t("waitingTitle")}`;
-    capsuleMeta.textContent = anyRunning
-      ? fmtDuration(state.elapsedSec)
-      : `${state.metrics.requests || 0} ${t("statRequests")}`;
+
+    const activeAccts = state.accts.filter((a) => a.state === "active");
+    const displayAccts = activeAccts.length
+      ? activeAccts
+      : anyRunning && state.accts.length
+        ? [state.accts[0]]
+        : [];
+    const famList = displayAccts.slice(0, 3).map((a) => inferModelFamily(a.key, a.model, a.displayName));
+    if (anyRunning && famList.length === 0) {
+      const arMeta = runningSessions[0];
+      famList.push(arMeta ? inferModelFamily(arMeta.node, arMeta.model, arMeta.leader) : "default");
+    }
+    const leadFamCls = familyClass(famList[0] || "default");
+    capsuleBar.classList.toggle("fam-gemini", leadFamCls === "fam-gemini");
+    capsuleBar.classList.toggle("fam-claude", leadFamCls === "fam-claude");
+    capsuleBar.classList.toggle("fam-codex", leadFamCls === "fam-codex");
+    capsuleBar.classList.toggle("fam-default", leadFamCls === "fam-default");
+
+    // Left: Brand mini-emblem when idle, Jewel Constellation Orbs when running (in-place update, zero animation reset!)
+    capsuleBrand.classList.toggle("hidden", anyRunning);
+    capsuleBrandDot.classList.toggle("is-err", isErr);
+    capsuleOrbs.classList.toggle("hidden", !anyRunning);
+    capsuleOrbs.classList.toggle("is-single", famList.length <= 1);
+    for (let i = 0; i < capsuleOrbSlots.length; i++) {
+      const slot = capsuleOrbSlots[i];
+      if (anyRunning && i < famList.length) {
+        const cls = `capsule-orb ${familyClass(famList[i])}`;
+        if (slot.className !== cls) slot.className = cls;
+      } else if (!slot.classList.contains("hidden")) {
+        slot.className = "capsule-orb hidden";
+      }
+    }
+
+    // Center: 2-line Dynamic Island Title + Phase/Context Subtitle
+    let nextTitle = "Dual AI Swarm";
+    let nextSub = "";
+    if (runningSessions.length >= 2) {
+      nextTitle = `${runningSessions.length} ${t("multiLive")}`;
+      const curLead = displayAccts[0] ? displayAccts[0].displayName : state.leader || "Swarm";
+      nextSub = `${curLead} · ${L("多路调度中", "Multi-routing")}`;
+    } else if (anyRunning) {
+      if (activeAccts.length >= 2) {
+        nextTitle = L(`${activeAccts.length} 模型并行协作`, `${activeAccts.length} Models Active`);
+        const famNames = Array.from(
+          new Set(
+            activeAccts.map((a) => {
+              const f = inferModelFamily(a.key, a.model, a.displayName);
+              return f === "gemini" ? "Gemini" : f === "claude" ? "Claude" : f === "codex" ? "Codex" : a.displayName;
+            })
+          )
+        );
+        const phaseWord =
+          state.mode === "debate"
+            ? L("盲评", "Debate")
+            : state.phase === "verify"
+              ? L("核验", "Verify")
+              : L("协同", "Swarm");
+        nextSub = [phaseWord, famNames.join(" · ")].filter(Boolean).join(" · ");
+      } else {
+        const primary = displayAccts[0];
+        nextTitle = primary ? primary.displayName : t("hubWorking");
+        nextSub =
+          state.source === "chat"
+            ? L("日常对话同步中", "Live chat sync")
+            : state.source === "gateway"
+              ? L("三协议网关代理中", "Gateway proxying")
+              : state.phase === "route"
+                ? L("智能选型路由中", "Smart routing")
+                : state.phase === "review"
+                  ? L("深度审查与复核中", "Deep reviewing")
+                  : state.phase === "verify"
+                    ? L("验证与收尾中", "Verifying")
+                    : L("推理思考中", "Thinking");
+      }
+    } else if (isErr) {
+      nextTitle = L("上次协作存在异常", "Last Run Had Error");
+      nextSub = L("点击展开查看详情", "Click to inspect");
+    } else {
+      nextTitle = "Dual AI Swarm";
+      const gwOk = Boolean(state.runtime && state.runtime.gateway && state.runtime.gateway.running);
+      const reqs = state.metrics.requests || 0;
+      nextSub = gwOk
+        ? reqs > 0
+          ? L(`网关在线 · ${reqs} 请求`, `Gateway Live · ${reqs} reqs`)
+          : L("网关在线 · 随时待命", "Gateway Live · Standby")
+        : reqs > 0
+          ? L(`就绪 · 已处理 ${reqs} 请求`, `Ready · ${reqs} reqs`)
+          : L("就绪待命 · 点击展开", "Standby · Click to expand");
+    }
+    if (capsuleTitle.textContent !== nextTitle) capsuleTitle.textContent = nextTitle;
+    if (capsuleSub.textContent !== nextSub) capsuleSub.textContent = nextSub;
+
+    // Right: Dynamic Island Equalizer Wave + Tabular Timer
+    capsuleEq.classList.toggle("hidden", !anyRunning);
+    const nextMeta = anyRunning ? fmtDuration(state.elapsedSec) : isErr ? "!" : L("待命", "Idle");
+    if (capsuleMeta.textContent !== nextMeta) capsuleMeta.textContent = nextMeta;
   }
 
   function renderRouteCard() {
@@ -3212,8 +3500,9 @@ export function mountDualAIGlassUI(bridge) {
     const multiLive = state.viewMode === "live" && runningSessions.length >= 2;
     const anyRunning = state.running || (state.viewMode === "live" && runningSessions.length > 0);
     const idle = isIdleView();
-    const isErr = !anyRunning && state.events.some((e) => e.type === "run.error");
-    const isDone = !anyRunning && !idle && !isErr;
+    const cardRunning = !idle && (state.runId ? Boolean(state.running) : anyRunning);
+    const isErr = !cardRunning && state.events.some((e) => e.type === "run.error");
+    const isDone = !cardRunning && !idle && !isErr;
 
     // Multi-Session Concurrent Dialog Strip (Workspace · Dialog Title pills — keyed DOM diff, NEVER jumps!)
     sessionsBar.classList.toggle("show", multiLive);
@@ -3331,7 +3620,7 @@ export function mountDualAIGlassUI(bridge) {
     } else {
       const isChat = state.source === "chat";
       const isGw = state.source === "gateway";
-      rtTitle.textContent = anyRunning
+      rtTitle.textContent = cardRunning
         ? isChat
           ? t("titleChatRun")
           : isGw
@@ -3368,7 +3657,7 @@ export function mountDualAIGlassUI(bridge) {
       rtSubToggle.className = "rt-sub-toggle" + (isLongBrief ? "" : " hidden");
       rtSubToggle.textContent = state.briefExpanded ? `⌃ ${t("collapseBrief")}` : `${t("expandBrief")} ›`;
       rtPhaseBadge.className = "rt-phase-badge show" + (isDone ? " done" : isErr ? " error" : "");
-      rtPhaseBadge.textContent = anyRunning
+      rtPhaseBadge.textContent = cardRunning
         ? String(state.phase || "live").toUpperCase()
         : isErr
           ? "ERROR"
@@ -3376,7 +3665,7 @@ export function mountDualAIGlassUI(bridge) {
       rtTimer.textContent = fmtDuration(state.elapsedSec);
       rtTimer.classList.add("show");
       clearBtn.textContent = t("clearToIdle");
-      clearBtn.style.display = anyRunning ? "none" : "inline-flex";
+      clearBtn.style.display = cardRunning ? "none" : "inline-flex";
     }
 
     expandBtn.textContent = state.expanded ? `⌃ ${t("collapse")}` : `↕ ${t("expand")}`;
@@ -3616,12 +3905,13 @@ export function mountDualAIGlassUI(bridge) {
           ? L(`${pCnt} 渠道 · ${mCnt} 模型`, `${pCnt} providers · ${mCnt} models`)
           : fallbackSub;
     }
-    hubNode.classList.toggle("running", anyRunning);
+    hubNode.classList.toggle("running", cardRunning);
     if (idle) {
       hubPillEl.className = "rt-hub-pill";
+      hubPillWaveEl.classList.add("hidden");
     } else {
       hubPillEl.className = "rt-hub-pill show";
-      hubPillEl.textContent = anyRunning
+      const pillLabel = cardRunning
         ? state.source === "chat"
           ? L("对话同步中", "Syncing")
           : state.source === "gateway"
@@ -3632,6 +3922,8 @@ export function mountDualAIGlassUI(bridge) {
         : isErr
           ? t("hubError")
           : t("hubDone");
+      if (hubPillTxtEl.textContent !== pillLabel) hubPillTxtEl.textContent = pillLabel;
+      hubPillWaveEl.classList.toggle("hidden", !cardRunning);
     }
 
     // Right Column: Incremental DOM reuse by stable account key so active CSS animations NEVER reset!
@@ -3685,13 +3977,15 @@ export function mountDualAIGlassUI(bridge) {
       sortedList.forEach((a, idx) => {
         const key = String(a.key || `acct-${idx}`);
         seenKeys.add(key);
+        const fam = inferModelFamily(a.key, a.model, a.displayName);
+        const famCls = familyClass(fam);
         const expandableStep = [...state.steps]
           .reverse()
           .find((s) => s.acctKey === a.key && (s.response || (s.files && s.files.length)));
         const hasExpandable = Boolean(expandableStep);
         const statusText =
           a.state === "active"
-            ? L("推理中…", "Thinking…")
+            ? L("推理中", "Thinking")
             : a.state === "done"
               ? `✓ ${fmtMs(a.durationMs) || L("完成", "Done")}`
               : a.state === "error"
@@ -3711,10 +4005,12 @@ export function mountDualAIGlassUI(bridge) {
           const subBadgeEl = el("span", { class: "acct-sub-badge hidden", text: L("子代理", "Sub") });
           const mdlEl = el("span", { class: "acct-mdl hidden" });
           const tagEl = el("span", { class: "acct-tag hidden" });
-          const statusEl = el("span", { class: "acct-status tabular" });
+          const statusTxtEl = el("span", { class: "acct-status-txt" });
+          const statusWaveEl = createThinkWave(true);
+          const statusEl = el("span", { class: "acct-status tabular" }, [statusTxtEl, statusWaveEl]);
           const whyEl = el("div", { class: "acct-why hidden" });
           const topEl = el("div", { class: "rt-acct-top" }, [dotEl, nameEl, subBadgeEl, mdlEl, tagEl, statusEl]);
-          const li = el("li", { class: "rt-acct", dataset: { key, state: a.state } }, [topEl, whyEl]);
+          const li = el("li", { class: "rt-acct", dataset: { key, state: a.state, family: fam } }, [topEl, whyEl]);
           li.addEventListener("click", () => {
             if (li._onExpand) li._onExpand();
           });
@@ -3724,11 +4020,11 @@ export function mountDualAIGlassUI(bridge) {
               li._onExpand();
             }
           });
-          rec = { li, nameEl, subBadgeEl, mdlEl, tagEl, statusEl, whyEl };
+          rec = { li, nameEl, subBadgeEl, mdlEl, tagEl, statusTxtEl, statusWaveEl, whyEl };
           acctNodeMap.set(key, rec);
         }
 
-        const { li, nameEl, subBadgeEl, mdlEl, tagEl, statusEl, whyEl } = rec;
+        const { li, nameEl, subBadgeEl, mdlEl, tagEl, statusTxtEl, statusWaveEl, whyEl } = rec;
         li._onExpand = hasExpandable
           ? () => {
               if (state.openSteps.has(expandableStep.id)) state.openSteps.delete(expandableStep.id);
@@ -3738,6 +4034,12 @@ export function mountDualAIGlassUI(bridge) {
           : null;
 
         if (li.dataset.state !== a.state) li.dataset.state = a.state;
+        if (li.dataset.family !== fam) li.dataset.family = fam;
+        li.classList.toggle("fam-gemini", famCls === "fam-gemini");
+        li.classList.toggle("fam-claude", famCls === "fam-claude");
+        li.classList.toggle("fam-codex", famCls === "fam-codex");
+        li.classList.toggle("fam-default", famCls === "fam-default");
+        li.style.setProperty("--acct-delay", `${(idx * -0.73).toFixed(2)}s`);
         li.classList.toggle("now", a.state === "active");
         li.classList.toggle("done", a.state === "done");
         li.classList.toggle("err", a.state === "error");
@@ -3778,7 +4080,8 @@ export function mountDualAIGlassUI(bridge) {
         const showTag = Boolean(errBadge && a.state === "error");
         tagEl.classList.toggle("hidden", !showTag);
         if (showTag && tagEl.textContent !== errBadge) tagEl.textContent = errBadge;
-        if (statusEl.textContent !== statusText) statusEl.textContent = statusText;
+        if (statusTxtEl.textContent !== statusText) statusTxtEl.textContent = statusText;
+        statusWaveEl.classList.toggle("hidden", a.state !== "active");
         whyEl.classList.toggle("hidden", !subLineText);
         if (subLineText && whyEl.textContent !== subLineText) {
           whyEl.textContent = subLineText;
@@ -3860,7 +4163,7 @@ export function mountDualAIGlassUI(bridge) {
     );
 
     renderCapsule();
-    requestAnimationFrame(() => redrawWires());
+    scheduleRedrawWires();
   }
 
   function renderSteps() {
@@ -3877,6 +4180,7 @@ export function mountDualAIGlassUI(bridge) {
       const hasBody = Boolean(step.response || (step.files && step.files.length) || longStepText);
       const isOpen = hasBody && state.openSteps.has(step.id);
       const icoChar = step.kind === "ok" ? "✓" : step.kind === "bad" ? "!" : step.kind === "wait" ? "●" : "→";
+      const stepFamCls = familyClass(inferModelFamily(step.acctKey || "", step.meta || "", whoText || ""));
       const li = el("li", { class: "rt-step" + (hasBody ? " clickable" : "") + (isOpen ? " open" : "") }, [
         el(
           "div",
@@ -3891,7 +4195,7 @@ export function mountDualAIGlassUI(bridge) {
               : undefined,
           },
           [
-            el("span", { class: `step-ico ${step.kind}`, text: icoChar }),
+            el("span", { class: `step-ico ${step.kind} ${stepFamCls}`, text: icoChar }),
             el("div", { class: "step-main" }, [
               el("span", { class: "step-who", text: whoText }),
               el("span", { class: "step-text", text: cleanStepText }),
@@ -3932,123 +4236,6 @@ export function mountDualAIGlassUI(bridge) {
     const prevHistList = expandBody.querySelector(".history-list");
     const prevHistScroll = prevHistList ? prevHistList.scrollTop : 0;
     expandBtn.textContent = state.expanded ? `⌃ ${t("collapse")}` : `↕ ${t("expand")}`;
-
-    // Goal Convergence Strip (only visible when a Goal closed-loop run is active/replayed)
-    const idle = state.idleForced || (!state.running && !state.accts.length && !state.steps.length);
-    const gs = !idle && state.goalState ? state.goalState : null;
-    goalStripWrap.textContent = "";
-    goalStripWrap.classList.toggle("hidden", !gs);
-    if (gs) {
-      const crits = Array.isArray(gs.criteria) ? gs.criteria : [];
-      const verifiedCritCount = crits.filter((c) => String(c.state || "").toLowerCase() === "verified").length;
-      const vState = String(gs.verify_state || "unverified").toLowerCase();
-      const vLabels = {
-        verified: crits.length > 0
-          ? L(`✓ 已实测 ${verifiedCritCount}/${crits.length}`, `✓ VERIFIED ${verifiedCritCount}/${crits.length}`)
-          : L("✓ 已实测", "✓ VERIFIED"),
-        partial: crits.length > 0
-          ? L(`◐ 部分实测 ${verifiedCritCount}/${crits.length}`, `◐ PARTIAL ${verifiedCritCount}/${crits.length}`)
-          : L("◐ 部分实测", "◐ PARTIAL"),
-        attested: L("◌ 外部声明", "◌ ATTESTED"),
-        stale: L("↻ 证据过期", "↻ STALE"),
-        failed: L("! 实测失败", "! FAILED"),
-        unverified: L("◌ 仅合议·未实测", "◌ UNVERIFIED"),
-      };
-      const bObj = gs.budget || {};
-      const remPct = typeof bObj.remaining_pct === "number" ? Math.round(bObj.remaining_pct) : null;
-      const roundTxt = gs.round ? `R${gs.round}/${gs.max_rounds || 2}` : "";
-      const dissentCnt = safeNum(gs.dissent_count);
-      const headRow = el(
-        "div",
-        {
-          class: "goal-strip-head",
-          role: "button",
-          tabindex: "0",
-          onClick: () => {
-            state.goalDrawerOpen = !state.goalDrawerOpen;
-            renderRouteCard();
-          },
-          onKeydown: (e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              state.goalDrawerOpen = !state.goalDrawerOpen;
-              renderRouteCard();
-            }
-          },
-        },
-        [
-          el("div", { class: "goal-strip-left" }, [
-            el("span", {
-              class: "goal-lvl-chip",
-              text: `${gs.capability_level || "L2"}${gs.capability_label ? ` · ${gs.capability_label}` : ""}`,
-            }),
-            el("span", {
-              class: "verify-chip",
-              dataset: { v: vState },
-              text: vLabels[vState] || vLabels.unverified,
-            }),
-          ]),
-          el("div", { class: "goal-strip-right tabular" }, [
-            roundTxt ? el("span", { text: roundTxt }) : null,
-            dissentCnt > 0 ? el("span", { text: L(`分歧 ${dissentCnt}`, `Dissent ${dissentCnt}`) }) : null,
-            remPct !== null ? el("span", { text: L(`余 ${remPct}%`, `${remPct}% left`) }) : null,
-            el("span", { text: state.goalDrawerOpen ? "⌃" : "⌄" }),
-          ]),
-        ]
-      );
-      goalStripWrap.appendChild(headRow);
-      if (crits.length) {
-        goalStripWrap.appendChild(
-          el(
-            "div",
-            { class: "goal-seg-bar" },
-            crits.map((c) => {
-              const cs = String(c.state || "unverified").toLowerCase();
-              return el("span", {
-                class: "goal-seg",
-                dataset: { s: cs },
-                title: `${c.id} (${c.severity || "P0"}): ${c.desc || ""} [${cs.toUpperCase()}]`,
-              });
-            })
-          )
-        );
-      }
-      if (state.goalDrawerOpen) {
-        const drawer = el("div", { class: "goal-drawer" });
-        crits.forEach((c) => {
-          const cs = String(c.state || "unverified").toLowerCase();
-          const ico = cs === "verified" ? "✓" : cs === "failed" ? "!" : cs === "stale" ? "↻" : "◌";
-          drawer.appendChild(
-            el("div", { class: "goal-crit-row" }, [
-              el("span", { class: "goal-crit-id tabular", text: `${ico} ${c.id}` }),
-              el("span", { class: "goal-crit-desc", text: c.desc || "" }),
-            ])
-          );
-        });
-        if (vState !== "verified") {
-          drawer.appendChild(
-            el("div", { class: "goal-dissent-box" }, [
-              el("strong", { text: L("透明披露：", "Disclosure:") }),
-              el("span", {
-                text: L(
-                  "当前结论尚未通过本地终端 HOST_EXEC 实测验证；请在宿主终端执行 dual-ai goal verify 完成实测闭环。",
-                  "Not yet verified by trusted local HOST_EXEC; run `dual-ai goal verify` locally to close the loop."
-                ),
-              }),
-            ])
-          );
-        }
-        if (Array.isArray(gs.dissents) && gs.dissents.length) {
-          drawer.appendChild(
-            el("div", { class: "goal-dissent-box" }, [
-              el("strong", { text: L("保留分歧：", "Preserved Dissent:") }),
-              el("span", { text: gs.dissents.join(" · ") }),
-            ])
-          );
-        }
-        goalStripWrap.appendChild(drawer);
-      }
-    }
     rtCard.classList.toggle("is-expanded", state.expanded);
     expandPane.classList.toggle("open", state.expanded);
     if (!state.expanded) return;
@@ -8893,6 +9080,7 @@ export function mountDualAIGlassUI(bridge) {
     if (rev > 0) state.activeRunsRev = rev;
     if (Array.isArray(payload.runs)) {
       state.activeRuns = payload.runs;
+      syncDisplayedRunCompletionFromActiveRuns();
     }
     const nextFocused = String(payload.focused_run_id || "");
     if (nextFocused) state.focusedRunId = nextFocused;
@@ -8919,6 +9107,20 @@ export function mountDualAIGlassUI(bridge) {
     }
     renderTopbar();
     renderRouteCard();
+  }
+
+  function syncDisplayedRunCompletionFromActiveRuns() {
+    if (state.viewMode !== "live" || !state.running || !state.runId) return false;
+    const match = (state.activeRuns || []).find((r) => r && r.run_id === state.runId);
+    if (match && match.status && match.status !== "running") {
+      state.running = false;
+      const finalAcctState = match.status === "error" ? "error" : "done";
+      state.accts.forEach((a) => {
+        if (a.state === "active") a.state = finalAcctState;
+      });
+      return true;
+    }
+    return false;
   }
 
   // ---- Data Application Helpers ----
@@ -8985,6 +9187,7 @@ export function mountDualAIGlassUI(bridge) {
         state.activeRuns = snap.active_runs;
         if (typeof snap.active_runs_revision === "number") state.activeRunsRev = snap.active_runs_revision;
         if (snap.focused_run_id) state.focusedRunId = String(snap.focused_run_id);
+        syncDisplayedRunCompletionFromActiveRuns();
         routeDirty = true;
       }
     }
@@ -9267,6 +9470,9 @@ export function mountDualAIGlassUI(bridge) {
       state.elapsedSec = Math.max(state.elapsedSec, (Date.now() - state.startedLocalMs) / 1000);
       rtTimer.textContent = fmtDuration(state.elapsedSec);
       capsuleMeta.textContent = fmtDuration(state.elapsedSec);
+    } else if (!state.running && runningSessions.length > 0 && runningSessions[0].started_at) {
+      const liveSec = Math.max(0, Date.now() / 1000 - Number(runningSessions[0].started_at));
+      capsuleMeta.textContent = fmtDuration(liveSec);
     }
     if (runningSessions.length >= 2) {
       const nowSec = Date.now() / 1000;
@@ -9293,45 +9499,10 @@ export function mountDualAIGlassUI(bridge) {
     { passive: true }
   );
 
-  if (window.matchMedia) {
-    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
-      if (state.themePref === "auto") applyTheme();
-    });
-  }
-
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
-      requestAnimationFrame(() => {
-        redrawWires();
-        if (isAnyRouteRunning()) ensureAnimLoop();
-      });
-    }
-  });
-
-  document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape") return;
-    if (state.confirmResetUsage) {
-      e.stopPropagation();
-      state.confirmResetUsage = false;
-      renderSettings();
-    } else if (state.confirmDeleteId) {
-      e.stopPropagation();
-      state.confirmDeleteId = "";
-      renderSettings();
-    } else if (state.view === "settings") {
-      if (state.providerForm) {
-        state.providerForm = null;
-        state.probeResult = null;
-        renderSettings();
-      } else {
-        toggleSettings(false);
-      }
-    } else if (state.expanded) {
-      state.expanded = false;
-      renderExpandPane();
-    } else if (state.briefExpanded) {
-      state.briefExpanded = false;
-      renderRouteCard();
+      scheduleRedrawWires();
+      if (isAnyRouteRunning()) ensureAnimLoop();
     }
   });
 
@@ -9407,11 +9578,7 @@ export function mountDualAIGlassUI(bridge) {
       }
     },
     setCollapsed(collapsed) {
-      state.collapsed = Boolean(collapsed);
-      document.documentElement.classList.toggle("is-collapsed", state.collapsed);
-      document.body.classList.toggle("is-collapsed", state.collapsed);
-      renderCapsule();
-      if (!state.collapsed) requestAnimationFrame(() => redrawWires());
+      setCollapsedState(collapsed);
     },
     applyBackgroundUpdateInfo(info) {
       if (!info || typeof info !== "object") return;
@@ -9440,8 +9607,8 @@ export function mountDualAIGlassUI(bridge) {
       }
     },
     openSettingsView({ checkUpdate = false } = {}) {
-      if (checkUpdate) handleCheckUpdate();
       toggleSettings(true, { scrollToUpdate: checkUpdate });
+      if (checkUpdate) handleCheckUpdate(true);
     },
     notifyRuntimeError(errText) {
       state.runtimeBanner = { ok: false, text: String(errText || "") };

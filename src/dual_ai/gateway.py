@@ -260,7 +260,10 @@ def _resolve_provider_api_key(provider: ProviderConfig) -> str:
     mode = str(provider.auth_mode or "").lower()
     if mode in ("none", "local_gateway", "oauth"):
         return ""
+    has_vault_ref = str(provider.secret_ref or "").startswith("vault:")
     if mode == "vault":
+        if not has_vault_ref:
+            return ""
         try:
             return load_secret(provider.id) or ""
         except Exception:
@@ -269,11 +272,14 @@ def _resolve_provider_api_key(provider: ProviderConfig) -> str:
         val = os.environ.get(provider.api_key_env, "").strip()
         if val:
             return val
-    # Graceful fallback to vault if stored; isolate vault failures per provider
-    try:
-        return load_secret(provider.id) or ""
-    except Exception:
-        return ""
+    # Only fall back to OS Vault when provider.secret_ref explicitly authorizes vault:<id>
+    # (prevents exfiltrating old Vault key after profile_bundle base_url change clears secret_ref!)
+    if has_vault_ref:
+        try:
+            return load_secret(provider.id) or ""
+        except Exception:
+            return ""
+    return ""
 
 
 def _provider_has_usable_credentials(provider: ProviderConfig) -> bool:
@@ -1393,7 +1399,8 @@ def _build_upstream_request(
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         if in_protocol == "openai" and (
-            (in_endpoint == "responses" and p.wire_api == "responses") or in_endpoint == "chat"
+            (in_endpoint == "responses" and p.wire_api == "responses")
+            or (in_endpoint == "chat" and p.wire_api != "responses")
         ):
             target_body = dict(in_body)
             target_body["model"] = candidate.model
@@ -1783,7 +1790,10 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 return {"kind": "virtual_key", "key": vkey, "profile_id": vkey["profile_id"]}
 
             expected_master = get_gateway_auth_token()
-            if provided and expected_master and hmac.compare_digest(provided, expected_master):
+            if provided and expected_master and hmac.compare_digest(
+                provided.encode("utf-8", errors="surrogatepass"),
+                expected_master.encode("utf-8", errors="surrogatepass"),
+            ):
                 prof = get_active_profile()
                 return {"kind": "local_owner", "owner_id": DEFAULT_OWNER_ID, "profile_id": prof["id"]}
 
@@ -1984,7 +1994,10 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
 
             if path == "/__dual_ai__/shutdown":
                 tok = str(self.headers.get("X-DualAI-Control-Token") or "")
-                if not tok or not hmac.compare_digest(tok, gw.control_token):
+                if not tok or not hmac.compare_digest(
+                    tok.encode("utf-8", errors="surrogatepass"),
+                    gw.control_token.encode("utf-8", errors="surrogatepass"),
+                ):
                     self._send_json(403, {"ok": False, "error": "forbidden"})
                     return
                 self._send_json(200, {"ok": True, "stopping": True})
@@ -1997,13 +2010,16 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                     self._send_json(403, {"ok_rpc": False, "error": "forbidden"})
                     return
                 admin_tok = str(self.headers.get("X-DualAI-Admin-Token") or "")
-                if not admin_tok or not hmac.compare_digest(admin_tok, gw.admin_token):
+                if not admin_tok or not hmac.compare_digest(
+                    admin_tok.encode("utf-8", errors="surrogatepass"),
+                    gw.admin_token.encode("utf-8", errors="surrogatepass"),
+                ):
                     self._send_json(403, {"ok_rpc": False, "error": "invalid admin token"})
                     return
                 try:
                     rpc_body = self._read_json_body()
                 except Exception as exc:
-                    self._send_json(400, {"ok_rpc": False, "error": f"invalid rpc json: {exc}"})
+                    self._send_json(400, {"ok_rpc": False, "error": f"invalid rpc json: {redact_secrets(str(exc))}"})
                     return
                 rpc_args = rpc_body.get("args")
                 if not isinstance(rpc_args, list) or not all(isinstance(x, str) for x in rpc_args):
@@ -2752,7 +2768,10 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             pre_raw = bytearray()
                             pre_eof = False
                             pre_sse_err: str | None = None
+                            commit_gate_start = time.monotonic()
                             while True:
+                                if (time.monotonic() - commit_gate_start) >= float(ttfb_timeout_sec):
+                                    raise TimeoutError(f"TTFB 首包提交门禁超时（>{ttfb_timeout_sec}s，上游仅发送心跳无有效正文）")
                                 chunk = read_chunk(4096)
                                 if not chunk:
                                     pre_eof = True
@@ -3067,7 +3086,8 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                     safe_err = redact_secrets(err_body.strip())[:180] or err_tag
                     last_status = status
                     last_error = f"{cand.display_name} 返回 {err_tag}: {safe_err}"
-                    should_cooldown = (status in _RETRYABLE_STATUSES) or (status in (401, 403, 404)) or retryable_400
+                    is_5xx = 500 <= status <= 599
+                    should_cooldown = (status in _RETRYABLE_STATUSES) or is_5xx or (status in (401, 403, 404)) or retryable_400
                     if should_cooldown:
                         gw.cooldown_book.record_failure(
                             cand.provider.id,
@@ -3089,7 +3109,12 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             "i18n": {"key": "gw.http_fail", "provider": cand.display_name, "status": status},
                         },
                     )
-                    if status not in _RETRYABLE_STATUSES and not retryable_400 and not (status in (401, 403, 404) and idx + 1 < max_attempts):
+                    if (
+                        status not in _RETRYABLE_STATUSES
+                        and not is_5xx
+                        and not retryable_400
+                        and not (status in (401, 403, 404) and idx + 1 < max_attempts)
+                    ):
                         break
                 except CapabilityRejectionError as cap_exc:
                     dur_ms = int((time.monotonic() - t0) * 1000)

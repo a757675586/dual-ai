@@ -383,7 +383,7 @@ def test_audit_hooks_track_tools_false_dismissed_providers_pins_and_manual_refre
 
 def test_audit_static_ui_guardrails_no_known_undef_or_inverted_copy():
     ui_js = (Path(__file__).resolve().parents[1] / "apps" / "mcp-app" / "src" / "ui_core.js").read_text(encoding="utf-8")
-    assert "const idle = state.idleForced || (!state.running && !state.accts.length && !state.steps.length);" in ui_js
+    assert "const idle = isIdleView();" in ui_js
     assert "const firstPayload = evs[0]" in ui_js
     assert "HMAC-SHA256 防篡改审计链完整" in ui_js
     assert "不支持时自动剥离重试" in ui_js

@@ -170,6 +170,7 @@ TOOLS: list[dict[str, Any]] = [
                 "current": {"type": "string", "description": "Current caller alias to exclude self-review."},
                 "leader": {"type": "string", "description": "Optional caller host label (auto-detected from DUAL_AI_LEADER / clientInfo)."},
                 "conversation_id": {"type": "string", "description": "Optional calling conversation ID for exact Star-Map binding."},
+                "cwd": {"type": "string", "description": "Optional project workspace directory for resolving relative `files` paths."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Project-relative UTF-8 file paths (max 512 KiB total)."},
                 "run_id": {"type": "string", "description": "Optional existing run_id started via dual_ai_emit_event to chain into the same Star-Map timeline."},
                 "allow_paid": {"type": "boolean", "default": False},
@@ -191,6 +192,7 @@ TOOLS: list[dict[str, Any]] = [
                 "current": {"type": "string"},
                 "leader": {"type": "string"},
                 "conversation_id": {"type": "string"},
+                "cwd": {"type": "string", "description": "Optional project workspace directory for resolving relative `files` paths."},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "max_members": {"type": "integer", "minimum": 1, "maximum": 3, "default": 3},
@@ -214,6 +216,7 @@ TOOLS: list[dict[str, Any]] = [
                 "current": {"type": "string"},
                 "leader": {"type": "string"},
                 "conversation_id": {"type": "string"},
+                "cwd": {"type": "string", "description": "Optional project workspace directory for resolving relative `files` paths."},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "run_id": {"type": "string", "description": "Optional existing run_id started via dual_ai_emit_event."},
@@ -1173,11 +1176,58 @@ def handle_mcp_request(
             elif real_host == "claude" and not eff_current:
                 eff_current = "claude"
 
+            def _resolve_mcp_cwd(raw_args: dict[str, Any], active_rid: str | None) -> str | None:
+                explicit_cwd = str(raw_args.get("cwd") or "").strip()
+                if explicit_cwd and Path(explicit_cwd).is_dir():
+                    return explicit_cwd
+                # Infer workspace_path recorded by lifecycle hooks in active_runs.json / hook_sessions.json
+                try:
+                    from dual_ai.config import get_events_dir
+
+                    ev_dir = get_events_dir()
+                    cid = str(raw_args.get("conversation_id") or "").strip()
+                    hs_file = ev_dir / "hook_sessions.json"
+                    if hs_file.is_file():
+                        hs = json.loads(hs_file.read_text(encoding="utf-8"))
+                        if isinstance(hs, dict):
+                            if cid and isinstance(hs.get(cid), dict):
+                                wp = str(hs[cid].get("workspace_path") or "").strip()
+                                if wp and Path(wp).is_dir():
+                                    return wp
+                            if active_rid:
+                                for v in hs.values():
+                                    if isinstance(v, dict) and v.get("run_id") == active_rid:
+                                        wp = str(v.get("workspace_path") or "").strip()
+                                        if wp and Path(wp).is_dir():
+                                            return wp
+                    ar_file = ev_dir / "active_runs.json"
+                    if ar_file.is_file():
+                        ar = json.loads(ar_file.read_text(encoding="utf-8"))
+                        runs = ar.get("runs") if isinstance(ar, dict) else None
+                        if isinstance(runs, list):
+                            for r in runs:
+                                if isinstance(r, dict) and (
+                                    (active_rid and r.get("run_id") == active_rid)
+                                    or (cid and r.get("conversation_id") == cid)
+                                ):
+                                    wp = str(r.get("workspace_path") or "").strip()
+                                    if wp and Path(wp).is_dir():
+                                        return wp
+                            for r in runs:
+                                if isinstance(r, dict) and r.get("status") == "running":
+                                    wp = str(r.get("workspace_path") or "").strip()
+                                    if wp and Path(wp).is_dir():
+                                        return wp
+                except Exception:
+                    pass
+                return None
+
             if name == "dual_ai_consult":
                 eff_run_id = args_copy.get("run_id") or resolve_active_handoff_run_id(
                     conversation_id=str(args_copy.get("conversation_id") or ""),
                     brief=str(args_copy.get("brief") or ""),
                 ) or None
+                eff_cwd = _resolve_mcp_cwd(args_copy, eff_run_id)
                 out = redact_obj(
                     orch.consult(
                         str(args_copy.get("brief") or ""),
@@ -1193,6 +1243,7 @@ def handle_mcp_request(
                         wake_hud=False,
                         run_id=eff_run_id,
                         timeout_cap_sec=140,
+                        cwd=eff_cwd,
                     )
                 )
                 return ok(
@@ -1208,6 +1259,7 @@ def handle_mcp_request(
                     conversation_id=str(args_copy.get("conversation_id") or ""),
                     brief=str(args_copy.get("brief") or ""),
                 ) or None
+                eff_cwd = _resolve_mcp_cwd(args_copy, eff_run_id)
                 out = redact_obj(
                     orch.debate(
                         str(args_copy.get("brief") or ""),
@@ -1221,6 +1273,7 @@ def handle_mcp_request(
                         wake_hud=False,
                         run_id=eff_run_id,
                         timeout_cap_sec=140,
+                        cwd=eff_cwd,
                     )
                 )
                 return ok(
@@ -1236,6 +1289,7 @@ def handle_mcp_request(
                     conversation_id=str(args_copy.get("conversation_id") or ""),
                     brief=str(args_copy.get("brief") or ""),
                 ) or None
+                eff_cwd = _resolve_mcp_cwd(args_copy, eff_run_id)
                 out = redact_obj(
                     orch.swarm(
                         str(args_copy.get("brief") or ""),
@@ -1248,6 +1302,7 @@ def handle_mcp_request(
                         wake_hud=False,
                         run_id=eff_run_id,
                         timeout_cap_sec=140,
+                        cwd=eff_cwd,
                     )
                 )
                 return ok(

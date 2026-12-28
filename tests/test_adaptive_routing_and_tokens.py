@@ -696,6 +696,24 @@ def test_frontend_css_contract_var_parity_and_manifest_version_sync():
     undefined_vars = sorted(used_vars - declared_vars)
     assert not undefined_vars, f"Undefined CSS custom properties in glass.css: {undefined_vars}"
 
+    # 2b. Global `.hidden` utility MUST enforce `display: none !important` so modals/overlays never lock UI on boot!
+    assert re.search(r"(?m)^\.hidden\s*\{\s*display\s*:\s*none\s*!important\s*;", glass_css), (
+        "glass.css must define global `.hidden { display: none !important; }` to prevent modal cascade lockout"
+    )
+
+    # 2c. Windows MinAnimate=0 sets OS prefers-reduced-motion:reduce — MUST NOT globally kill `*` animations or fiber beams!
+    assert "prefers-reduced-motion: reduce" not in ui_js, (
+        "ui_core.js must not gate live routing telemetry on OS prefers-reduced-motion (killed by Windows MinAnimate=0)"
+    )
+    assert not re.search(r"@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{\s*\*", glass_css), (
+        "glass.css must not globally kill `*` animations under @media (prefers-reduced-motion: reduce)"
+    )
+    assert ".fiber-beam" in glass_css and ".rt-hub-prism-spin" in glass_css and ".think-wave-dot" in glass_css
+    assert ".pkt-held-core" not in glass_css and "stroke-dasharray: 3 5" not in glass_css
+    assert "background: var(--capsule-bg);" in glass_css, (
+        "capsule-bar must adapt to light/dark theme via --capsule-bg rather than forcing dark background in light theme"
+    )
+
     # 3. All 6 manifests + built HTML bundles must agree on __version__ with zero unreplaced __APP_VERSION__
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     cargo_txt = (repo_root / "desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8")

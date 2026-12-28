@@ -39,34 +39,69 @@ _ALLOWED_COMMANDS = frozenset(
 _ALLOWED_GATEWAY_SUBCMDS = frozenset(
     {
         "status",
-        "save-settings",
         "generate-token",
         "get-token",
         "install-hooks",
     }
 )
 
+_ALLOWED_UPDATE_FLAGS = frozenset({"--check", "--force", "--json"})
+_ALLOWED_UPDATE_VALUE_FLAGS = frozenset({"--desktop-version", "--desktop-flavor"})
+
+_ALLOWED_MEMORY_SUBCMDS = frozenset(
+    {
+        "stats",
+        "list",
+        "inbox",
+        "approve",
+        "dismiss",
+        "mute",
+        "retire",
+        "purge",
+        "feedback-mode",
+        "record-override",
+    }
+)
+
 
 def is_admin_rpc_eligible(args: list[str]) -> bool:
-    """Return True only when `args` matches the safe in-process Admin RPC allowlist."""
+    """Return True only when `args` matches the strict in-process Admin RPC allowlist."""
     if not isinstance(args, list) or not args:
         return False
-    cleaned = [str(a) for a in args]
-    cmd = cleaned[0].strip().lower()
+    cleaned = [str(a).strip() for a in args]
+    if any(not tok or tok in ("-h", "--help") for tok in cleaned):
+        return False
+    cmd = cleaned[0].lower()
     if cmd not in _ALLOWED_COMMANDS:
         return False
     if cmd == "gateway":
-        sub = cleaned[1].strip().lower() if len(cleaned) > 1 else ""
-        return sub in _ALLOWED_GATEWAY_SUBCMDS
+        # Exclude lifecycle/port mutations (`start`, `stop`, `restart`, `save-settings`) so they run out-of-process
+        sub = cleaned[1].lower() if len(cleaned) > 1 else ""
+        return sub in _ALLOWED_GATEWAY_SUBCMDS and not any(tok.startswith("--port") for tok in cleaned[2:])
     if cmd == "update":
-        # Only allow non-mutating update checks in-process
-        return "--check" in cleaned and not any(
-            f in cleaned for f in ("--apply", "--all", "--sync-local", "--download-desktop")
-        )
+        # Strict exact-token allowlist prevents argparse `allow_abbrev=True` bypasses (e.g. `--app` -> `--apply`)
+        has_check = False
+        idx = 1
+        while idx < len(cleaned):
+            tok = cleaned[idx].lower()
+            if tok in _ALLOWED_UPDATE_FLAGS:
+                if tok == "--check":
+                    has_check = True
+                idx += 1
+            elif tok in _ALLOWED_UPDATE_VALUE_FLAGS:
+                if idx + 1 >= len(cleaned) or cleaned[idx + 1].startswith("-"):
+                    return False
+                idx += 2
+            else:
+                return False
+        return has_check
     if cmd == "memory":
-        sub = cleaned[1].strip().lower() if len(cleaned) > 1 else ""
-        # Never run arbitrary user shell commands inside the gateway server process
-        return sub != "verify-run"
+        # Block `verify-run` and `--cmd` anywhere in args (even after flags!) so shell commands NEVER run in-process
+        low_tokens = [tok.lower() for tok in cleaned[1:]]
+        if any(tok == "verify-run" or tok.startswith("--cmd") for tok in low_tokens):
+            return False
+        first_pos = next((tok for tok in low_tokens if not tok.startswith("-")), "")
+        return first_pos in _ALLOWED_MEMORY_SUBCMDS
     return True
 
 
@@ -141,6 +176,8 @@ def execute_admin_rpc(
     live_health: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute an allowlisted Admin RPC command in-process and return structured envelope."""
+    from dual_ai.security import redact_secrets
+
     cleaned = [str(a) for a in (args or [])]
     if not is_admin_rpc_eligible(cleaned):
         return {"ok_rpc": False, "code": 403, "error": f"Admin RPC 不允许执行命令：{' '.join(cleaned[:2])}"}
@@ -151,7 +188,7 @@ def execute_admin_rpc(
         if handled:
             return {"ok_rpc": True, "exit_code": 0, "data": fast_data}
     except Exception as exc:
-        return {"ok_rpc": False, "code": 500, "error": str(exc)}
+        return {"ok_rpc": False, "code": 500, "error": redact_secrets(str(exc))}
 
     # 2. In-process CLI handler dispatch (zero subprocess spawn, 100% parity with CLI)
     from dual_ai import cli as cli_mod
@@ -160,6 +197,7 @@ def execute_admin_rpc(
     err_buf = io.StringIO()
     in_buf = io.StringIO(stdin_payload if stdin_payload is not None else "")
     exit_code = 0
+    sysex_msg = ""
     with _CLI_CAPTURE_LOCK:
         old_stdin = cli_mod.sys.stdin
         try:
@@ -169,22 +207,48 @@ def execute_admin_rpc(
                     cli_mod.main(cleaned)
                 except SystemExit as sysex:
                     raw_c = sysex.code
-                    exit_code = int(raw_c) if isinstance(raw_c, int) else (0 if raw_c is None else 1)
+                    if isinstance(raw_c, int):
+                        exit_code = int(raw_c)
+                    elif raw_c is None:
+                        exit_code = 0
+                    else:
+                        exit_code = 1
+                        sysex_msg = str(raw_c)
         except Exception as exc:
-            return {"ok_rpc": False, "code": 500, "error": str(exc)}
+            return {"ok_rpc": False, "code": 500, "error": redact_secrets(str(exc))}
         finally:
             cli_mod.sys.stdin = old_stdin
 
     stdout_txt = out_buf.getvalue().strip()
     stderr_txt = err_buf.getvalue().strip()
+    parsed_json: Any = None
+    if stdout_txt:
+        try:
+            parsed_json = json.loads(stdout_txt)
+        except ValueError:
+            parsed_json = None
+
     if exit_code != 0 and not (allow_code_2 and exit_code == 2):
-        msg = stderr_txt or stdout_txt or f"Admin RPC exited with code {exit_code}"
-        return {"ok_rpc": False, "code": 500, "exit_code": exit_code, "error": msg}
+        if isinstance(parsed_json, dict):
+            if allow_code_2 and parsed_json.get("requires_base_url_confirm"):
+                return {"ok_rpc": True, "exit_code": exit_code, "data": parsed_json}
+            if parsed_json.get("error"):
+                return {
+                    "ok_rpc": False,
+                    "code": 500,
+                    "exit_code": exit_code,
+                    "error": redact_secrets(str(parsed_json["error"])),
+                }
+        msg = sysex_msg or stderr_txt or stdout_txt or f"Admin RPC exited with code {exit_code}"
+        return {"ok_rpc": False, "code": 500, "exit_code": exit_code, "error": redact_secrets(msg[:600])}
 
     if not stdout_txt:
         return {"ok_rpc": True, "exit_code": exit_code, "data": {"ok": True}}
-    try:
-        parsed = json.loads(stdout_txt)
-    except ValueError:
-        return {"ok_rpc": False, "code": 500, "exit_code": exit_code, "error": f"非 JSON 输出：{stdout_txt[:240]}"}
-    return {"ok_rpc": True, "exit_code": exit_code, "data": parsed}
+    if parsed_json is None:
+        return {
+            "ok_rpc": False,
+            "code": 500,
+            "exit_code": exit_code,
+            "error": redact_secrets(f"非 JSON 输出：{stdout_txt[:240]}"),
+        }
+    return {"ok_rpc": True, "exit_code": exit_code, "data": parsed_json}

@@ -213,10 +213,12 @@ class _CooldownEntry:
 class CandidateCooldownBook:
     """Thread-safe in-memory cooldown tracker preventing repeated hammering of failed relays."""
 
-    def __init__(self, *, max_entries: int = 512) -> None:
+    def __init__(self, *, max_entries: int = 512, min_probe_interval_sec: float = 2.0) -> None:
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str], _CooldownEntry] = {}
         self._max_entries = max(32, int(max_entries))
+        self._min_probe_interval_sec = max(0.0, float(min_probe_interval_sec))
+        self._last_probe_monotonic: float = -1e9
 
     @staticmethod
     def _key(provider_id: str, model: str) -> tuple[str, str]:
@@ -262,6 +264,7 @@ class CandidateCooldownBook:
             prev = self._entries.get(key)
             streak = (prev.streak + 1) if (prev is not None and (t - prev.last_failure_monotonic) < 600.0) else 1
 
+            exp = min(max(0, streak - 1), 10)
             if code in (401, 403) or cat == "auth":
                 cooldown_sec = 180.0
                 reason = f"auth_{code or 401}"
@@ -270,16 +273,16 @@ class CandidateCooldownBook:
                 if parsed_ra is not None:
                     cooldown_sec = parsed_ra
                 else:
-                    cooldown_sec = min(300.0, 15.0 * (2 ** (streak - 1)))
+                    cooldown_sec = min(300.0, 15.0 * (2 ** exp))
                 reason = "rate_limit"
             elif code == 402 or cat == "quota":
-                cooldown_sec = min(300.0, 60.0 * (2 ** (streak - 1)))
+                cooldown_sec = min(300.0, 60.0 * (2 ** exp))
                 reason = "quota"
             elif code == 404 or cat == "model_unavailable":
-                cooldown_sec = min(300.0, 90.0 * (2 ** (streak - 1)))
+                cooldown_sec = min(300.0, 90.0 * (2 ** exp))
                 reason = "model_unavailable"
             else:
-                cooldown_sec = min(120.0, 10.0 * (2 ** (streak - 1)))
+                cooldown_sec = min(120.0, 10.0 * (2 ** exp))
                 reason = cat or (f"http_{code}" if code else "transient")
 
             self._entries[key] = _CooldownEntry(
@@ -322,29 +325,43 @@ class CandidateCooldownBook:
         t = time.monotonic() if now is None else float(now)
         ready: list[Any] = []
         cooling: list[tuple[Any, _CooldownEntry]] = []
-        for cand in candidates:
-            ent = self.get_active_cooldown(cand.provider.id, cand.model, now=t)
-            if ent is None:
-                ready.append(cand)
-            else:
-                cooling.append((cand, ent))
+        with self._lock:
+            for cand in candidates:
+                p_key = self._key(cand.provider.id, "*")
+                m_key = self._key(cand.provider.id, cand.model)
+                p_ent = self._entries.get(p_key)
+                m_ent = self._entries.get(m_key)
+                active: list[_CooldownEntry] = []
+                if p_ent is not None and p_ent.until_monotonic > t:
+                    active.append(p_ent)
+                if m_ent is not None and m_ent.until_monotonic > t:
+                    active.append(m_ent)
+                if not active:
+                    ready.append(cand)
+                else:
+                    cooling.append((cand, max(active, key=lambda e: e.until_monotonic)))
 
-        if ready:
-            skipped = [(c, ent.reason, max(0.0, ent.until_monotonic - t)) for c, ent in cooling]
-            return ready, skipped
+            if ready:
+                skipped = [(c, ent.reason, max(0.0, ent.until_monotonic - t)) for c, ent in cooling]
+                return ready, skipped
 
-        if not cooling:
-            return [], []
+            if not cooling:
+                return [], []
 
-        # Anti-deadlock: probe the least-recently-failed candidate.
-        probe_idx = min(range(len(cooling)), key=lambda i: cooling[i][1].last_failure_monotonic)
-        probe_cand = cooling[probe_idx][0]
-        skipped = [
-            (c, ent.reason, max(0.0, ent.until_monotonic - t))
-            for i, (c, ent) in enumerate(cooling)
-            if i != probe_idx
-        ]
-        return [probe_cand], skipped
+            # Anti-deadlock with probe lease: pick the soonest-recovering candidate (`until_monotonic`),
+            # and throttle concurrent all-cooling probes so a 429 storm doesn't hammer a single upstream 100x!
+            if (t - self._last_probe_monotonic) < self._min_probe_interval_sec:
+                skipped = [(c, ent.reason, max(0.0, ent.until_monotonic - t)) for c, ent in cooling]
+                return [], skipped
+            self._last_probe_monotonic = t
+            probe_idx = min(range(len(cooling)), key=lambda i: (cooling[i][1].last_failure_monotonic, cooling[i][1].until_monotonic))
+            probe_cand = cooling[probe_idx][0]
+            skipped = [
+                (c, ent.reason, max(0.0, ent.until_monotonic - t))
+                for i, (c, ent) in enumerate(cooling)
+                if i != probe_idx
+            ]
+            return [probe_cand], skipped
 
     def snapshot_active(self, *, now: float | None = None) -> list[dict[str, Any]]:
         """Return currently active cooldown entries for diagnostics/health output."""
@@ -368,6 +385,9 @@ class CandidateCooldownBook:
 # ---- First-Byte Commit Gate SSE Inspectors ----
 
 
+_SSE_PREAMBLE_TYPES = frozenset({"message_start", "ping", "response.created", "response.in_progress"})
+
+
 def has_meaningful_sse_payload(raw: bytes) -> bool:
     """Return True once buffered SSE/body bytes contain a complete substantive payload line."""
     if not raw:
@@ -387,10 +407,20 @@ def has_meaningful_sse_payload(raw: bytes) -> bool:
                 # Wait for the full `data:` line before deciding commit vs pre-commit SSE error.
                 continue
             payload = s[5:].strip()
-            if payload:
-                return True
-            continue
+            if not payload:
+                continue
+            if payload.startswith("{"):
+                try:
+                    p_obj = json.loads(payload)
+                    if isinstance(p_obj, dict) and str(p_obj.get("type") or "") in _SSE_PREAMBLE_TYPES:
+                        continue
+                except ValueError:
+                    pass
+            return True
         if s.startswith(("event:", "id:", "retry:")):
+            continue
+        if not has_nl and not s.startswith(("{", "[")):
+            # Partial SSE field name prefix (e.g. `b"dat"`, `b"eve"`) — wait for newline/colon!
             continue
         # Non-SSE payload (e.g. JSON object/array on Gemini streamGenerateContent without alt=sse)
         return True
@@ -431,10 +461,17 @@ def detect_retryable_sse_error(raw: bytes) -> str | None:
             continue
         if not isinstance(obj, dict):
             continue
-        is_err_frame = saw_error_event or str(obj.get("type") or "").lower() == "error" or isinstance(obj.get("error"), (dict, str))
+        resp_sub = obj.get("response") if isinstance(obj.get("response"), dict) else {}
+        nested_resp_err = resp_sub.get("error") if isinstance(resp_sub, dict) else None
+        is_err_frame = (
+            saw_error_event
+            or str(obj.get("type") or "").lower() in ("error", "response.failed")
+            or isinstance(obj.get("error"), (dict, str))
+            or isinstance(nested_resp_err, (dict, str))
+        )
         if not is_err_frame:
             continue
-        err_obj = obj.get("error")
+        err_obj = obj.get("error") if obj.get("error") is not None else nested_resp_err
         if isinstance(err_obj, dict):
             parts = [
                 str(err_obj.get("type") or ""),

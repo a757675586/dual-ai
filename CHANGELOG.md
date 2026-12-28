@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.6.1 — Fiber-Optic Energy Beams, Theme-Adaptive Dynamic Island Capsule & Deep Full-Stack Security Hardening
+
+### Highlights
+- **5-Layer Tapered Fiber-Optic Routing Animations & 3-Family Jewel Palettes (`apps/mcp-app/src/ui_core.js`, `apps/mcp-app/src/glass.css`)**:
+  - Replaced dashed marching-ant wires and redundant left-border dots with silky 60fps `<path pathLength="100">` 5-layer tapered fiber-optic energy beams, incandescent white-hot leading sparks (`.beam-tip-core`), reverse response echo rings, and non-uniform staggered branch rhythms.
+  - Added distinct Light/Dark jewel palettes across model families (**Gemini Sapphire-Indigo `#3D5AFE` / `#8AB4FF`**, **Claude Terracotta-Coral `#D9693E` / `#F0A07A`**, **Codex Jade-Teal `#0E9F8A` / `#4FD6BE`**), an Apple Intelligence rotating prism border on `.rt-hub.running`, and 3-dot staggered thinking waves.
+  - Resolved a critical Windows root cause where `MinAnimate = 0` triggered global `prefers-reduced-motion: reduce` and silently disabled all JS/CSS routing telemetry animations, and fixed `.cmdk-backdrop` startup `.hidden` cascade specificity.
+- **Theme-Adaptive Liquid Glass Dynamic Island Capsule (`apps/mcp-app/src/ui_core.js`, `apps/mcp-app/src/glass.css`, `desktop/src-tauri/src/lib.rs`)**:
+  - Redesigned the collapsed `326×72` floating capsule to strictly follow the active theme (**Pearl Frosted Liquid Glass** in Light Mode, **Obsidian Liquid Glass** in Dark Mode) with zero double concentric borders, `1.5px` rotating prism rim when active, multi-family jewel constellation orbs, 2-line phase context, 4-bar live equalizer wave, and hover-revealed vector SVG Expand/Settings controls.
+  - Added debounced background `window_state.json` persistence, Win32 minimized-coordinate (`-32000`) & DPI-scaled geometry guards, and `WaitForSingleObject` `STILL_ACTIVE` safety in `--update-handoff`.
+- **Full-Stack Security & Gateway Hardening (`admin_rpc.py`, `profile_bundle.py`, `gateway.py`, `gateway_resilience.py`, `gateway_translate.py`, `hooks.py`, `installer.py`, `mcp_server.py`, `security.py`, `updater.py`)**:
+  - Tightened Admin RPC to strict exact-token allowlists (blocking `argparse` `allow_abbrev` prefix bypasses, `memory --cmd ... verify-run` flag reordering, and in-process `gateway save-settings` self-shutdown races) and UTF-8 byte `hmac.compare_digest`.
+  - Enforced `provider.secret_ref` validation in `_resolve_provider_api_key` (preventing Vault key exfiltration after `base_url` import changes), strict `validate_provider_id` / `validate_env_var_name` in `profile_bundle.py`, and project `cwd` resolution + `$HOME` root blocking in `load_safe_materials` / MCP tools.
+  - Added incremental UTF-8 streaming decode, zero-arg `"{}"` tool-call fallback, Gemini final `parts` fallback, pre-commit SSE wall-clock TTFB deadline + partial-prefix (`b"dat"`) & preamble filtering, `CandidateCooldownBook` probe lease & exponent clamping, and registered `PostToolUse` in Antigravity `hooks.json`.
+
 ## v1.6.0 — Lossless 4-Protocol Streaming Translation, Zero-Subprocess Desktop Admin RPC, Minisign Supply-Chain Security & Elevated UX
 
 ### Highlights

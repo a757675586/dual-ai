@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -39,11 +40,28 @@ from dual_ai.identity_store import (
     list_profiles,
     restore_profiles_table_only,
 )
-from dual_ai.security import redact_secrets, validate_endpoint
+from dual_ai.security import (
+    SecurityError,
+    redact_secrets,
+    validate_endpoint,
+    validate_env_var_name,
+    validate_provider_id,
+)
 from dual_ai.types import ProviderConfig
 
 BUNDLE_SCHEMA_VERSION = 1
 MAX_SNAPSHOTS = 5
+_VALID_PROVIDER_KINDS = frozenset(
+    {
+        "openai_compat",
+        "anthropic_compat",
+        "gemini_api",
+        "codex_cli",
+        "antigravity_cli",
+        "claude_cli",
+        "gemini_cli",
+    }
+)
 
 _FORBIDDEN_IMPORT_KEYS = frozenset({"command", "args", "env", "cli_path", "api_key", "secret_ref", "extra_headers"})
 
@@ -198,8 +216,17 @@ def preview_profile_bundle(
         pr_id = str(raw_pr.get("id") or "").strip()
         pr_kind = str(raw_pr.get("kind") or "").strip()
         pr_url = str(raw_pr.get("base_url") or "").strip()
+        pr_env = str(raw_pr.get("api_key_env") or "").strip()
         if not pr_id or not pr_kind:
             continue
+        try:
+            pr_id = validate_provider_id(pr_id)
+            if pr_kind not in _VALID_PROVIDER_KINDS:
+                raise SecurityError(f"不支持的渠道类型：{pr_kind}")
+            if pr_env:
+                validate_env_var_name(pr_env)
+        except Exception as exc:
+            return {"ok": False, "error": f"渠道 {pr_id!r} 字段校验未通过：{redact_secrets(str(exc))}"}
         if pr_url:
             try:
                 validate_endpoint(pr_url, allow_path=True)
@@ -345,10 +372,18 @@ def import_profile_bundle(
             for raw_pr in raw_provs:
                 if not isinstance(raw_pr, dict):
                     continue
-                pr_id = str(raw_pr.get("id") or "").strip()
-                pr_kind = str(raw_pr.get("kind") or "").strip()
-                if not pr_id or not pr_kind:
+                try:
+                    pr_id = validate_provider_id(str(raw_pr.get("id") or "").strip())
+                except SecurityError:
                     continue
+                pr_kind = str(raw_pr.get("kind") or "").strip()
+                if not pr_id or pr_kind not in _VALID_PROVIDER_KINDS:
+                    continue
+                if raw_pr.get("api_key_env"):
+                    try:
+                        validate_env_var_name(str(raw_pr.get("api_key_env") or ""))
+                    except SecurityError:
+                        continue
                 # Never overwrite existing local CLI providers or local vault secret_refs!
                 if pr_id in by_id:
                     ex = by_id[pr_id]
@@ -395,8 +430,10 @@ def import_profile_bundle(
                         # Safety invariant (Codex + Opus P0/P1): if scheme, host, or port changed while bound to an old
                         # local vault key (including https->http downgrade or port swap), detach secret_ref so old key
                         # is never sent to the new origin before explicit re-authorization!
-                        if old_origin[1] and new_origin[1] and old_origin != new_origin and ex.secret_ref:
+                        if old_origin[1] and new_origin[1] and old_origin != new_origin and (ex.secret_ref or ex.auth_mode == "vault"):
                             ex.secret_ref = ""
+                            if ex.auth_mode == "vault":
+                                ex.auth_mode = "api_key"
                             reauth_required.append(pr_id)
                         if ex.kind in http_kinds and ex.base_url:
                             bind_http_provider(ex)
@@ -451,9 +488,27 @@ def rollback_profile_snapshot(
     c_snap = snap_dir / "config.json"
     c_path = config_path or get_config_path()
     if c_snap.is_file():
-        tmp = c_path.with_name(f".{c_path.name}.rollback.tmp")
-        shutil.copy2(c_snap, tmp)
-        tmp.replace(c_path)
+        lock_path = c_path.parent / "config.lock"
+        http_kinds = ("openai_compat", "anthropic_compat", "gemini_api")
+        with cross_process_lock(lock_path):
+            tmp = c_path.with_name(f".{c_path.name}.{os.getpid()}.rollback.tmp")
+            shutil.copy2(c_snap, tmp)
+            for attempt in range(6):
+                try:
+                    tmp.replace(c_path)
+                    break
+                except PermissionError:
+                    if attempt == 5:
+                        tmp.unlink(missing_ok=True)
+                        raise
+                    time.sleep(0.06 * (attempt + 1))
+            restored_cfg = load_config(c_path)
+            for p in (restored_cfg.get("providers") or []):
+                if isinstance(p, ProviderConfig) and p.kind in http_kinds and p.base_url:
+                    try:
+                        bind_http_provider(p)
+                    except Exception:
+                        pass
         restored.append("config.json")
 
     p_snap = snap_dir / "profiles.json"
