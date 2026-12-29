@@ -6,6 +6,7 @@
 
 import {
   buildCommandPaletteItems,
+  classifyAccountErrorLabels,
   deriveMostConstrainedQuota,
   filterCommandPaletteItems,
   resolveSettingsTabForTarget,
@@ -1620,7 +1621,12 @@ export function mountDualAIGlassUI(bridge) {
     if (mod && e.key === ",") {
       e.preventDefault();
       closeCmdkPalette();
-      toggleSettings(state.view !== "settings");
+      if (isDesktop && state.collapsed) {
+        expandFromCapsule();
+        toggleSettings(true);
+      } else {
+        toggleSettings(state.view !== "settings");
+      }
       return;
     }
     if (isDesktop && mod && (e.key === "m" || e.key === "M")) {
@@ -3105,6 +3111,14 @@ export function mountDualAIGlassUI(bridge) {
       const effVal = ev.effort || dec.effort || "";
       const isSub = Boolean(p.is_subagent || String(ev.node || "").startsWith("subagent:"));
       const subRole = String(p.subagent_role || "").trim();
+      if (!isSub) {
+        // Mark any previously failed non-subagent worker in this run as genuinely rerouted now that a successor started!
+        state.accts.forEach((prev) => {
+          if (prev.key !== ev.node && prev.state === "error" && !prev.isSubagent) {
+            prev.rerouted = true;
+          }
+        });
+      }
       const acct = upsertAcct(ev.node, {
         alias: ev.node,
         model: modelVal,
@@ -3118,6 +3132,7 @@ export function mountDualAIGlassUI(bridge) {
         summary: ev.summary || "",
         summaryI18n: p.i18n || null,
         errorTag: "",
+        rerouted: false,
         hit: false,
       });
       const whoLabel = acct ? acct.displayName : ev.node;
@@ -3192,6 +3207,7 @@ export function mountDualAIGlassUI(bridge) {
         });
       }
     } else if (ev.type === "worker.failed") {
+      const isRerouteHint = Boolean(p.rerouted || /自动改道|已改道|准备改道|rerout/i.test(String(ev.summary || "")));
       const acct = upsertAcct(ev.node, {
         alias: ev.node,
         model: ev.model || "",
@@ -3199,6 +3215,7 @@ export function mountDualAIGlassUI(bridge) {
         summary: ev.summary || "",
         summaryI18n: p.i18n || null,
         errorTag: String(p.error_tag || ""),
+        rerouted: isRerouteHint,
         hit: live,
       });
       state.steps.push({
@@ -3242,8 +3259,17 @@ export function mountDualAIGlassUI(bridge) {
     } else if (ev.type === "run.error") {
       state.running = false;
       state.phase = "verify";
+      const hasExplicitErrorNode = state.accts.some((a) => a.state === "error");
       state.accts.forEach((a) => {
-        if (a.state === "active") a.state = "error";
+        if (a.state === "active") {
+          // Never paint innocent subagents or already-handled sibling nodes as "Rerouted"!
+          if (a.isSubagent || hasExplicitErrorNode) {
+            a.state = "done";
+          } else {
+            a.state = "error";
+            a.rerouted = false;
+          }
+        }
       });
       if (live && state.view === "settings") scheduleMemoryStatsRefresh();
       state.steps.push({
@@ -3983,19 +4009,20 @@ export function mountDualAIGlassUI(bridge) {
           .reverse()
           .find((s) => s.acctKey === a.key && (s.response || (s.files && s.files.length)));
         const hasExpandable = Boolean(expandableStep);
+        const errLabels = a.state === "error" ? classifyAccountErrorLabels(a, state.lang === "zh") : null;
         const statusText =
           a.state === "active"
             ? L("推理中", "Thinking")
             : a.state === "done"
               ? `✓ ${fmtMs(a.durationMs) || L("完成", "Done")}`
               : a.state === "error"
-                ? L("已改道", "Rerouted")
+                ? errLabels.statusText
                 : L("候补", "Standby");
         const acctSubText =
           a.state === "done" || a.state === "error"
             ? localizeI18nObj(a.summaryI18n, a.summary || a.reason, { stripModel: a.displayName })
             : localizeI18nObj(a.reasonI18n, a.reason || a.summary, { stripModel: a.displayName });
-        const errBadge = a.errorTag || (a.state === "error" ? L("改道", "Reroute") : "");
+        const errBadge = a.state === "error" ? errLabels.errBadge : a.errorTag || "";
         const subLineText = [a.model && a.model !== a.displayName ? a.model : "", acctSubText].filter(Boolean).join(" · ");
 
         let rec = acctNodeMap.get(key);
@@ -8209,7 +8236,8 @@ export function mountDualAIGlassUI(bridge) {
     renderSettings();
     try {
       const res = await bridge.gatewayAction(action);
-      if (res && res.runtime) applyRuntime(res.runtime);
+      const rtObj = res && (res.runtime || (res.gateway ? res : null));
+      if (rtObj) applyRuntime(rtObj);
       if ((action === "generate_token" || action === "get_token") && res && res.token) {
         const copied = await copyTextFeedback("gw-token", res.token, { bannerKey: "runtimeBanner" });
         if (copied) {
@@ -9131,11 +9159,14 @@ export function mountDualAIGlassUI(bridge) {
     if (typeof st.provider_count === "number") state.status.provider_count = st.provider_count;
     if (typeof st.model_count === "number") state.status.model_count = st.model_count;
     if (Array.isArray(st.notices)) state.status.notices = st.notices;
+    if (st.remaining_percent && typeof st.remaining_percent === "object") state.status.remaining_percent = st.remaining_percent;
     state._sigStatus = JSON.stringify({
       pc: state.status.provider_count,
       mc: state.status.model_count,
+      rp: state.status.remaining_percent || null,
       p: (state.status.providers || []).map((x) => `${x.provider_id}:${x.available}:${x.enabled}:${x.flagship}:${x.balance_usd}`),
     });
+    renderTopbar();
     renderRouteCard();
     if (state.expanded) renderExpandPane();
     safeRenderSettings();
@@ -9195,6 +9226,7 @@ export function mountDualAIGlassUI(bridge) {
       const sSig = JSON.stringify({
         pc: snap.status.provider_count || 0,
         mc: snap.status.model_count || 0,
+        rp: snap.status.remaining_percent || null,
         p: (snap.status.providers || []).map((x) => `${x.provider_id}:${x.available}:${x.enabled}:${x.flagship}:${x.balance_usd}`),
       });
       if (sSig !== state._sigStatus) {
@@ -9204,6 +9236,9 @@ export function mountDualAIGlassUI(bridge) {
           if (Array.isArray(snap.status.roster)) state.status.roster = snap.status.roster;
           if (typeof snap.status.provider_count === "number") state.status.provider_count = snap.status.provider_count;
           if (typeof snap.status.model_count === "number") state.status.model_count = snap.status.model_count;
+          if (snap.status.remaining_percent && typeof snap.status.remaining_percent === "object") {
+            state.status.remaining_percent = snap.status.remaining_percent;
+          }
         }
         routeDirty = true;
         expandDirty = true;

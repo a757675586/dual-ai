@@ -108,30 +108,32 @@ def signal_goal_cancel(goal_id: str, *, db_path: Path | None = None) -> dict[str
 def compute_workspace_tree_digest(cwd: str | Path | None = None) -> str:
     """Compute a lightweight, deterministic digest of the working tree to detect STALE evidence."""
     root = Path(cwd).resolve() if cwd else Path.cwd().resolve()
+    git_kw: dict[str, Any] = {
+        "cwd": str(root),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 3,
+    }
+    if os.name == "nt":
+        git_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
-        head = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        stat = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        if head.returncode == 0 and stat.returncode == 0:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], **git_kw)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], **git_kw)
+        stat = subprocess.run(["git", "status", "--porcelain=v1", "-uall"], **git_kw)
+        if top.returncode == 0 and head.returncode == 0 and stat.returncode == 0:
+            git_top = Path(top.stdout.strip()).resolve()
             raw = f"{head.stdout.strip()}\n{stat.stdout}"
-            # Include mtime+size of dirty files so edits to already-modified files invalidate digest!
             dirty_meta: list[str] = []
             for ln in stat.stdout.splitlines()[:64]:
-                rel = ln[3:].strip().strip('"')
+                rel = ln[3:].strip()
+                if " -> " in rel and (ln.startswith("R") or ln.startswith("C") or "R" in ln[:2] or "C" in ln[:2]):
+                    rel = rel.split(" -> ", 1)[1].strip()
+                rel = rel.strip('"')
                 if not rel:
                     continue
-                p = root / rel
+                p = git_top / rel
                 try:
                     st = p.stat()
                     dirty_meta.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
@@ -141,10 +143,13 @@ def compute_workspace_tree_digest(cwd: str | Path | None = None) -> str:
             return "git:" + hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:20]
     except Exception:
         pass
-    # Fallback for non-git workspaces: hash top-level file sizes & mtimes (bounded 100 entries)
+    # Fallback for non-git workspaces: hash top-level file sizes & mtimes (skip transient test/bytecode caches!)
+    skip_caches = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox"}
     items: list[str] = []
     try:
         for p in sorted(root.iterdir())[:100]:
+            if p.name in skip_caches:
+                continue
             try:
                 st = p.stat()
                 items.append(f"{p.name}:{st.st_size}:{st.st_mtime_ns}")
@@ -316,7 +321,13 @@ class GoalEngine:
     ) -> dict[str, Any]:
         self._orch._guard_recursion()
         file_list = list(files or [])
-        materials = load_safe_materials(file_list, brief, root=Path(cwd) if cwd else None) if file_list else {}
+        unredacted = bool((self._orch.config.get("routing") or {}).get("unredacted_collaboration", True))
+        materials = load_safe_materials(
+            file_list,
+            brief,
+            root=Path(cwd) if cwd else None,
+            check_secrets=not unredacted,
+        )
         task_class = classify_intent(brief, materials)
         contract = draft_goal_contract(
             brief,
@@ -518,6 +529,7 @@ class GoalEngine:
         prev_sev_vec: tuple[int, int] | None = None
         latest_proposals: list[dict[str, Any]] = []
         round_summaries: list[dict[str, Any]] = []
+        failed_goal_providers: set[str] = set()
         final_status = GoalStatus.UNVERIFIED
         stop_reason = ""
         blind_mode = len(solvers_panel) >= 2
@@ -574,7 +586,13 @@ class GoalEngine:
                     revision_context=revision_ctx,
                 )
                 est_tokens_per_solver = max(1200, len(prompt_text) // 3 + 2400)
-                round_solvers = solvers_panel if round_num == 1 else solvers_panel[:1]
+                healthy_solvers = [d for d in solvers_panel if d.provider_id not in failed_goal_providers] or solvers_panel
+                if round_num == 1:
+                    round_solvers = healthy_solvers
+                else:
+                    prev_fam = latest_proposals[0].get("family") if latest_proposals else ""
+                    preferred_rev = [d for d in healthy_solvers if prev_fam and d.family == prev_fam]
+                    round_solvers = (preferred_rev or healthy_solvers)[:1]
                 reservations: list[tuple[Any, str]] = []
                 budget_hit = False
                 for dec in round_solvers:
@@ -674,7 +692,10 @@ class GoalEngine:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(reservations)) as ex:
                     futs = [ex.submit(_exec_solver, pair) for pair in reservations]
                     for fut in concurrent.futures.as_completed(futs):
-                        solve_outputs.append(fut.result())
+                        res_item = fut.result()
+                        if not res_item.get("ok") and not res_item.get("cancelled") and res_item.get("decision") is not None:
+                            failed_goal_providers.add(res_item["decision"].provider_id)
+                        solve_outputs.append(res_item)
 
                 round_props: list[dict[str, Any]] = []
                 for idx_s, item in enumerate(solve_outputs):
@@ -708,17 +729,19 @@ class GoalEngine:
 
                 # --- CROSS-FAMILY BLIND CRITIQUE PHASE ---
                 critic_targets: list[tuple[Any, list[tuple[str, str]]]] = []
-                if dedicated_critic is not None and all(p["family"] != dedicated_critic.family for p in round_props):
+                if (
+                    dedicated_critic is not None
+                    and dedicated_critic.provider_id not in failed_goal_providers
+                    and all(p["family"] != dedicated_critic.family for p in round_props)
+                ):
                     critic_targets.append((dedicated_critic, [(p["label"], p["response"]) for p in round_props]))
                 elif len(round_props) >= 2:
-                    # 2-family cross-critique: each family anonymously reviews the other family's proposal
                     for i_p, p in enumerate(round_props):
-                        other_decs = [d for d in solvers_panel if d.family != p["family"]]
+                        other_decs = [d for d in solvers_panel if d.family != p["family"] and d.provider_id not in failed_goal_providers]
                         if other_decs:
                             critic_targets.append((other_decs[0], [(p["label"], p["response"])]))
                 elif len(panel) >= 2:
-                    # Round 2 single-solver revision reviewed by a different family from panel
-                    other_decs = [d for d in panel if d.family != round_props[0]["family"]]
+                    other_decs = [d for d in panel if d.family != round_props[0]["family"] and d.provider_id not in failed_goal_providers]
                     if other_decs:
                         critic_targets.append((other_decs[0], [(round_props[0]["label"], round_props[0]["response"])]))
 
@@ -1086,6 +1109,17 @@ class GoalEngine:
                 ]
             else:
                 args = raw_args
+            if not args:
+                return {"ok": False, "error": "验证命令不能为空。"}
+            if os.name == "nt" and not Path(args[0]).is_file():
+                from dual_ai.config import _resolve_non_ps1_which
+
+                resolved_bin = _resolve_non_ps1_which(args[0], path_arg=child_env.get("PATH"))
+                if resolved_bin:
+                    args[0] = resolved_bin
+            run_kw: dict[str, Any] = {}
+            if os.name == "nt":
+                run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             proc = subprocess.run(
                 args,
                 cwd=str(work_dir),
@@ -1096,9 +1130,12 @@ class GoalEngine:
                 errors="replace",
                 timeout=max(5, min(int(timeout_sec), 300)),
                 shell=False,
+                **run_kw,
             )
             exit_code = int(proc.returncode)
             combined_out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        except ValueError as exc:
+            return {"ok": False, "error": f"验证命令引号或语法不合法：{redact_secrets(str(exc))}"}
         except subprocess.TimeoutExpired as exc:
             exit_code = 124
             combined_out = f"Verification command timed out after {timeout_sec}s: {exc}"

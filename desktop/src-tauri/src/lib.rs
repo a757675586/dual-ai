@@ -1236,23 +1236,162 @@ struct CliOutput {
     stderr: String,
 }
 
+fn collect_cli_launch_candidates(args: &[&str]) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let direct_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let py_mod_args = |prefix: &[&str]| -> Vec<String> {
+        prefix
+            .iter()
+            .chain(["-B", "-X", "utf8", "-m", "dual_ai"].iter())
+            .chain(args.iter())
+            .map(|s| (*s).to_string())
+            .collect()
+    };
+
+    let dai_bin = dual_ai_home().join("bin");
+    #[cfg(target_os = "windows")]
+    {
+        let stable_cmd = dai_bin.join("dual-ai.cmd");
+        if stable_cmd.is_file() {
+            out.push((stable_cmd.to_string_lossy().to_string(), direct_args.clone()));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let stable_sh = dai_bin.join("dual-ai");
+        if stable_sh.is_file() {
+            out.push((stable_sh.to_string_lossy().to_string(), direct_args.clone()));
+        }
+    }
+
+    out.push(("dual-ai".to_string(), direct_args.clone()));
+    #[cfg(target_os = "windows")]
+    {
+        out.push(("py".to_string(), py_mod_args(&["-3"])));
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let py_root = PathBuf::from(local_app).join("Programs").join("Python");
+            if let Ok(entries) = fs::read_dir(&py_root) {
+                let mut py_dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.starts_with("Python3"))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                py_dirs.sort();
+                py_dirs.reverse();
+                for dir in py_dirs {
+                    let script_exe = dir.join("Scripts").join("dual-ai.exe");
+                    if script_exe.is_file() {
+                        out.push((script_exe.to_string_lossy().to_string(), direct_args.clone()));
+                    }
+                    let py_exe = dir.join("python.exe");
+                    if py_exe.is_file() {
+                        out.push((py_exe.to_string_lossy().to_string(), py_mod_args(&[])));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        for cand_bin in [
+            home.join(".local").join("bin").join("dual-ai"),
+            PathBuf::from("/opt/homebrew/bin/dual-ai"),
+            PathBuf::from("/usr/local/bin/dual-ai"),
+        ] {
+            if cand_bin.is_file() {
+                out.push((cand_bin.to_string_lossy().to_string(), direct_args.clone()));
+            }
+        }
+        for cand_py in [
+            PathBuf::from("/opt/homebrew/bin/python3"),
+            PathBuf::from("/usr/local/bin/python3"),
+        ] {
+            if cand_py.is_file() {
+                out.push((cand_py.to_string_lossy().to_string(), py_mod_args(&[])));
+            }
+        }
+    }
+    out.push(("python".to_string(), py_mod_args(&[])));
+    out.push(("python3".to_string(), py_mod_args(&[])));
+    out
+}
+
+fn build_gui_augmented_path() -> Option<String> {
+    let cur = std::env::var("PATH").unwrap_or_default();
+    let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+    let mut extras: Vec<PathBuf> = Vec::new();
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    extras.push(dual_ai_home().join("bin"));
+    extras.push(home.join(".local").join("bin"));
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            extras.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let la = PathBuf::from(local_app);
+            extras.push(la.join("agy").join("bin"));
+            let py_root = la.join("Programs").join("Python");
+            if let Ok(entries) = fs::read_dir(&py_root) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    extras.push(p.join("Scripts"));
+                    extras.push(p);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        extras.push(home.join(".npm-global").join("bin"));
+        extras.push(home.join(".cargo").join("bin"));
+        extras.push(PathBuf::from("/opt/homebrew/bin"));
+        extras.push(PathBuf::from("/usr/local/bin"));
+        extras.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin"));
+    }
+    let mut parts: Vec<String> = if cur.is_empty() {
+        Vec::new()
+    } else {
+        cur.split(sep).map(|s| s.to_string()).collect()
+    };
+    for ex in extras {
+        if ex.is_dir() {
+            let s = ex.to_string_lossy().to_string();
+            if !parts.iter().any(|p| p.eq_ignore_ascii_case(&s)) {
+                parts.push(s);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(sep))
+    }
+}
+
 fn run_dual_ai_cli_raw(args: &[&str], stdin_payload: Option<&str>) -> Result<CliOutput, String> {
-    let candidates: Vec<(&str, Vec<&str>)> = vec![
-        ("dual-ai", args.to_vec()),
-        ("python", [vec!["-B", "-X", "utf8", "-m", "dual_ai"], args.to_vec()].concat()),
-        ("python3", [vec!["-B", "-X", "utf8", "-m", "dual_ai"], args.to_vec()].concat()),
-    ];
+    let candidates = collect_cli_launch_candidates(args);
+    let aug_path = build_gui_augmented_path();
     let timeout = cli_timeout_for_args(args);
     let cap_bytes: usize = 4 * 1024 * 1024;
 
     let mut last_err = String::from("DUAL_AI_CLI_NOT_FOUND: 未找到 dual-ai 或 python 可执行程序");
     for (bin, full_args) in candidates {
-        let mut cmd = Command::new(bin);
+        let mut cmd = Command::new(&bin);
         cmd.args(&full_args)
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(ref p) = aug_path {
+            cmd.env("PATH", p);
+        }
         if stdin_payload.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
@@ -1341,11 +1480,16 @@ fn gateway_state_file() -> PathBuf {
     dual_ai_home().join("gateway.state.json")
 }
 
+fn is_help_flag_or_abbrev(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    low == "-h" || (low.starts_with("--h") && "--help".starts_with(&low))
+}
+
 fn is_admin_rpc_eligible(args: &[&str]) -> bool {
     if args.is_empty()
         || args
             .iter()
-            .any(|a| a.trim().is_empty() || matches!(a.trim(), "-h" | "--help"))
+            .any(|a| a.trim().is_empty() || is_help_flag_or_abbrev(a.trim()))
     {
         return false;
     }
@@ -1383,26 +1527,57 @@ fn is_admin_rpc_eligible(args: &[&str]) -> bool {
             has_check
         }
         "memory" => {
-            let tail: Vec<String> = args.iter().skip(1).map(|s| s.trim().to_ascii_lowercase()).collect();
-            if tail.iter().any(|t| t == "verify-run" || t.starts_with("--cmd")) {
+            if args.len() < 2 {
                 return false;
             }
-            let first_pos = tail.iter().find(|t| !t.starts_with('-')).map(|s| s.as_str());
-            matches!(
-                first_pos,
-                Some(
-                    "stats"
-                        | "list"
-                        | "inbox"
-                        | "approve"
-                        | "dismiss"
-                        | "mute"
-                        | "retire"
-                        | "purge"
-                        | "feedback-mode"
-                        | "record-override"
-                )
-            )
+            let sub = args[1].trim().to_ascii_lowercase();
+            let allowed_sub = matches!(
+                sub.as_str(),
+                "stats"
+                    | "list"
+                    | "inbox"
+                    | "prefs"
+                    | "promote"
+                    | "retire"
+                    | "purge"
+                    | "apply_pref"
+                    | "apply_pref_global"
+                    | "pin_pref"
+                    | "pin_pref_global"
+                    | "mute_pref"
+                    | "forget_pref"
+                    | "record_override"
+                    | "record_ignore"
+            );
+            if !allowed_sub {
+                return false;
+            }
+            let mut idx = 2usize;
+            let mut has_target = false;
+            while idx < args.len() {
+                let raw_tok = args[idx].trim();
+                let low = raw_tok.to_ascii_lowercase();
+                match low.as_str() {
+                    "--contradict" | "--global" | "--json" => {
+                        idx += 1;
+                    }
+                    "--status" | "--task-class" | "--model" | "--effort" | "--scope" => {
+                        if idx + 1 >= args.len() || args[idx + 1].trim().starts_with('-') {
+                            return false;
+                        }
+                        idx += 2;
+                    }
+                    _ if !raw_tok.starts_with('-') && !has_target => {
+                        if matches!(low.as_str(), "verify-run" | "pause" | "resume") {
+                            return false;
+                        }
+                        has_target = true;
+                        idx += 1;
+                    }
+                    _ => return false,
+                }
+            }
+            true
         }
         _ => false,
     }
@@ -1442,11 +1617,13 @@ fn parse_raw_http_response(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
             saw_zero = true;
             break;
         }
-        if pos + sz > body.len() {
+        let end = pos.checked_add(sz)?;
+        let next = end.checked_add(2)?;
+        if next > body.len() || &body[end..next] != b"\r\n" {
             return None;
         }
-        decoded.extend_from_slice(&body[pos..pos + sz]);
-        pos += sz + 2;
+        decoded.extend_from_slice(&body[pos..end]);
+        pos = next;
     }
     if !saw_zero {
         return None;
@@ -2407,7 +2584,7 @@ async fn identity_action(payload: Value) -> Result<Value, String> {
             _ => return Err(format!("Unsupported identity action: {act}")),
         }
         let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        run_dual_ai_cli_json(&refs, stdin_str.as_deref(), false)
+        run_dual_ai_cli_json(&refs, stdin_str.as_deref(), act == "profile_import")
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3141,16 +3318,26 @@ pub fn run() {
             }
 
             spawn_live_event_watcher(handle.clone());
-            // Auto-bootstrap local tri-protocol proxy gateway in background if enabled in config
+            // Zero-touch cross-machine auto-bootstrap: links installed AI hosts (Antigravity/Codex/Claude/Gemini),
+            // imports local subscription CLIs safely, and starts the local tri-protocol gateway (<5ms fast-path once healthy).
             thread::spawn(move || {
-                match run_dual_ai_cli_json(&["gateway", "ensure"], None, false) {
+                match run_dual_ai_cli_json(&["bootstrap"], None, false) {
                     Ok(val) => {
                         if let Some(rt) = val.get("runtime") {
                             let _ = handle.emit("dual-ai-runtime", rt);
                         }
                     }
-                    Err(err) => {
-                        let _ = handle.emit("dual-ai-runtime-error", json!({ "error": err }));
+                    Err(_) => {
+                        match run_dual_ai_cli_json(&["gateway", "ensure"], None, false) {
+                            Ok(val) => {
+                                if let Some(rt) = val.get("runtime") {
+                                    let _ = handle.emit("dual-ai-runtime", rt);
+                                }
+                            }
+                            Err(err) => {
+                                let _ = handle.emit("dual-ai-runtime-error", json!({ "error": err }));
+                            }
+                        }
                     }
                 }
             });

@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.6.2 — Seamless Multi-Model Continuity, Zero-Touch Cross-Machine Bootstrap & Anti-Double-Billing Guards
+
+### Highlights
+- **Zero-Touch Cross-Machine Multi-Host Bootstrap (`src/dual_ai/installer.py`, `src/dual_ai/config.py`, `src/dual_ai/provider_store.py`, `desktop/src-tauri/src/lib.rs`)**:
+  - Added `dual-ai bootstrap` and automatic background startup self-bootstrap in the Tauri Desktop App (`<5ms` fast-path once healthy, respecting user opt-out and `dual-ai uninstall`).
+  - Idempotently links bidirectional `dual-ai` MCP servers into installed **Codex CLI** (`codex mcp add`) and **Claude Code CLI** (`claude mcp add --scope user`) with strict ownership markers (`dual_ai.mcp_server`) so user-customized MCP configs are never overwritten and `~/.codex/config.toml` is never directly hand-edited.
+  - Generates stable cross-platform launchers (`~/.dual-ai/bin/dual-ai.cmd` and `~/.dual-ai/bin/dual-ai`), cross-platform Windows/POSIX `SKILL.md` templates, self-healing `consult.py`/`hook_runner.py` shims, and loopback discovery files (`~/.dual-ai/endpoint.{env,ps1,sh}`).
+  - Expanded GUI `PATH` & native `.exe`-first binary discovery across Windows (`codex.exe` vendor binary, `agy.exe`, `claude.exe`, `Python3*`), macOS (`/opt/homebrew/bin`, `Antigravity.app`), and Linux (`~/.local/bin`, `~/.npm-global/bin`), while keeping silent env-discovered paid API keys disabled (`enabled=False, allow_paid_fallback=False`) until explicitly enabled.
+- **Full Unredacted Inter-Model Collaboration & Lean Workspace Blackboard (`src/dual_ai/blackboard.py`, `src/dual_ai/orchestrator.py`, `src/dual_ai/mcp_server.py`, `src/dual_ai/security.py`)**:
+  - Added `src/dual_ai/blackboard.py` (`dual-ai blackboard show|clear`), persisting a compact, workspace- & profile-isolated collaboration blackboard (2h active TTL, head+tail preservation with balanced Markdown code fences) plus a single-call `<30ms` `3s`-cached Git workspace snapshot (emitting `0` tokens on clean working trees and keeping `debate` 100% blind to prior model opinions).
+  - Enabled full unredacted collaboration (`unredacted_collaboration=True`) across inter-model prompt materials, `WorkerResult` responses, and MCP `consult`/`debate`/`swarm` model payloads while retaining secret redaction on UI/WebView event streams.
+- **Zero-Overhead Lazy Probing, Proportional Swarm Handoffs & Strict Anti-Double-Billing (`src/dual_ai/orchestrator.py`)**:
+  - Added lazy on-demand backup provider status probing on targeted `consult` calls (`0ms` extra probe latency when the requested provider is healthy; seamless cross-family failover on pre-inference `429`/`401`/`404` admission rejections without polluting `record_habit_signal`).
+  - Added strict anti-double-billing guards: isolated post-invoke SQLite/telemetry errors from model execution, prohibited retry/failover on metered API/relay `TimeoutExpired` or mid-stream `RuntimeError`, locked out timed-out families/providers from repeat calls, and replaced fixed 4,000-char Swarm stage truncation with proportional `16,000`-char stage budgeting that always preserves Stage 1 `PLAN`.
+- **Accurate Star-Map Sub-Call Telemetry, Gateway Daemon Survival & Pre-Delivery Static Integrity Gate (`apps/mcp-app/src/ui_core.js`, `apps/mcp-app/src/state_helpers.js`, `src/dual_ai/mcp_server.py`, `src/dual_ai/gateway_translate.py`, `tests/test_static_integrity_gate.py`, `scripts/check.ps1`)**:
+  - Fixed false `"改道 · 已改道" (Rerouted)` badges on active parent/subagent cards when an attached sub-call times out: attached `consult`/`debate`/`swarm` sub-call failures now emit `phase.changed(subcall_failed=True)` instead of terminating the parent run with `run.error`, and `classifyAccountErrorLabels()` distinguishes true reroutes (`已改道`) from timeouts (`已超时`) and errors (`未完成`).
+  - Hardened gateway survival & 4-protocol translation: background `ensure_gateway_running()` during MCP `initialize` with Windows `CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS`, FIFO `tool_call_id` pairing for concurrent same-name Gemini `functionCall`/`functionResponse` blocks, OpenAI Responses non-delta tool arguments, and JSON-array fallback for `:streamGenerateContent` without `?alt=sse`.
+  - Added automated pre-delivery static & contract verification (`scripts/check.ps1` + `tests/test_static_integrity_gate.py` with fault-injection self-tests) locking Python 3.10+ internal import resolution, closure outer-variable assignment order, 1:1 Python/Rust Admin RPC allowlist parity, and 6-manifest version sync.
+
 ## v1.6.1 — Fiber-Optic Energy Beams, Theme-Adaptive Dynamic Island Capsule & Deep Full-Stack Security Hardening
 
 ### Highlights

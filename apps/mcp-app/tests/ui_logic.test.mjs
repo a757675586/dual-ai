@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   SETTINGS_TABS,
   buildCommandPaletteItems,
+  classifyAccountErrorLabels,
   classifyDesktopUpgradeGuard,
   deriveMostConstrainedQuota,
   filterCommandPaletteItems,
@@ -91,4 +92,23 @@ test("classifyDesktopUpgradeGuard protects running tasks from abrupt restart", (
   assert.equal(classifyDesktopUpgradeGuard(false, true), "auto_silent");
   assert.equal(classifyDesktopUpgradeGuard(true, true), "confirm_running");
   assert.equal(classifyDesktopUpgradeGuard(false, false), "failed");
+});
+
+test("classifyAccountErrorLabels never falsely labels timeouts or errors as Rerouted", () => {
+  assert.deepEqual(
+    classifyAccountErrorLabels({ state: "error", rerouted: false, summary: "调用超时 (210s)" }, true),
+    { statusText: "已超时", errBadge: "超时" }
+  );
+  assert.deepEqual(
+    classifyAccountErrorLabels({ state: "error", rerouted: false, summary: "Request timeout" }, false),
+    { statusText: "Timed out", errBadge: "Timeout" }
+  );
+  assert.deepEqual(
+    classifyAccountErrorLabels({ state: "error", rerouted: false, summary: "HTTP 502 Bad Gateway" }, true),
+    { statusText: "未完成", errBadge: "失败" }
+  );
+  assert.deepEqual(
+    classifyAccountErrorLabels({ state: "error", rerouted: true, summary: "节点失败，已改道下一候选" }, true),
+    { statusText: "已改道", errBadge: "改道" }
+  );
 });

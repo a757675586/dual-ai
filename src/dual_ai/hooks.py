@@ -1192,9 +1192,18 @@ def process_hook_payload(raw_payload: dict[str, Any], *, host: str = "antigravit
         tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         tool_name = str(tool_call.get("name") or "").strip().lower()
         tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
-        is_dual_tool = tool_name.startswith("dual_ai_") or (
-            tool_name == "call_mcp_tool" and "dual-ai" in str(tool_args.get("ServerName") or "").lower()
+        eff_dual_tool = (
+            str(tool_args.get("ToolName") or "").strip().lower()
+            if (tool_name == "call_mcp_tool" and "dual-ai" in str(tool_args.get("ServerName") or "").lower())
+            else tool_name
         )
+        is_dual_tool = eff_dual_tool in {
+            "dual_ai_consult",
+            "dual_ai_debate",
+            "dual_ai_swarm",
+            "dual_ai_goal",
+            "dual_ai_emit_event",
+        }
         now = time.time()
 
         with cross_process_lock(lock_path, timeout_sec=3.0):

@@ -37,6 +37,7 @@ def test_arch_import_direction_and_leaf_module_isolation():
         "gateway_resilience.py",
         "gateway_translate.py",
         "sse_tap.py",
+        "blackboard.py",
     )
     for fname in leaf_modules:
         p = src_dir / fname

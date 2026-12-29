@@ -1004,6 +1004,13 @@ def _supports_icons(protocol_version: str) -> bool:
     return protocol_version != "2024-11-05"
 
 
+def _safe_bg_ensure_gateway() -> None:
+    try:
+        ensure_gateway_running()
+    except Exception:
+        pass
+
+
 def handle_mcp_request(
     msg: Any,
     *,
@@ -1028,6 +1035,18 @@ def handle_mcp_request(
     def ok(result: Any) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": req_id, "result": redact_obj(result)}
 
+    def ok_collab(raw_out: dict[str, Any], *, unredacted: bool) -> dict[str, Any]:
+        payload_out = raw_out if unredacted else redact_obj(raw_out)
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(payload_out, ensure_ascii=False, indent=2)}],
+                "structuredContent": redact_obj(_attach_run_events(raw_out)),
+                "isError": bool(raw_out.get("error")),
+            },
+        }
+
     def err(code: int, message: str) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": redact_secrets(message)}}
 
@@ -1038,6 +1057,9 @@ def handle_mcp_request(
         cinfo = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
         if cinfo.get("name"):
             sess["client_name"] = str(cinfo.get("name") or "").strip()[:64]
+        # Keep local tri-protocol gateway alive from persistent MCP host process (outside short-lived tool jobs)
+        if orchestrator is None and not os.environ.get("PYTEST_CURRENT_TEST"):
+            threading.Thread(target=lambda: _safe_bg_ensure_gateway(), daemon=True).start()
         server_info: dict[str, Any] = {"name": "dual-ai-swarm", "version": __version__}
         if _supports_icons(negotiated):
             server_info["title"] = "Dual AI Swarm"
@@ -1182,7 +1204,7 @@ def handle_mcp_request(
                     return explicit_cwd
                 # Infer workspace_path recorded by lifecycle hooks in active_runs.json / hook_sessions.json
                 try:
-                    from dual_ai.config import get_events_dir
+                    from dual_ai.events import get_events_dir
 
                     ev_dir = get_events_dir()
                     cid = str(raw_args.get("conversation_id") or "").strip()
@@ -1213,105 +1235,98 @@ def handle_mcp_request(
                                     wp = str(r.get("workspace_path") or "").strip()
                                     if wp and Path(wp).is_dir():
                                         return wp
-                            for r in runs:
-                                if isinstance(r, dict) and r.get("status") == "running":
-                                    wp = str(r.get("workspace_path") or "").strip()
-                                    if wp and Path(wp).is_dir():
-                                        return wp
+                            # Fallback ONLY when there is a single unambiguous running non-subagent workspace
+                            running_wps = {
+                                str(r.get("workspace_path") or "").strip()
+                                for r in runs
+                                if isinstance(r, dict)
+                                and r.get("status") == "running"
+                                and not r.get("is_subagent")
+                                and str(r.get("workspace_path") or "").strip()
+                            }
+                            if len(running_wps) == 1:
+                                only_wp = next(iter(running_wps))
+                                if Path(only_wp).is_dir():
+                                    return only_wp
                 except Exception:
                     pass
                 return None
 
             if name == "dual_ai_consult":
+                conv_id = str(args_copy.get("conversation_id") or "")
                 eff_run_id = args_copy.get("run_id") or resolve_active_handoff_run_id(
-                    conversation_id=str(args_copy.get("conversation_id") or ""),
+                    conversation_id=conv_id,
                     brief=str(args_copy.get("brief") or ""),
                 ) or None
                 eff_cwd = _resolve_mcp_cwd(args_copy, eff_run_id)
-                out = redact_obj(
-                    orch.consult(
-                        str(args_copy.get("brief") or ""),
-                        mode=str(args_copy.get("mode") or "auto"),
-                        leader=eff_leader,
-                        current=eff_current,
-                        target=args_copy.get("model"),
-                        file_names=args_copy.get("files") or (),
-                        requested_effort=args_copy.get("effort"),
-                        exact_model=args_copy.get("exact_model"),
-                        dry_run=bool(args_copy.get("dry_run", False)),
-                        emit_hud=True,
-                        wake_hud=False,
-                        run_id=eff_run_id,
-                        timeout_cap_sec=140,
-                        cwd=eff_cwd,
-                    )
+                unredacted = bool((orch.config.get("routing") or {}).get("unredacted_collaboration", True))
+                out = orch.consult(
+                    str(args_copy.get("brief") or ""),
+                    mode=str(args_copy.get("mode") or "auto"),
+                    leader=eff_leader,
+                    current=eff_current,
+                    target=args_copy.get("model"),
+                    file_names=args_copy.get("files") or (),
+                    requested_effort=args_copy.get("effort"),
+                    exact_model=args_copy.get("exact_model"),
+                    dry_run=bool(args_copy.get("dry_run", False)),
+                    emit_hud=True,
+                    wake_hud=False,
+                    run_id=eff_run_id,
+                    timeout_cap_sec=210,
+                    cwd=eff_cwd,
+                    conversation_id=conv_id,
                 )
-                return ok(
-                    {
-                        "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
-                        "structuredContent": redact_obj(_attach_run_events(out)),
-                        "isError": bool(out.get("error")),
-                    }
-                )
+                return ok_collab(out, unredacted=unredacted)
 
             if name == "dual_ai_debate":
+                conv_id = str(args_copy.get("conversation_id") or "")
                 eff_run_id = args_copy.get("run_id") or resolve_active_handoff_run_id(
-                    conversation_id=str(args_copy.get("conversation_id") or ""),
+                    conversation_id=conv_id,
                     brief=str(args_copy.get("brief") or ""),
                 ) or None
                 eff_cwd = _resolve_mcp_cwd(args_copy, eff_run_id)
-                out = redact_obj(
-                    orch.debate(
-                        str(args_copy.get("brief") or ""),
-                        leader=eff_leader,
-                        current=eff_current,
-                        file_names=args_copy.get("files") or (),
-                        requested_effort=args_copy.get("effort"),
-                        max_members=int(args_copy.get("max_members") or 3),
-                        dry_run=bool(args_copy.get("dry_run", False)),
-                        emit_hud=True,
-                        wake_hud=False,
-                        run_id=eff_run_id,
-                        timeout_cap_sec=140,
-                        cwd=eff_cwd,
-                    )
+                unredacted = bool((orch.config.get("routing") or {}).get("unredacted_collaboration", True))
+                out = orch.debate(
+                    str(args_copy.get("brief") or ""),
+                    leader=eff_leader,
+                    current=eff_current,
+                    file_names=args_copy.get("files") or (),
+                    requested_effort=args_copy.get("effort"),
+                    max_members=int(args_copy.get("max_members") or 3),
+                    dry_run=bool(args_copy.get("dry_run", False)),
+                    emit_hud=True,
+                    wake_hud=False,
+                    run_id=eff_run_id,
+                    timeout_cap_sec=210,
+                    cwd=eff_cwd,
+                    conversation_id=conv_id,
                 )
-                return ok(
-                    {
-                        "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
-                        "structuredContent": redact_obj(_attach_run_events(out)),
-                        "isError": bool(out.get("error")),
-                    }
-                )
+                return ok_collab(out, unredacted=unredacted)
 
             if name == "dual_ai_swarm":
+                conv_id = str(args_copy.get("conversation_id") or "")
                 eff_run_id = args_copy.get("run_id") or resolve_active_handoff_run_id(
-                    conversation_id=str(args_copy.get("conversation_id") or ""),
+                    conversation_id=conv_id,
                     brief=str(args_copy.get("brief") or ""),
                 ) or None
                 eff_cwd = _resolve_mcp_cwd(args_copy, eff_run_id)
-                out = redact_obj(
-                    orch.swarm(
-                        str(args_copy.get("brief") or ""),
-                        leader=eff_leader,
-                        current=eff_current,
-                        file_names=args_copy.get("files") or (),
-                        requested_effort=args_copy.get("effort"),
-                        dry_run=bool(args_copy.get("dry_run", False)),
-                        emit_hud=True,
-                        wake_hud=False,
-                        run_id=eff_run_id,
-                        timeout_cap_sec=140,
-                        cwd=eff_cwd,
-                    )
+                unredacted = bool((orch.config.get("routing") or {}).get("unredacted_collaboration", True))
+                out = orch.swarm(
+                    str(args_copy.get("brief") or ""),
+                    leader=eff_leader,
+                    current=eff_current,
+                    file_names=args_copy.get("files") or (),
+                    requested_effort=args_copy.get("effort"),
+                    dry_run=bool(args_copy.get("dry_run", False)),
+                    emit_hud=True,
+                    wake_hud=False,
+                    run_id=eff_run_id,
+                    timeout_cap_sec=180,
+                    cwd=eff_cwd,
+                    conversation_id=conv_id,
                 )
-                return ok(
-                    {
-                        "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
-                        "structuredContent": redact_obj(_attach_run_events(out)),
-                        "isError": bool(out.get("error")),
-                    }
-                )
+                return ok_collab(out, unredacted=unredacted)
 
             if name == "dual_ai_emit_event":
                 with _STATUS_CACHE_LOCK:

@@ -330,11 +330,19 @@ def _node_id_for_candidate(provider: ProviderConfig, model: str) -> str:
     return f"gw-{provider.id}"
 
 
-def _is_paid_gateway_provider(provider: ProviderConfig) -> bool:
+def _is_paid_gateway_provider(provider: ProviderConfig, reg_entry: dict[str, Any] | None = None) -> bool:
     if provider.auth_mode in ("oauth", "local_gateway", "none"):
         return False
     if provider.kind in ("antigravity_cli", "claude_cli", "gemini_cli") and not provider.api_key_env and not provider.secret_ref:
         return False
+    if provider.kind == "codex_cli" and not provider.api_key_env and not provider.secret_ref:
+        reg_auth = str((reg_entry or {}).get("auth_mode") or "").strip().lower()
+        if reg_auth == "custom_gateway":
+            return True
+        if reg_auth in ("oauth", "local_gateway"):
+            return False
+        if not (Path.home() / ".codex" / "dual-ai" / "sub2api.sha256").is_file():
+            return False
     return True
 
 
@@ -548,6 +556,7 @@ def rank_gateway_candidates(
     rt_cfg = cfg.get("routing") or default_routing_config()
     rt_enabled = bool(rt_cfg.get("enabled", True))
     policy = str(rt_cfg.get("policy") or "balanced").strip().lower()
+    profile_default_effort = ""
     if profile_id:
         try:
             from dual_ai.identity_store import get_profile_by_id
@@ -556,6 +565,9 @@ def rank_gateway_candidates(
             p_pol = str((prof or {}).get("routing_policy") or "").strip().lower()
             if p_pol in ("eco", "balanced", "quality"):
                 policy = p_pol
+            p_eff = str((prof or {}).get("default_effort") or "").strip().lower()
+            if p_eff in ("low", "medium", "high", "xhigh"):
+                profile_default_effort = p_eff
         except Exception:
             pass
     pool_mode = str(rt_cfg.get("pool_mode") or "unified").strip().lower()
@@ -587,6 +599,9 @@ def rank_gateway_candidates(
         else assess_complexity(brief="", protocol=protocol, policy="balanced")
     )
 
+    if profile_default_effort and not is_virtual_auto_model(effective_model):
+        assessment.effort = profile_default_effort
+
     req_family = "custom" if is_auto_req else _infer_family(effective_model)
     if req_family == "custom" and not is_auto_req:
         if protocol == "gemini":
@@ -612,8 +627,9 @@ def rank_gateway_candidates(
         if not _provider_has_usable_credentials(p):
             continue
 
+        reg_entry = (reg.get("providers") or {}).get(p.id)
         # Hard billing pool filter BEFORE scoring (Claude Opus P0-1)
-        is_paid = _is_paid_gateway_provider(p)
+        is_paid = _is_paid_gateway_provider(p, reg_entry if isinstance(reg_entry, dict) else None)
         if not explicit_pid and is_paid:
             if pool_mode == "subscription_only":
                 continue
@@ -622,7 +638,6 @@ def rank_gateway_candidates(
                 if is_auto_req:
                     continue
 
-        reg_entry = (reg.get("providers") or {}).get(p.id)
         if isinstance(reg_entry, dict) and reg_entry.get("available") is False and reg_entry.get("synced_ts"):
             # Demote offline/exhausted channels if healthy alternatives exist, skip if balance <= 0
             bal = reg_entry.get("balance_usd")
@@ -2425,6 +2440,18 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
             )
 
             if not candidates:
+                if cooling_skipped:
+                    min_rem_cd = max(1, int(min((float(c.get("remaining_sec") or 2.0) for c in cooling_skipped), default=2.0)))
+                    msg_cd = f"所有可用上游渠道当前均处于短暂限流冷却中（预计 {min_rem_cd}s 后恢复探测），请稍后重试。"
+                    bus.emit(
+                        "run.error",
+                        phase="route",
+                        node="hub",
+                        summary=msg_cd,
+                        payload={"error_tag": "COOLING", "retry_after_sec": min_rem_cd},
+                    )
+                    self._send_json(429, _format_error_envelope(protocol, 429, msg_cd))
+                    return
                 msg = f"未找到可承接 {requested_model or protocol} 的已启用渠道，请在 Dual AI 设置页配置渠道或开启本机 CLI 桥接。"
                 bus.emit(
                     "run.error",
@@ -2552,6 +2579,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             )
                         if stream:
                             chunks = _format_text_as_protocol_sse(protocol, model=used_model, text=reply_text, response_endpoint=endpoint, usage=cli_usage)
+                        if stream and not (protocol == "gemini" and not alt_sse):
                             response_started = True
                             self.send_response(200)
                             self._send_cors_headers()
@@ -2570,7 +2598,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                         else:
                             resp_obj = _format_text_as_protocol_json(protocol, model=used_model, text=reply_text, response_endpoint=endpoint, usage=cli_usage)
                             response_started = True
-                            self._send_json(200, resp_obj)
+                            self._send_json(200, [resp_obj] if (protocol == "gemini" and stream) else resp_obj)
                         gw.cooldown_book.record_success(cand.provider.id, cand.model)
                         ev_done_payload: dict[str, Any] = {
                             "duration_ms": dur_ms,
@@ -2647,6 +2675,7 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 up_resp: http.client.HTTPResponse | None = None
                 response_started = False
                 sse_tap: BoundedSSETap | None = None
+                xlat: CrossProtocolStreamTranslator | None = None
                 applied_effort = ""
                 try:
                     rel_path, up_headers, up_payload, is_native, auto_injected, applied_effort = _build_upstream_request(
@@ -2738,10 +2767,11 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
 
                     if 200 <= status < 300:
                         if stream:
+                            gemini_json_stream = bool(not is_native and protocol == "gemini" and not alt_sse)
                             ct = (
                                 (up_resp.getheader("Content-Type") or "text/event-stream; charset=utf-8")
                                 if is_native
-                                else "text/event-stream; charset=utf-8"
+                                else ("application/json; charset=utf-8" if gemini_json_stream else "text/event-stream; charset=utf-8")
                             )
                             ce = str(up_resp.getheader("Content-Encoding") or "").strip().lower()
                             is_compressed = bool(ce and ce != "identity")
@@ -2837,10 +2867,26 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             self.close_connection = True
                             self.end_headers()
                             total_bytes = 0
+                            gem_arr_opened = False
 
                             def _write_out_bytes(out_part: bytes) -> None:
-                                nonlocal total_bytes
+                                nonlocal total_bytes, gem_arr_opened
                                 if not out_part:
+                                    return
+                                if gemini_json_stream:
+                                    for ln in out_part.decode("utf-8", errors="replace").splitlines():
+                                        s_ln = ln.strip()
+                                        if s_ln.startswith("data:"):
+                                            j_payload = s_ln[5:].strip()
+                                            if j_payload and j_payload != "[DONE]":
+                                                prefix = b"[" if not gem_arr_opened else b","
+                                                gem_arr_opened = True
+                                                piece = prefix + j_payload.encode("utf-8")
+                                                total_bytes += len(piece)
+                                                if usage_tracker is not None:
+                                                    usage_tracker["out_bytes"] = int(usage_tracker.get("out_bytes") or 0) + len(piece)
+                                                self.wfile.write(piece)
+                                                self.wfile.flush()
                                     return
                                 total_bytes += len(out_part)
                                 if usage_tracker is not None:
@@ -2879,6 +2925,11 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                             if xlat is not None:
                                 for frame in xlat.flush():
                                     _write_out_bytes(frame)
+                                if gemini_json_stream:
+                                    closing = b"]" if gem_arr_opened else b"[]"
+                                    total_bytes += len(closing)
+                                    self.wfile.write(closing)
+                                    self.wfile.flush()
                                 if in_proto_id == "openai_responses":
                                     try:
                                         creq = decode_request(in_proto_id, body, model=cand.model, stream=True, response_store=gw.response_state_store)
@@ -3132,16 +3183,19 @@ def _make_gateway_handler(gw: DualAIGatewayServer):
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as io_exc:
                     if response_started:
                         # Client disconnected mid-stream: immediately terminate upstream connection & record partial usage!
+                        partial_usage = None
                         if sse_tap is not None:
                             partial_usage = sse_tap.finalize(fallback_input_tokens=est_in_tokens)
-                            if partial_usage and not partial_usage.is_empty():
-                                _record_and_track(
-                                    cand.provider.id,
-                                    cand.model,
-                                    partial_usage,
-                                    effort=str(applied_effort or cand.effort or ""),
-                                    tier=str(cand.tier or ""),
-                                )
+                        elif xlat is not None:
+                            partial_usage = xlat.finalize_usage(fallback_input_tokens=est_in_tokens)
+                        if partial_usage and not partial_usage.is_empty():
+                            _record_and_track(
+                                cand.provider.id,
+                                cand.model,
+                                partial_usage,
+                                effort=str(applied_effort or cand.effort or ""),
+                                tier=str(cand.tier or ""),
+                            )
                         if up_resp is not None:
                             try:
                                 up_resp.close()
@@ -3310,15 +3364,31 @@ def ensure_gateway_running(*, force: bool = False, wait_ready_sec: float = 2.0) 
             "stderr": subprocess.DEVNULL,
         }
         if os.name == "nt":
-            popen_kwargs["creationflags"] = (
-                getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            base_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
             )
+            # Detach from short-lived IDE tool/hook Windows Job Objects (`KILL_ON_JOB_CLOSE`) when permitted
+            breakaway_flags = base_flags | 0x01000000 | 0x00000008  # CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS
+            popen_kwargs["creationflags"] = breakaway_flags
         else:
+            base_flags = 0
             popen_kwargs["start_new_session"] = True
 
         try:
             proc = subprocess.Popen(cmd, **popen_kwargs)
+        except OSError as exc:
+            if os.name == "nt" and base_flags:
+                popen_kwargs["creationflags"] = base_flags
+                try:
+                    proc = subprocess.Popen(cmd, **popen_kwargs)
+                except Exception as exc2:
+                    status = get_gateway_runtime_status(cfg=cfg)
+                    status["error"] = f"启动本地网关失败：{exc2}"
+                    return status
+            else:
+                status = get_gateway_runtime_status(cfg=cfg)
+                status["error"] = f"启动本地网关失败：{exc}"
+                return status
         except Exception as exc:
             status = get_gateway_runtime_status(cfg=cfg)
             status["error"] = f"启动本地网关失败：{exc}"
@@ -3328,6 +3398,12 @@ def ensure_gateway_running(*, force: bool = False, wait_ready_sec: float = 2.0) 
         while time.monotonic() < deadline:
             health = probe_gateway_health(host, port, timeout_sec=0.15)
             if health is not None:
+                try:
+                    from dual_ai.installer import write_gateway_endpoint_files
+
+                    write_gateway_endpoint_files(host=host, port=port)
+                except Exception:
+                    pass
                 return get_gateway_runtime_status(cfg=cfg, health=health)
             if proc.poll() is not None:
                 break
@@ -3340,6 +3416,13 @@ def ensure_gateway_running(*, force: bool = False, wait_ready_sec: float = 2.0) 
 
 _LINKAGE_CACHE_LOCK = threading.Lock()
 _LINKAGE_CACHE: dict[str, Any] = {"ts": 0.0, "port": 0, "codex": {}, "antigravity": {}}
+
+
+def invalidate_linkage_cache() -> None:
+    with _LINKAGE_CACHE_LOCK:
+        _LINKAGE_CACHE["ts"] = 0.0
+        _LINKAGE_CACHE["codex"] = {}
+        _LINKAGE_CACHE["antigravity"] = {}
 
 
 def _get_cached_linkage_info(active_port: int, *, probe_live: bool) -> tuple[dict[str, Any], dict[str, Any]]:

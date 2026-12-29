@@ -351,13 +351,16 @@ def select_candidates(
         target = infer_alias_from_exact_model(exact_model)
 
     base_order = list(ROUTES.get(mode, ROUTES["ask"])[0])
-    if target:
-        if target == "claude":
+    target_norm = target.strip().lower() if target else None
+    if target_norm:
+        if target_norm in ("openai", "codex"):
+            requested = ["codex"]
+        elif target_norm == "claude":
             requested = ["sonnet", "opus"] if mode in ("write", "extract", "ask") else ["opus", "sonnet"]
-        elif target == "gemini":
+        elif target_norm == "gemini":
             requested = list(dict.fromkeys([a for a in base_order if ALIAS_FAMILY.get(a) == "gemini"] + ["neon", "carbon", "hydrogen"]))
         else:
-            requested = [target]
+            requested = [target_norm]
     else:
         requested = list(base_order)
         for alias in alias_table:
@@ -365,8 +368,19 @@ def select_candidates(
                 requested.append(alias)
 
     non_model_hosts = {"antigravity", "cli", "hud", "mcp"}
-    leader_block = None if leader in non_model_hosts else leader
-    blocked = {b for b in (*(excluded or ()), current, leader_block) if b}
+    leader_low = str(leader or "").strip().lower()
+    leader_block = None if leader_low in non_model_hosts else leader_low
+    blocked: set[str] = set()
+    for raw_b in (*(excluded or ()), current, leader_block):
+        if not raw_b:
+            continue
+        b_low = str(raw_b).strip().lower()
+        if not b_low:
+            continue
+        blocked.add(b_low)
+        for prefix in ("gemini-", "claude-", "openai-", "codex-"):
+            if b_low.startswith(prefix) and len(b_low) > len(prefix):
+                blocked.add(b_low[len(prefix) :])
     # Determine current caller's model family so cross-family collaborators (e.g. Codex/Claude when Gemini leads)
     # are strictly preferred over same-family peers on independent review/architecture/debate/verify tasks.
     current_family = ""
@@ -414,10 +428,14 @@ def select_candidates(
                 continue
 
             eligible_caps = [
-                c for c in caps
-                if c.alias not in blocked and c.provider_id not in blocked and c.slug not in blocked
+                c
+                for c in caps
+                if c.alias.lower() not in blocked
+                and c.provider_id.lower() not in blocked
+                and c.slug.lower() not in blocked
+                and (bool(exact_model) or c.family.lower() not in blocked)
             ]
-            if not eligible_caps or provider_id in blocked:
+            if not eligible_caps or provider_id.lower() in blocked:
                 continue
 
             # Check remaining quota with hysteresis band: < low_quota_pct downgrades cleanly
@@ -446,7 +464,37 @@ def select_candidates(
                 )
             except KeyError:
                 continue
-            if cap.alias in blocked or cap.provider_id in blocked or model_id in blocked:
+
+            canonical_alias = cap.alias if cap.alias in ROLE_META else alias
+            # Tier 2: Lexicographic user-confirmed preference resolved BEFORE block/dedup checks!
+            matched_pref = (
+                confirmed_pref
+                if _pref_matches_candidate(
+                    confirmed_pref,
+                    alias=canonical_alias,
+                    model_id=model_id,
+                    family=cap.family,
+                    provider_id=provider_id,
+                )
+                else None
+            )
+            pref_penalty = 0 if matched_pref is not None else 1
+            pref_id = str(matched_pref["id"]) if matched_pref is not None else ""
+            if matched_pref is not None and not requested_effort and not is_low_quota:
+                pref_eff = str(matched_pref.get("preferred_effort") or "").strip().lower()
+                if pref_eff:
+                    if cap.effort_model_map:
+                        effort, clamped = clamp_effort(pref_eff, list(cap.effort_model_map.keys()))
+                        model_id = cap.effort_model_map.get(effort, model_id)
+                    else:
+                        effort, clamped = clamp_effort(pref_eff, cap.supported_efforts, allow_extra=False)
+
+            if (
+                cap.alias.lower() in blocked
+                or cap.provider_id.lower() in blocked
+                or model_id.lower() in blocked
+                or (not exact_model and cap.family.lower() in blocked)
+            ):
                 continue
             dedup_key = (provider_id, model_id)
             if dedup_key in seen_provider_model:
@@ -491,30 +539,6 @@ def select_candidates(
                     shadow_delta = float(adj.get("delta") or 0.0)
                 except Exception:
                     shadow_delta = 0.0
-
-            canonical_alias = cap.alias if cap.alias in ROLE_META else alias
-            # Tier 2: Lexicographic user-confirmed preference (NEVER weighted-summed with capability score!)
-            matched_pref = (
-                confirmed_pref
-                if _pref_matches_candidate(
-                    confirmed_pref,
-                    alias=canonical_alias,
-                    model_id=model_id,
-                    family=cap.family,
-                    provider_id=provider_id,
-                )
-                else None
-            )
-            pref_penalty = 0 if matched_pref is not None else 1
-            pref_id = str(matched_pref["id"]) if matched_pref is not None else ""
-            if matched_pref is not None and not requested_effort and not is_low_quota:
-                pref_eff = str(matched_pref.get("preferred_effort") or "").strip().lower()
-                if pref_eff:
-                    if cap.effort_model_map:
-                        effort, clamped = clamp_effort(pref_eff, list(cap.effort_model_map.keys()))
-                        model_id = cap.effort_model_map.get(effort, model_id)
-                    else:
-                        effort, clamped = clamp_effort(pref_eff, cap.supported_efforts, allow_extra=True)
 
             # Tier 3: Bounded verified-only capability score within same tier
             active_rank_score = round(idx - (shadow_delta * 5.0), 4) if fb_mode == "active" else float(idx)

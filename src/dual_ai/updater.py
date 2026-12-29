@@ -1077,6 +1077,13 @@ def _run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout_sec: int = 120)
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    raw_pp = env.get("PYTHONPATH")
+    if raw_pp:
+        kept_pp = [p for p in raw_pp.split(os.pathsep) if p and Path(p).is_dir()]
+        if kept_pp:
+            env["PYTHONPATH"] = os.pathsep.join(kept_pp)
+        else:
+            env.pop("PYTHONPATH", None)
     kwargs: dict[str, Any] = {
         "cwd": str(cwd) if cwd else None,
         "env": env,

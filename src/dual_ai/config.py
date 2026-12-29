@@ -16,7 +16,13 @@ import threading
 import time
 from typing import Any, Iterator
 
-from dual_ai.security import compute_provider_fingerprint, validate_endpoint, write_provider_binding
+from dual_ai.security import (
+    compute_provider_fingerprint,
+    validate_endpoint,
+    validate_env_var_name,
+    validate_provider_id,
+    write_provider_binding,
+)
 from dual_ai.types import ProviderConfig
 
 if sys.platform == "win32":
@@ -179,24 +185,96 @@ def read_codex_toml_readonly(path: Path | None = None) -> dict[str, Any]:
         return {}
 
 
-def detect_cli_binary(name: str) -> str | None:
-    """Locate official CLI binaries across Windows/macOS/Linux."""
-    found = shutil.which(name)
-    if found:
-        return found
-    if name == "agy":
+def _iter_extra_cli_dirs() -> list[Path]:
+    """Return standard user/GUI CLI directories often missing from Finder/Explorer GUI PATH."""
+    home = Path.home()
+    dirs: list[Path] = []
+    if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            cand = Path(local_app) / "agy" / "bin" / "agy.exe"
-            if cand.is_file():
-                return str(cand)
-    if name == "codex":
         appdata = os.environ.get("APPDATA", "")
+        dirs.append(home / ".local" / "bin")
         if appdata:
-            pkg = Path(appdata) / "npm" / "node_modules" / "@openai" / "codex"
-            matches = list(pkg.glob("node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe"))
-            if len(matches) == 1:
-                return str(matches[0])
+            dirs.append(Path(appdata) / "npm")
+        if local_app:
+            dirs.append(Path(local_app) / "agy" / "bin")
+            py_root = Path(local_app) / "Programs" / "Python"
+            if py_root.is_dir():
+                for sub in sorted(py_root.glob("Python3*"), reverse=True):
+                    dirs.append(sub / "Scripts")
+                    dirs.append(sub)
+    else:
+        dirs.extend(
+            [
+                home / ".local" / "bin",
+                home / ".npm-global" / "bin",
+                home / ".cargo" / "bin",
+                Path("/opt/homebrew/bin"),
+                Path("/usr/local/bin"),
+                Path("/Applications/Antigravity.app/Contents/Resources/app/bin"),
+            ]
+        )
+        nvm_dir = home / ".nvm" / "versions" / "node"
+        if nvm_dir.is_dir():
+            for sub in sorted(nvm_dir.glob("*/bin"), reverse=True):
+                dirs.append(sub)
+    return dirs
+
+
+def _resolve_non_ps1_which(name: str, path_arg: str | None = None) -> str | None:
+    """Resolve an executable via shutil.which while rejecting bare .ps1 scripts on Windows."""
+    if os.name == "nt":
+        # Prefer native .exe before .cmd/.bat wrappers and never return unexecutable bare .ps1
+        base = Path(name).stem if name.lower().endswith((".exe", ".cmd", ".bat", ".ps1")) else name
+        for ext in (".exe", ".cmd", ".bat"):
+            hit = shutil.which(base + ext, path=path_arg)
+            if hit and Path(hit).is_file():
+                return str(hit)
+        hit = shutil.which(name, path=path_arg)
+        if hit and not hit.lower().endswith(".ps1") and Path(hit).is_file():
+            return str(hit)
+        return None
+    hit = shutil.which(name, path=path_arg)
+    return str(hit) if (hit and Path(hit).is_file()) else None
+
+
+def detect_cli_binary(name: str) -> str | None:
+    """Locate official CLI binaries across Windows/macOS/Linux (including GUI-launched minimal PATH).
+
+    On Windows, prefers native vendor `.exe` binaries over `.cmd` shims whenever available to avoid
+    `cmd.exe` batch metacharacter & quoting pitfalls.
+    """
+    if os.name == "nt":
+        if name == "agy":
+            local_app = os.environ.get("LOCALAPPDATA", "")
+            if local_app:
+                cand = Path(local_app) / "agy" / "bin" / "agy.exe"
+                if cand.is_file():
+                    return str(cand)
+        elif name == "codex":
+            appdata = os.environ.get("APPDATA", "")
+            if appdata:
+                pkg = Path(appdata) / "npm" / "node_modules" / "@openai" / "codex"
+                matches = sorted(pkg.glob("node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe"))
+                if matches and matches[-1].is_file():
+                    return str(matches[-1])
+        elif name == "claude":
+            for cand in (
+                Path.home() / ".local" / "bin" / "claude.exe",
+                Path(os.environ.get("LOCALAPPDATA", "") or ".") / "Programs" / "claude" / "claude.exe",
+            ):
+                if cand.is_file():
+                    return str(cand)
+
+    found = _resolve_non_ps1_which(name)
+    if found and not (name == "claude" and "anthropicclaude" in found.lower()):
+        return found
+
+    extra_dirs = [str(d) for d in _iter_extra_cli_dirs() if d.is_dir()]
+    if extra_dirs:
+        extra_path = os.pathsep.join(extra_dirs)
+        found_extra = _resolve_non_ps1_which(name, path_arg=extra_path)
+        if found_extra:
+            return found_extra
     return None
 
 
@@ -238,6 +316,7 @@ def default_sync_config() -> dict[str, Any]:
         "codex_history_dismissed": False,
         "antigravity_usage_sync": True,
         "antigravity_history_dismissed": False,
+        "auto_bootstrap_hosts": True,
     }
 
 
@@ -252,6 +331,9 @@ def default_routing_config() -> dict[str, Any]:
         "inject_stream_options": True,  # inject stream_options.include_usage on OpenAI chat streaming
         "feedback_mode": "shadow",  # "shadow" (observe only, default) | "active" (bounded ±20% verified boost) | "off"
         "learning_paused": False,  # when True, pause habit signal capture cleanly
+        "allow_target_reroute": True,  # seamlessly fail over to safe cross-family collaborator when named alias/family times out or hits quota
+        "session_blackboard": True,  # share session takeaways & read-only Git workspace diff-stat within same workspace
+        "unredacted_collaboration": True,  # share full unredacted context & model responses across collaborating models
     }
 
 
@@ -284,6 +366,12 @@ def _sanitize_gateway_config(raw: Any) -> dict[str, Any]:
                 gw["timeout_sec"] = max(15, min(600, t))
             except (TypeError, ValueError):
                 pass
+        if "ttfb_timeout_sec" in raw:
+            try:
+                tt = int(raw["ttfb_timeout_sec"])
+                gw["ttfb_timeout_sec"] = max(5, min(gw["timeout_sec"], tt))
+            except (TypeError, ValueError):
+                pass
     return gw
 
 
@@ -301,6 +389,7 @@ def _sanitize_sync_config(raw: Any) -> dict[str, Any]:
             "codex_history_dismissed",
             "antigravity_usage_sync",
             "antigravity_history_dismissed",
+            "auto_bootstrap_hosts",
         ):
             if key in raw:
                 sync[key] = bool(raw[key])
@@ -339,6 +428,12 @@ def _sanitize_routing_config(raw: Any) -> dict[str, Any]:
             rt["inject_stream_options"] = bool(raw["inject_stream_options"])
         if "learning_paused" in raw:
             rt["learning_paused"] = bool(raw["learning_paused"])
+        if "allow_target_reroute" in raw:
+            rt["allow_target_reroute"] = bool(raw["allow_target_reroute"])
+        if "session_blackboard" in raw:
+            rt["session_blackboard"] = bool(raw["session_blackboard"])
+        if "unredacted_collaboration" in raw:
+            rt["unredacted_collaboration"] = bool(raw["unredacted_collaboration"])
     return rt
 
 
@@ -617,10 +712,13 @@ def update_runtime_config(
 
 def bind_http_provider(provider: ProviderConfig) -> str:
     """Create/update the model-agnostic provider fingerprint for an HTTP relay provider."""
+    safe_pid = validate_provider_id(provider.id)
+    if provider.api_key_env:
+        validate_env_var_name(provider.api_key_env)
     validate_endpoint(provider.base_url, allow_path=True)
     settings = provider_binding_settings(provider)
-    binding_file = get_bindings_dir() / f"{provider.id}.sha256"
-    return write_provider_binding(binding_file, provider.id, settings)
+    binding_file = get_bindings_dir() / f"{safe_pid}.sha256"
+    return write_provider_binding(binding_file, safe_pid, settings)
 
 
 def provider_binding_settings(provider: ProviderConfig) -> dict[str, Any]:
@@ -653,7 +751,10 @@ def build_config_from_preset(
     if preset == "cli":
         providers = [p for p in auto_detect_providers() if p.kind.endswith("_cli")]
     elif preset == "openai-relay":
-        pid = provider_id or "relay-openai"
+        pid = validate_provider_id(provider_id or "relay-openai")
+        eff_url = (base_url or "https://api.openai.com/v1").strip()
+        validate_endpoint(eff_url, allow_path=True)
+        eff_env = validate_env_var_name(api_key_env or "OPENAI_API_KEY")
         providers = [
             ProviderConfig(
                 id=pid,
@@ -661,15 +762,18 @@ def build_config_from_preset(
                 display_name="OpenAI Compatible Relay",
                 family="codex",
                 auth_mode="api_key",
-                base_url=base_url or "https://api.openai.com/v1",
-                api_key_env=api_key_env or "OPENAI_API_KEY",
+                base_url=eff_url,
+                api_key_env=eff_env,
                 wire_api=wire_api or "chat_completions",
                 default_model=default_model,
                 priority=10,
             )
         ]
     elif preset == "anthropic-relay":
-        pid = provider_id or "relay-anthropic"
+        pid = validate_provider_id(provider_id or "relay-anthropic")
+        eff_url = (base_url or "https://api.anthropic.com").strip()
+        validate_endpoint(eff_url, allow_path=True)
+        eff_env = validate_env_var_name(api_key_env or "ANTHROPIC_API_KEY")
         providers = [
             ProviderConfig(
                 id=pid,
@@ -677,22 +781,25 @@ def build_config_from_preset(
                 display_name="Anthropic Compatible Relay",
                 family="claude",
                 auth_mode="api_key",
-                base_url=base_url or "https://api.anthropic.com",
-                api_key_env=api_key_env or "ANTHROPIC_API_KEY",
+                base_url=eff_url,
+                api_key_env=eff_env,
                 wire_api="messages",
                 default_model=default_model,
                 priority=10,
             )
         ]
     elif preset == "ollama":
+        pid = validate_provider_id(provider_id or "ollama-local")
+        eff_url = (base_url or "http://127.0.0.1:11434/v1").strip()
+        validate_endpoint(eff_url, allow_path=True)
         providers = [
             ProviderConfig(
-                id=provider_id or "ollama-local",
+                id=pid,
                 kind="openai_compat",
                 display_name="Ollama Local",
                 family="custom",
                 auth_mode="local_gateway",
-                base_url=base_url or "http://127.0.0.1:11434/v1",
+                base_url=eff_url,
                 api_key_env="",
                 wire_api="chat_completions",
                 default_model=default_model,

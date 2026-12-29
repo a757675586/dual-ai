@@ -1894,18 +1894,23 @@ def list_habit_progress(
         ).fetchone()
         eligible_total = int(elig_row[0] or 0) if elig_row else 0
 
-        # Active, pending-candidate, or actively-muted (scope_key, task_class) keys are excluded from progress
+        # Active, pending-candidate, or actively-muted (scope_key, task_class) keys are excluded from progress;
+        # a global rule for the same (task_class, preferred_model) also suppresses redundant workspace progress cards.
         blocked_pairs: set[tuple[str, str]] = set()
+        blocked_global_models: set[tuple[str, str]] = set()
         for r in conn.execute(
             """
-            SELECT scope_key, task_class FROM user_methods
+            SELECT scope_key, task_class, preferred_model FROM user_methods
             WHERE status = 'active'
                OR (status = 'candidate' AND (expires_ts = 0 OR expires_ts >= ?))
                OR (status = 'muted' AND muted_until_ts > ?)
             """,
             (now, now),
         ).fetchall():
-            blocked_pairs.add((str(r[0]), str(r[1])))
+            b_sk, b_tc, b_mdl = str(r[0]), str(r[1]), str(r[2] or "")
+            blocked_pairs.add((b_sk, b_tc))
+            if b_sk == "global" and b_mdl:
+                blocked_global_models.add((b_tc, b_mdl))
 
         where = [
             "signal_semver >= ?",
@@ -1936,7 +1941,7 @@ def list_habit_progress(
         all_items: list[dict[str, Any]] = []
         for r in rows:
             sk, tc, mdl = str(r[0]), str(r[1]), str(r[2])
-            if (sk, tc) in blocked_pairs:
+            if (sk, tc) in blocked_pairs or (tc, mdl) in blocked_global_models:
                 continue
             eff_rows = conn.execute(
                 """
@@ -2364,10 +2369,17 @@ def forget_user_method(method_id: str, *, db_path: Path | None = None) -> dict[s
                 conn.execute("COMMIT")
                 return {"ok": False, "error": f"未找到偏好条目：{method_id}"}
             conn.execute("DELETE FROM user_methods WHERE id = ?", (method_id,))
-            conn.execute(
-                "DELETE FROM habit_signals WHERE scope_key = ? AND task_class = ? AND chosen_model = ?",
-                (str(row[0]), str(row[1]), str(row[2])),
-            )
+            del_scope, del_tc, del_mdl = str(row[0]), str(row[1]), str(row[2])
+            if del_scope == "global":
+                conn.execute(
+                    "DELETE FROM habit_signals WHERE task_class = ? AND chosen_model = ?",
+                    (del_tc, del_mdl),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM habit_signals WHERE scope_key = ? AND task_class = ? AND chosen_model = ?",
+                    (del_scope, del_tc, del_mdl),
+                )
             conn.execute("COMMIT")
             return {"ok": True, "method_id": method_id, "deleted": True}
         except Exception:
@@ -2399,7 +2411,7 @@ def set_confirmed_preference(
     if not mdl:
         return {"ok": False, "error": "preferred_model 不能为空"}
     now = time.time()
-    mid = "pref_" + hashlib.sha256(f"{sk}|{tc}|{mdl}|{eff}".encode("utf-8")).hexdigest()[:12]
+    mid = "pref_" + hashlib.sha256(f"{sk}|{tc}|{mdl}".encode("utf-8")).hexdigest()[:12]
     eff_label = f" ({eff})" if eff else ""
     final_title = (title or f"{tc} 任务优先使用 {mdl}{eff_label}")[:120]
 
@@ -2407,7 +2419,7 @@ def set_confirmed_preference(
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute(
-                "UPDATE user_methods SET status = 'retired', updated_ts = ? WHERE scope_key = ? AND task_class = ? AND status = 'active' AND id != ?",
+                "UPDATE user_methods SET status = 'retired', updated_ts = ? WHERE scope_key = ? AND task_class = ? AND status IN ('active', 'candidate') AND id != ?",
                 (now, sk, tc, mid),
             )
             conn.execute(
@@ -2420,6 +2432,7 @@ def set_confirmed_preference(
                 ON CONFLICT(id) DO UPDATE SET
                     scope_key = excluded.scope_key,
                     title = excluded.title,
+                    preferred_effort = excluded.preferred_effort,
                     status = 'active',
                     expires_ts = 0.0,
                     muted_until_ts = 0.0,

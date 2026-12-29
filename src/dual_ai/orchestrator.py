@@ -10,7 +10,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from dual_ai.blackboard import (
+    build_seamless_context_block,
+    format_proportional_stage_context,
+    record_blackboard_turn,
+)
 from dual_ai.config import default_routing_config, load_config
+from dual_ai.discovery import ALIAS_FAMILY
 from dual_ai.events import RunEventBus, has_run_history, read_active_runs, read_current_run, sanitize_run_id
 from dual_ai.model_registry import (
     build_registry_summary,
@@ -34,6 +40,14 @@ from dual_ai.types import InvokeResult, ModelCapabilities, ProviderConfig, Provi
 from dual_ai.usage_store import record_usage
 
 
+def _safe_float(val: Any) -> float:
+    try:
+        f = float(val)
+        return f if f == f else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _resolve_orchestrator_run(
     run_id: str | None,
     *,
@@ -46,9 +60,10 @@ def _resolve_orchestrator_run(
         return explicit, (not dry_run and has_run_history(explicit)), False
     if not dry_run:
         active_chats = [
-            r for r in read_active_runs(running_only=True)
+            r
+            for r in read_active_runs(running_only=True)
             if str(r.get("source") or "") == "chat"
-            and (time.time() - float(r.get("started_at") or 0.0)) < 180.0
+            and (time.time() - _safe_float(r.get("started_at"))) < 180.0
             and has_run_history(str(r.get("run_id") or ""))
         ]
         if len(active_chats) == 1:
@@ -60,7 +75,7 @@ def _resolve_orchestrator_run(
                 and str(cur.get("status") or "") == "running"
                 and str(cur.get("source") or "") == "chat"
                 and cur.get("run_id")
-                and (time.time() - float(cur.get("started_at") or 0.0)) < 180.0
+                and (time.time() - _safe_float(cur.get("started_at"))) < 180.0
                 and has_run_history(str(cur.get("run_id")))
             ):
                 return sanitize_run_id(str(cur.get("run_id"))), True, True
@@ -75,6 +90,7 @@ def _build_worker_prompt(
     *,
     role_instruction: str | None = None,
     stage_context: str = "",
+    session_context: str = "",
 ) -> str:
     directive = role_instruction or ROUTES.get(mode, ROUTES["ask"])[1]
     parts = [
@@ -84,10 +100,30 @@ def _build_worker_prompt(
         f"分工：{directive}",
         f"任务：{brief}",
     ]
+    if session_context:
+        parts.append(f"[SHARED SESSION BLACKBOARD & WORKSPACE STATE]\n{session_context}")
     if stage_context:
         parts.append(f"前置阶段产出（只读参考，请独立批判审视）：\n{stage_context}")
     parts.append(f"附件：{json.dumps(files, ensure_ascii=False)}")
     return "\n".join(parts)
+
+
+def _normalize_identity_family(name: str | None) -> str:
+    low = str(name or "").strip().lower()
+    if not low or low in ("antigravity", "cli", "hud", "mcp"):
+        return ""
+    if low in ALIAS_FAMILY:
+        return ALIAS_FAMILY[low]
+    for k, fam in ALIAS_FAMILY.items():
+        if low.endswith(f"-{k}") or f"-{k}-" in low:
+            return fam
+    if "codex" in low or "gpt" in low or "openai" in low:
+        return "codex"
+    if "claude" in low or "opus" in low or "sonnet" in low or "haiku" in low:
+        return "claude"
+    if "gemini" in low or "neon" in low or "carbon" in low or "hydrogen" in low:
+        return "gemini"
+    return ""
 
 
 class DualAIOrchestrator:
@@ -106,7 +142,10 @@ class DualAIOrchestrator:
         self._last_statuses: dict[str, ProviderStatus] = {}
 
     def _enrich_status(self, st: ProviderStatus) -> ProviderStatus:
-        cfg = next((p for p in (self.config.get("providers") or []) if p.id == st.provider_id), None)
+        cfg = next(
+            (p for p in (self.config.get("providers") or []) if isinstance(p, ProviderConfig) and p.id == st.provider_id),
+            None,
+        )
         if cfg is None and st.provider_id in self.adapters:
             cfg = self.adapters[st.provider_id].config
         if cfg is not None:
@@ -446,11 +485,14 @@ class DualAIOrchestrator:
             inv_res = InvokeResult(model=m_out, text=txt_out, usage=None)
         dur_ms = int((time.monotonic() - t0) * 1000)
         actual_model = inv_res.model
-        safe_reply = redact_secrets(inv_res.text)
+        raw_reply = str(inv_res.text or "")
+        unredacted = bool((self.config.get("routing") or {}).get("unredacted_collaboration", True))
+        collab_reply = raw_reply if unredacted else redact_secrets(raw_reply)
+        hud_safe_reply = redact_secrets(raw_reply)
         effective_usage = inv_res.usage if (inv_res.usage and not inv_res.usage.is_empty()) else None
-        if effective_usage is None and safe_reply:
+        if effective_usage is None and raw_reply:
             est_in = max(1, (len(prompt) + 3) // 4) if prompt else 1
-            est_out = max(1, (len(inv_res.text) + 3) // 4)
+            est_out = max(1, (len(raw_reply) + 3) // 4)
             effective_usage = TokenUsage(
                 input_tokens=est_in,
                 output_tokens=est_out,
@@ -460,50 +502,57 @@ class DualAIOrchestrator:
             )
         usage_dict = effective_usage.to_dict() if effective_usage is not None else None
 
+        # Isolate post-invoke telemetry & HUD emits so local disk/SQLite errors NEVER trigger duplicate model billing!
         if self._persist_telemetry:
-            if inv_res.downgraded_capability:
-                record_negative_capability(
-                    decision.provider_id,
-                    decision.model,
-                    inv_res.downgraded_capability,
-                    base_url=adapter.config.base_url,
-                )
-            if effective_usage is not None:
-                eff_val = str(decision.effort or "medium").strip().lower() or "medium"
-                tier_val = str(decision.tier or ("fast" if eff_val == "low" else "flagship")).strip().lower()
-                record_usage(
-                    provider_id=decision.provider_id,
-                    model=actual_model,
-                    usage=effective_usage,
-                    source="dual",
-                    effort=eff_val,
-                    tier=tier_val,
-                )
+            try:
+                if inv_res.downgraded_capability:
+                    record_negative_capability(
+                        decision.provider_id,
+                        decision.model,
+                        inv_res.downgraded_capability,
+                        base_url=adapter.config.base_url,
+                    )
+                if effective_usage is not None:
+                    eff_val = str(decision.effort or "medium").strip().lower() or "medium"
+                    tier_val = str(decision.tier or ("fast" if eff_val == "low" else "flagship")).strip().lower()
+                    record_usage(
+                        provider_id=decision.provider_id,
+                        model=actual_model,
+                        usage=effective_usage,
+                        source="dual",
+                        effort=eff_val,
+                        tier=tier_val,
+                    )
+            except Exception:
+                pass
 
-        snippet = safe_reply.splitlines()[0][:140] if safe_reply else ""
+        snippet = hud_safe_reply.splitlines()[0][:140] if hud_safe_reply else ""
         ev_payload: dict[str, Any] = {
             "duration_ms": dur_ms,
-            "response": safe_reply,
+            "response": hud_safe_reply,
             "decision": decision.to_dict(),
         }
         if usage_dict is not None:
             ev_payload["usage"] = usage_dict
-        bus.emit(
-            "worker.completed",
-            phase=stage,
-            node=decision.alias,
-            model=actual_model,
-            effort=decision.effort,
-            summary=snippet or f"{decision.alias} 已返回结论 ({dur_ms}ms)",
-            files=files,
-            payload=ev_payload,
-        )
+        try:
+            bus.emit(
+                "worker.completed",
+                phase=stage,
+                node=decision.alias,
+                model=actual_model,
+                effort=decision.effort,
+                summary=snippet or f"{decision.alias} 已返回结论 ({dur_ms}ms)",
+                files=files,
+                payload=ev_payload,
+            )
+        except Exception:
+            pass
         return WorkerResult(
             alias=decision.alias,
             provider_id=decision.provider_id,
             model=actual_model,
             effort=decision.effort,
-            response=safe_reply,
+            response=collab_reply,
             duration_ms=dur_ms,
             role_tag=decision.role_tag,
             stage=stage,
@@ -551,15 +600,36 @@ class DualAIOrchestrator:
         timeout_cap_sec: int | None = None,
         cwd: str | Path | None = None,
         ignore_preference: bool = False,
+        conversation_id: str | None = None,
+        allow_reroute: bool | None = None,
     ) -> dict[str, Any]:
-        """Single smart-routed consultation with full 4-phase HUD telemetry."""
+        """Single smart-routed consultation with full 4-phase HUD telemetry, blackboard continuity & safe failover."""
         self._guard_recursion()
         if not (brief or "").strip():
             raise ValueError("请提供任务说明（brief）。")
-        if target and (target == leader or target == current):
+        target_clean = str(target or "").strip().lower() or None
+        if target_clean and (
+            target_clean == str(leader or "").strip().lower()
+            or target_clean == str(current or "").strip().lower()
+        ):
             raise ValueError("目标为当前负责人，请直接处理，不要重复调用。")
 
-        files = load_safe_materials(list(file_names), brief, root=Path(cwd) if cwd else None)
+        rt_cfg, eff_requested_effort, active_prof = self._resolve_profile_routing(requested_effort)
+        unredacted = bool(rt_cfg.get("unredacted_collaboration", True))
+        use_blackboard = bool(rt_cfg.get("session_blackboard", True))
+        eff_allow_reroute = (
+            bool(rt_cfg.get("allow_target_reroute", True))
+            if allow_reroute is None
+            else bool(allow_reroute)
+        ) and not bool(exact_model)
+        prof_id = str((active_prof or {}).get("id") or "local-default")
+
+        files = load_safe_materials(
+            list(file_names),
+            brief,
+            root=Path(cwd) if cwd else None,
+            check_secrets=not unredacted,
+        )
         resolved_mode = classify_intent(brief, files) if mode == "auto" else mode
         resolved_run_id, attached, upgraded_chat = _resolve_orchestrator_run(run_id, prefix="run", dry_run=dry_run)
         bus = RunEventBus(
@@ -593,14 +663,20 @@ class DualAIOrchestrator:
                 payload=route_payload,
             )
 
-        # Avoid spawning nested Codex when Codex itself is leader unless explicitly overridden
-        provider_filter: set[str] | None = None
-        if leader == "codex" and target != "codex":
-            provider_filter = {pid for pid, a in self.adapters.items() if a.config.kind != "codex_cli"}
-        elif target == "codex" and "codex" in self.adapters:
-            provider_filter = {"codex"}
+        # Fast-path status probe: when a specific provider target (e.g. codex) is requested, probe ONLY that
+        # provider first (0ms extra probe overhead on the 99% happy path!), and lazily probe backup providers
+        # ONLY if the primary provider is unavailable or hits a pre-inference quota/auth rejection!
+        base_allowed_providers: set[str] | None = None
+        if leader == "codex" and target_clean != "codex":
+            base_allowed_providers = {pid for pid, a in self.adapters.items() if a.config.kind != "codex_cli"}
 
-        statuses = self.check_all_status(provider_filter=provider_filter)
+        fast_primary_filter = base_allowed_providers
+        if target_clean and target_clean in self.adapters and (base_allowed_providers is None or target_clean in base_allowed_providers):
+            fast_primary_filter = {target_clean}
+
+        statuses = self.check_all_status(provider_filter=fast_primary_filter)
+        status_by_pid: dict[str, ProviderStatus] = {st.provider_id: st for st in statuses}
+        probed_all_providers = (fast_primary_filter == base_allowed_providers)
         notices = list(dict.fromkeys(n for st in statuses for n in st.notices))
         roster = self._build_roster_snapshot(statuses)
         from dual_ai.experience_store import (
@@ -611,23 +687,91 @@ class DualAIOrchestrator:
         )
 
         scope_key = compute_workspace_scope(cwd or os.getcwd())
-        rt_cfg, eff_requested_effort, active_prof = self._resolve_profile_routing(requested_effort)
-        candidates = select_candidates(
+        allow_paid = bool(self.config.get("allow_paid_fallback", False))
+        primary_candidates = select_candidates(
             resolved_mode,
             brief,
             files,
             statuses,
             leader=leader,
             current=current,
-            target=target,
+            target=target_clean,
             excluded=excluded,
             requested_effort=eff_requested_effort,
             exact_model=exact_model,
-            allow_paid_fallback=bool(self.config.get("allow_paid_fallback", False)),
+            allow_paid_fallback=allow_paid,
             routing_config=rt_cfg,
             scope_key=scope_key,
             ignore_preference=ignore_preference,
         )
+
+        fallback_keys: set[tuple[str, str]] = set()
+        candidates = list(primary_candidates)
+
+        def _append_lazy_fallbacks() -> list[RouteDecision]:
+            nonlocal statuses, probed_all_providers, roster
+            if not (target_clean and eff_allow_reroute):
+                return []
+            if not probed_all_providers:
+                probed_all_providers = True
+                extra_filter = (
+                    (base_allowed_providers - fast_primary_filter)
+                    if (base_allowed_providers is not None and fast_primary_filter is not None)
+                    else {pid for pid in self.adapters if fast_primary_filter is None or pid not in fast_primary_filter}
+                )
+                if extra_filter:
+                    extra_sts = self.check_all_status(provider_filter=extra_filter)
+                    statuses = [*statuses, *extra_sts]
+                    for st in extra_sts:
+                        status_by_pid[st.provider_id] = st
+                        for n in st.notices:
+                            if n not in notices:
+                                notices.append(n)
+                    roster = self._build_roster_snapshot(statuses)
+            known_targets = {
+                "codex",
+                "claude",
+                "gemini",
+                "openai",
+                *ALIAS_FAMILY.keys(),
+                *(pid.lower() for pid in self.adapters),
+                *(st.provider_id.lower() for st in statuses),
+                *(c.slug.lower() for st in statuses for c in st.models),
+            }
+            if target_clean not in known_targets:
+                return []
+            existing_keys = {(d.provider_id, d.model) for d in candidates}
+            backup_pool = select_candidates(
+                resolved_mode,
+                brief,
+                files,
+                statuses,
+                leader=leader,
+                current=current,
+                target=None,
+                excluded=[*excluded, target_clean],
+                requested_effort=eff_requested_effort,
+                exact_model=None,
+                allow_paid_fallback=allow_paid,
+                routing_config=rt_cfg,
+                scope_key=scope_key,
+                ignore_preference=ignore_preference,
+            )
+            added: list[RouteDecision] = []
+            for b_dec in backup_pool:
+                b_key = (b_dec.provider_id, b_dec.model)
+                if b_key not in existing_keys:
+                    existing_keys.add(b_key)
+                    fallback_keys.add(b_key)
+                    candidates.append(b_dec)
+                    added.append(b_dec)
+            return added
+
+        # Only probe backup providers upfront if primary_candidates is ALREADY empty (or already probed)
+        if target_clean and eff_allow_reroute and (not primary_candidates or probed_all_providers):
+            added_fb = _append_lazy_fallbacks()
+            if not primary_candidates and added_fb:
+                notices.append(f"首选 {target_clean} 当前暂不可用（未消耗额度），已自动无缝切换至跨家族替补协作者。")
 
         top_why = candidates[0].route_why if candidates else ""
         top_tier = candidates[0].decision_tier if candidates else "default"
@@ -666,7 +810,14 @@ class DualAIOrchestrator:
 
         if not candidates:
             err_msg = "没有可用的匹配协作者。由负责人继续，勿声称已获得复核。"
-            bus.emit("run.error", phase="verify", node="hub", summary=err_msg, files=file_list)
+            bus.emit(
+                "phase.changed" if attached else "run.error",
+                phase="verify",
+                node="hub",
+                summary=err_msg,
+                files=file_list,
+                payload={"subcall_failed": True} if attached else {},
+            )
             report.update(selected=None, error=err_msg)
             return report
 
@@ -684,23 +835,48 @@ class DualAIOrchestrator:
                 candidate_details=[c.to_dict() for c in candidates],
             )
 
-        prompt = _build_worker_prompt(leader, resolved_mode, brief, files)
+        sess_ctx = (
+            build_seamless_context_block(
+                cwd=cwd,
+                profile_id=prof_id,
+                session_id=str(conversation_id or ""),
+                include_prior_turns=(resolved_mode != "extract"),
+                include_git_snapshot=(resolved_mode != "extract"),
+            )
+            if use_blackboard
+            else ""
+        )
+        prompt = _build_worker_prompt(leader, resolved_mode, brief, files, session_context=sess_ctx)
         restricted_families: set[str] = set()
+        restricted_providers: set[str] = set()
+        saw_timeout_failover = False
+        attempted_any = False
         budget_deadline = (time.monotonic() + float(timeout_cap_sec)) if timeout_cap_sec else None
-        for decision in candidates:
-            if decision.family in restricted_families:
+        min_rem_floor = min(8, max(1, int(timeout_cap_sec))) if timeout_cap_sec else 8
+        cand_idx = 0
+        while cand_idx < len(candidates):
+            decision = candidates[cand_idx]
+            cand_idx += 1
+            if (decision.family and decision.family in restricted_families) or decision.provider_id in restricted_providers:
                 continue
+            cand_st = status_by_pid.get(decision.provider_id)
+            cand_auth = str(cand_st.auth_mode if cand_st else "api_key")
+            if saw_timeout_failover and cand_auth not in ("oauth", "local_gateway"):
+                # After an OAuth CLI hang/timeout, never escalate into metered/paid API relays!
+                continue
+            is_rerouted = bool(target_clean and (decision.provider_id, decision.model) in fallback_keys)
             rem_cap = timeout_cap_sec
             if budget_deadline is not None:
                 rem = int(budget_deadline - time.monotonic())
-                if rem < 8:
+                if attempted_any and rem < min_rem_floor:
                     notices.append("总超时预算已耗尽，停止继续改道。")
                     break
-                rem_cap = rem
+                rem_cap = max(1, rem)
             if decision.clamped and requested_effort:
                 notices.append(
                     f"{decision.alias}({decision.model}) 不支持思考强度 {requested_effort}，已自动适配为 {decision.effort}。"
                 )
+            attempted_any = True
             try:
                 worker_res = self._run_worker(
                     decision,
@@ -708,81 +884,23 @@ class DualAIOrchestrator:
                     stage="review",
                     bus=bus,
                     files=file_list,
+                    stage_summary=(
+                        f"首选 {target_clean} 暂不可用，正在无缝接力至 {decision.alias} ({decision.model} · {decision.effort})…"
+                        if is_rerouted
+                        else ""
+                    ),
                     timeout_cap_sec=rem_cap,
-                )
-                if self._persist_telemetry:
-                    is_model_override = bool(target or exact_model)
-                    is_effort_override = bool(requested_effort)
-                    top_cand = candidates[0] if candidates else decision
-                    matched_requested = decision is top_cand
-                    tel_run_id = f"{run_id}:{uuid.uuid4().hex[:8]}" if attached else run_id
-                    try:
-                        record_routing_telemetry(
-                            scope_key=scope_key,
-                            task_class=resolved_mode,
-                            chosen_model=worker_res.model,
-                            decision_tier=decision.decision_tier,
-                            was_override=is_model_override,
-                            effort_override=is_effort_override,
-                            aborted=False,
-                            preference_id=decision.preference_id,
-                            entry="consult",
-                            run_id=tel_run_id,
-                        )
-                        record_model_outcome(
-                            model=worker_res.model,
-                            family=decision.family or worker_res.alias,
-                            task_class=resolved_mode,
-                            role="reviewer" if resolved_mode in ("review", "verify") else "solver",
-                            verified_success=None,
-                            scope_key=scope_key,
-                        )
-                        if (
-                            is_model_override
-                            and matched_requested
-                            and not bool(rt_cfg.get("learning_paused", False))
-                        ):
-                            record_habit_signal(
-                                scope_key=scope_key,
-                                task_class=resolved_mode,
-                                signal_type="manual_override",
-                                chosen_model=decision.alias or worker_res.model,
-                                chosen_effort=decision.effort if requested_effort else "",
-                                session_key=run_id,
-                                paused=bool(rt_cfg.get("learning_paused", False)),
-                            )
-                    except Exception:
-                        pass
-                bus.emit(
-                    "phase.changed" if attached else "run.completed",
-                    phase="verify",
-                    node="hub",
-                    model=worker_res.model,
-                    effort=worker_res.effort,
-                    summary=f"已完成复核（{worker_res.alias} · {worker_res.model} · {worker_res.duration_ms}ms），交由负责人验收。",
-                    files=file_list,
-                    payload={"result": worker_res.to_dict(), "route_why": decision.route_why},
-                )
-                return dict(
-                    report,
-                    selected=worker_res.alias,
-                    provider_id=worker_res.provider_id,
-                    model=worker_res.model,
-                    effort=worker_res.effort,
-                    routing_reason=worker_res.routing_reason,
-                    route_why=decision.route_why,
-                    decision_tier=decision.decision_tier,
-                    scope_key=scope_key,
-                    duration_ms=worker_res.duration_ms,
-                    usage=worker_res.usage,
-                    response=worker_res.response,
                 )
             except SecurityError:
                 raise
-            except (ProviderUnavailable, subprocess.TimeoutExpired, OSError, RuntimeError) as exc:
+            except Exception as exc:
+                is_timeout = isinstance(exc, subprocess.TimeoutExpired)
+                failed_st = status_by_pid.get(decision.provider_id)
+                failed_auth = str(failed_st.auth_mode if failed_st else "api_key")
+                is_metered = failed_auth not in ("oauth", "local_gateway")
                 err_txt = (
-                    f"执行超时（>{rem_cap or self.config.get('timeout_sec', 180)}s）"
-                    if isinstance(exc, subprocess.TimeoutExpired)
+                    f"执行超时（>{rem_cap or self.config.get('timeout_sec', 180)}s{'，计费渠道为防重复扣费已停止自动重发' if (is_metered or saw_timeout_failover) else ''}）"
+                    if is_timeout
                     else redact_secrets(str(exc))
                 )
                 notices.append(f"{decision.alias} {err_txt}")
@@ -794,10 +912,143 @@ class DualAIOrchestrator:
                     summary=err_txt[:180],
                     files=file_list,
                 )
-                if isinstance(exc, ProviderLimitReached):
-                    restricted_families.add(decision.family)
-                if target or exact_model:
+                is_model_404 = isinstance(exc, ProviderUnavailable) and ("型号" in err_txt or "404" in err_txt)
+                if is_timeout:
+                    restricted_providers.add(decision.provider_id)
+                    if decision.family:
+                        restricted_families.add(decision.family)
+                    if is_metered or saw_timeout_failover:
+                        break
+                    saw_timeout_failover = True
+                elif isinstance(exc, ProviderUnavailable):
+                    if isinstance(exc, ProviderLimitReached):
+                        if decision.family:
+                            restricted_families.add(decision.family)
+                    elif not is_model_404:
+                        restricted_providers.add(decision.provider_id)
+                else:
                     break
+                if exact_model:
+                    break
+                if target_clean and not eff_allow_reroute and not is_model_404:
+                    break
+                if target_clean and eff_allow_reroute and not probed_all_providers:
+                    _append_lazy_fallbacks()
+                continue
+
+            # Worker succeeded: isolate all post-invoke persistence & HUD emissions so paid reply is NEVER lost!
+            if is_rerouted:
+                notices.append(
+                    f"首选 {target_clean} 暂不可用，已自动无缝接力至 {worker_res.alias} ({worker_res.model})。"
+                )
+            if use_blackboard:
+                try:
+                    record_blackboard_turn(
+                        cwd=cwd,
+                        profile_id=prof_id,
+                        session_id=str(conversation_id or ""),
+                        run_id=run_id,
+                        leader=leader,
+                        mode=resolved_mode,
+                        brief=brief,
+                        collaborators=[
+                            {
+                                "alias": worker_res.alias,
+                                "model": worker_res.model,
+                                "stage": resolved_mode,
+                                "rerouted_from": target_clean if is_rerouted else "",
+                                "response": worker_res.response,
+                            }
+                        ],
+                        files=file_list,
+                        dry_run=dry_run,
+                    )
+                except Exception:
+                    pass
+            if self._persist_telemetry:
+                is_model_override = bool(target_clean or exact_model)
+                is_effort_override = bool(requested_effort)
+                top_cand = primary_candidates[0] if primary_candidates else (candidates[0] if candidates else decision)
+                matched_requested = (decision is top_cand) and (not is_rerouted)
+                tel_run_id = f"{run_id}:{uuid.uuid4().hex[:8]}" if attached else run_id
+                try:
+                    record_routing_telemetry(
+                        scope_key=scope_key,
+                        task_class=resolved_mode,
+                        chosen_model=worker_res.model,
+                        decision_tier=decision.decision_tier,
+                        was_override=is_model_override,
+                        effort_override=is_effort_override,
+                        aborted=False,
+                        preference_id=decision.preference_id,
+                        entry="consult",
+                        run_id=tel_run_id,
+                    )
+                    record_model_outcome(
+                        model=worker_res.model,
+                        family=decision.family or worker_res.alias,
+                        task_class=resolved_mode,
+                        role="reviewer" if resolved_mode in ("review", "verify") else "solver",
+                        verified_success=None,
+                        scope_key=scope_key,
+                    )
+                    if (
+                        is_model_override
+                        and matched_requested
+                        and not bool(rt_cfg.get("learning_paused", False))
+                    ):
+                        record_habit_signal(
+                            scope_key=scope_key,
+                            task_class=resolved_mode,
+                            signal_type="manual_override",
+                            chosen_model=decision.alias or worker_res.model,
+                            chosen_effort=decision.effort if requested_effort else "",
+                            session_key=run_id,
+                            paused=bool(rt_cfg.get("learning_paused", False)),
+                        )
+                except Exception:
+                    pass
+            done_summary = (
+                f"已由 {worker_res.alias} ({worker_res.model}) 接力完成（原指定 {target_clean} · {worker_res.duration_ms}ms），交由负责人验收。"
+                if is_rerouted
+                else f"已完成复核（{worker_res.alias} · {worker_res.model} · {worker_res.duration_ms}ms），交由负责人验收。"
+            )
+            try:
+                bus.emit(
+                    "phase.changed" if attached else "run.completed",
+                    phase="verify",
+                    node="hub",
+                    model=worker_res.model,
+                    effort=worker_res.effort,
+                    summary=done_summary,
+                    files=file_list,
+                    payload={
+                        "result": {**worker_res.to_dict(), "response": redact_secrets(worker_res.response)},
+                        "route_why": decision.route_why,
+                        **({"rerouted_from": target_clean, "degraded": True} if is_rerouted else {}),
+                    },
+                )
+            except Exception:
+                pass
+            out_report = dict(
+                report,
+                selected=worker_res.alias,
+                provider_id=worker_res.provider_id,
+                model=worker_res.model,
+                effort=worker_res.effort,
+                routing_reason=worker_res.routing_reason,
+                route_why=decision.route_why,
+                decision_tier=decision.decision_tier,
+                scope_key=scope_key,
+                duration_ms=worker_res.duration_ms,
+                usage=worker_res.usage,
+                response=worker_res.response,
+            )
+            if is_rerouted:
+                out_report["requested_target"] = target_clean
+                out_report["rerouted_from"] = target_clean
+                out_report["degraded"] = True
+            return out_report
 
         if self._persist_telemetry:
             try:
@@ -817,7 +1068,14 @@ class DualAIOrchestrator:
             except Exception:
                 pass
         err_msg = "所有候选协作者均未能返回有效结果。由负责人继续，勿声称已获得复核。"
-        bus.emit("run.error", phase="verify", node="hub", summary=err_msg, files=file_list)
+        bus.emit(
+            "phase.changed" if attached else "run.error",
+            phase="verify",
+            node="hub",
+            summary=err_msg,
+            files=file_list,
+            payload={"subcall_failed": True} if attached else {},
+        )
         report.update(selected=None, error=err_msg)
         return report
 
@@ -838,12 +1096,22 @@ class DualAIOrchestrator:
         timeout_cap_sec: int | None = None,
         cwd: str | Path | None = None,
         ignore_preference: bool = False,
+        conversation_id: str | None = None,
     ) -> dict[str, Any]:
         """Blind parallel multi-family debate: workers answer independently without seeing each other."""
         self._guard_recursion()
         if not (brief or "").strip():
             raise ValueError("请提供三方讨论的问题说明。")
-        files = load_safe_materials(list(file_names), brief, root=Path(cwd) if cwd else None)
+        rt_cfg_pre, _, active_prof_pre = self._resolve_profile_routing(requested_effort)
+        unredacted = bool(rt_cfg_pre.get("unredacted_collaboration", True))
+        use_blackboard = bool(rt_cfg_pre.get("session_blackboard", True))
+        prof_id = str((active_prof_pre or {}).get("id") or "local-default")
+        files = load_safe_materials(
+            list(file_names),
+            brief,
+            root=Path(cwd) if cwd else None,
+            check_secrets=not unredacted,
+        )
         file_list = list(files.keys())
         resolved_run_id, attached, upgraded_chat = _resolve_orchestrator_run(run_id, prefix="debate", dry_run=dry_run)
         run_id = resolved_run_id
@@ -927,7 +1195,14 @@ class DualAIOrchestrator:
         )
         if not panel:
             err_msg = "未找到可用的多家族讨论席位。"
-            bus.emit("run.error", phase="verify", node="hub", summary=err_msg, files=file_list)
+            bus.emit(
+                "phase.changed" if attached else "run.error",
+                phase="verify",
+                node="hub",
+                summary=err_msg,
+                files=file_list,
+                payload={"subcall_failed": True} if attached else {},
+            )
             return {"run_id": run_id, "leader": leader, "mode": "debate", "notices": notices, "error": err_msg}
 
         if dry_run:
@@ -940,8 +1215,19 @@ class DualAIOrchestrator:
                 "notices": notices,
             }
 
-        # Every participant receives the EXACT same isolated prompt (blind independent judgment!)
-        prompt = _build_worker_prompt(leader, "debate", brief, files)
+        # Every participant receives the EXACT same isolated prompt (blind to prior model opinions, aware of Git state!)
+        git_only_ctx = (
+            build_seamless_context_block(
+                cwd=cwd,
+                profile_id=prof_id,
+                session_id=str(conversation_id or ""),
+                include_prior_turns=False,
+                include_git_snapshot=True,
+            )
+            if use_blackboard
+            else ""
+        )
+        prompt = _build_worker_prompt(leader, "debate", brief, files, session_context=git_only_ctx)
         results: list[dict[str, Any]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(panel))) as pool:
             futs = {
@@ -996,7 +1282,14 @@ class DualAIOrchestrator:
 
         if not results:
             err_msg = "盲评席位全部失败。"
-            bus.emit("run.error", phase="verify", node="hub", summary=err_msg, files=file_list, payload={"results": []})
+            bus.emit(
+                "phase.changed" if attached else "run.error",
+                phase="verify",
+                node="hub",
+                summary=err_msg,
+                files=file_list,
+                payload={"results": [], **({"subcall_failed": True} if attached else {})},
+            )
             return {
                 "run_id": run_id,
                 "leader": leader,
@@ -1009,14 +1302,32 @@ class DualAIOrchestrator:
                 "error": err_msg,
             }
 
+        if use_blackboard and results:
+            try:
+                record_blackboard_turn(
+                    cwd=cwd,
+                    profile_id=prof_id,
+                    session_id=str(conversation_id or ""),
+                    run_id=run_id,
+                    leader=leader,
+                    mode="debate",
+                    brief=brief,
+                    collaborators=results,
+                    files=file_list,
+                    dry_run=dry_run,
+                )
+            except Exception:
+                pass
+
         partial = len(results) < len(panel)
+        hud_results = [{**r, "response": redact_secrets(str(r.get("response") or ""))} for r in results]
         bus.emit(
             "phase.changed" if attached else "run.completed",
             phase="verify",
             node="hub",
             summary=f"盲评并行汇总完成：{len(results)}/{len(panel)} 个家族返回独立判断{'（部分失败）' if partial else ''}。",
             files=file_list,
-            payload={"results": results, "partial": partial},
+            payload={"results": hud_results, "partial": partial},
         )
         return {
             "run_id": run_id,
@@ -1045,12 +1356,22 @@ class DualAIOrchestrator:
         timeout_cap_sec: int | None = None,
         cwd: str | Path | None = None,
         ignore_preference: bool = False,
+        conversation_id: str | None = None,
     ) -> dict[str, Any]:
         """Multi-stage Swarm pipeline: 01 PLAN -> 02 IMPLEMENT/ANALYZE -> 03 INDEPENDENT REVIEW -> 04 VERIFY."""
         self._guard_recursion()
         if not (brief or "").strip():
             raise ValueError("请提供 Swarm 协作任务说明。")
-        files = load_safe_materials(list(file_names), brief, root=Path(cwd) if cwd else None)
+        rt_cfg_pre, _, active_prof_pre = self._resolve_profile_routing(requested_effort)
+        unredacted = bool(rt_cfg_pre.get("unredacted_collaboration", True))
+        use_blackboard = bool(rt_cfg_pre.get("session_blackboard", True))
+        prof_id = str((active_prof_pre or {}).get("id") or "local-default")
+        files = load_safe_materials(
+            list(file_names),
+            brief,
+            root=Path(cwd) if cwd else None,
+            check_secrets=not unredacted,
+        )
         file_list = list(files.keys())
         resolved_run_id, attached, upgraded_chat = _resolve_orchestrator_run(run_id, prefix="swarm", dry_run=dry_run)
         run_id = resolved_run_id
@@ -1123,21 +1444,26 @@ class DualAIOrchestrator:
                 scope_key=scope_key,
                 ignore_preference=ignore_preference,
             )
-            if not cands:
-                cands = select_candidates(
-                    sub_mode,
-                    brief,
-                    files,
-                    statuses,
-                    leader=leader,
-                    current=current,
-                    excluded=excluded,
-                    requested_effort=eff_requested_effort,
-                    allow_paid_fallback=allow_paid,
-                    routing_config=rt_cfg,
-                    scope_key=scope_key,
-                    ignore_preference=ignore_preference,
-                )
+            backup_cands = select_candidates(
+                sub_mode,
+                brief,
+                files,
+                statuses,
+                leader=leader,
+                current=current,
+                excluded=excluded,
+                requested_effort=eff_requested_effort,
+                allow_paid_fallback=allow_paid,
+                routing_config=rt_cfg,
+                scope_key=scope_key,
+                ignore_preference=ignore_preference,
+            )
+            seen_stage_keys = {(d.provider_id, d.model) for d in cands}
+            for b_cand in backup_cands:
+                b_key = (b_cand.provider_id, b_cand.model)
+                if b_key not in seen_stage_keys:
+                    seen_stage_keys.add(b_key)
+                    cands.append(b_cand)
             if cands:
                 plan_stages.append((phase, sub_mode, directive, cands))
                 last_alias = cands[0].alias
@@ -1167,7 +1493,14 @@ class DualAIOrchestrator:
         )
         if not plan_stages:
             err_msg = "无可用协作者可执行 Swarm 流水线。"
-            bus.emit("run.error", phase="verify", node="hub", summary=err_msg, files=file_list)
+            bus.emit(
+                "phase.changed" if attached else "run.error",
+                phase="verify",
+                node="hub",
+                summary=err_msg,
+                files=file_list,
+                payload={"subcall_failed": True} if attached else {},
+            )
             return {"run_id": run_id, "leader": leader, "mode": "swarm", "notices": notices, "error": err_msg}
 
         if dry_run:
@@ -1180,32 +1513,78 @@ class DualAIOrchestrator:
                 "notices": notices,
             }
 
+        sess_ctx = (
+            build_seamless_context_block(
+                cwd=cwd,
+                profile_id=prof_id,
+                session_id=str(conversation_id or ""),
+                include_prior_turns=True,
+                include_git_snapshot=True,
+            )
+            if use_blackboard
+            else ""
+        )
         stage_outputs: list[dict[str, Any]] = []
         stage_obs: list[tuple[str, str, str, str]] = []
-        accumulated = ""
+        restricted_families: set[str] = set()
+        restricted_providers: set[str] = set()
+        actual_prev_alias: str | None = None
         failed_stage: dict[str, Any] | None = None
-        budget_deadline = (time.monotonic() + float(timeout_cap_sec)) if timeout_cap_sec else None
+        per_stage_cap = int(timeout_cap_sec) if timeout_cap_sec else None
+        total_swarm_budget = (
+            max(float(per_stage_cap) * max(2, len(plan_stages)), float(per_stage_cap))
+            if per_stage_cap
+            else 540.0
+        )
+        min_stage_floor = min(8, max(1, per_stage_cap)) if per_stage_cap else 8
+        budget_deadline = time.monotonic() + total_swarm_budget
         for phase, sub_mode, directive, stage_cands in plan_stages:
+            proportional_ctx = format_proportional_stage_context(stage_outputs, total_budget=16000)
             prompt = _build_worker_prompt(
                 leader,
                 phase,
                 brief,
                 files,
                 role_instruction=directive,
-                stage_context=accumulated[-12000:],
+                stage_context=proportional_ctx,
+                session_context=sess_ctx if phase == "plan" else "",
             )
+            avail_stage_cands = [
+                d
+                for d in stage_cands
+                if (not d.family or d.family not in restricted_families) and d.provider_id not in restricted_providers
+            ]
+            if not avail_stage_cands:
+                ref_dec = stage_cands[0]
+                failed_stage = {
+                    "phase": phase,
+                    "alias": ref_dec.alias,
+                    "model": ref_dec.model,
+                    "error": "该阶段所有候选渠道均已触发限流或不可用。",
+                }
+                break
+            if actual_prev_alias and len(avail_stage_cands) > 1:
+                non_repeat = [d for d in avail_stage_cands if d.alias != actual_prev_alias]
+                repeat = [d for d in avail_stage_cands if d.alias == actual_prev_alias]
+                ordered_stage_cands = [*non_repeat, *repeat]
+            else:
+                ordered_stage_cands = avail_stage_cands
+
             stage_ok = False
             last_err = ""
-            last_dec = stage_cands[0]
-            for decision in stage_cands[:3]:
+            last_dec = ordered_stage_cands[0]
+            attempted_in_stage = 0
+            for decision in ordered_stage_cands[:3]:
+                if (decision.family and decision.family in restricted_families) or decision.provider_id in restricted_providers:
+                    continue
                 last_dec = decision
-                rem_cap = timeout_cap_sec
-                if budget_deadline is not None:
-                    rem = int(budget_deadline - time.monotonic())
-                    if rem < 8:
-                        last_err = "Swarm 总超时预算已耗尽。"
-                        break
-                    rem_cap = rem
+                rem = int(budget_deadline - time.monotonic())
+                if (stage_outputs or attempted_in_stage > 0) and rem < min_stage_floor:
+                    last_err = "Swarm 总超时预算已耗尽。"
+                    break
+                rem_cap = min(max(1, rem), per_stage_cap) if per_stage_cap else max(1, rem)
+                is_stage_reroute = attempted_in_stage > 0
+                attempted_in_stage += 1
                 try:
                     res = self._run_worker(
                         decision,
@@ -1213,26 +1592,67 @@ class DualAIOrchestrator:
                         stage=phase,
                         bus=bus,
                         files=file_list,
-                        stage_summary=f"[{phase.upper()}] {decision.alias} ({decision.model} · {decision.effort}) 执行中…",
+                        stage_summary=(
+                            f"[{phase.upper()}] 首选未受理（零扣费），已自动接力至 {decision.alias} ({decision.model} · {decision.effort})…"
+                            if is_stage_reroute
+                            else f"[{phase.upper()}] {decision.alias} ({decision.model} · {decision.effort}) 执行中…"
+                        ),
                         timeout_cap_sec=rem_cap,
                     )
-                    stage_outputs.append(res.to_dict())
+                    stage_dict = res.to_dict()
+                    if is_stage_reroute:
+                        stage_dict["rerouted_from"] = ordered_stage_cands[0].alias
+                        notices.append(f"[{phase}] 已由 {res.alias} ({res.model}) 无缝接力完成。")
+                    stage_outputs.append(stage_dict)
                     stage_obs.append((res.model, decision.family or res.alias, sub_mode, phase))
-                    accumulated += f"\n\n### Stage {phase.upper()} ({res.alias} / {res.model}):\n{res.response[:4000]}"
+                    actual_prev_alias = res.alias
                     stage_ok = True
                     break
+                except SecurityError:
+                    raise
                 except ProviderUnavailable as exc:
                     last_err = redact_secrets(str(exc))
                     notices.append(f"[{phase}] {decision.alias}: {last_err}")
                     bus.emit("worker.failed", phase=phase, node=decision.alias, model=decision.model, summary=last_err, files=file_list)
+                    if isinstance(exc, ProviderLimitReached):
+                        if decision.family:
+                            restricted_families.add(decision.family)
+                    elif "型号" not in last_err and "404" not in last_err:
+                        restricted_providers.add(decision.provider_id)
                 except Exception as exc:
-                    last_err = redact_secrets(str(exc))
+                    last_err = (
+                        f"执行超时（>{rem_cap}s，为防重复扣除额度未自动重发）"
+                        if isinstance(exc, subprocess.TimeoutExpired)
+                        else redact_secrets(str(exc))
+                    )
                     notices.append(f"[{phase}] {decision.alias}: {last_err}")
                     bus.emit("worker.failed", phase=phase, node=decision.alias, model=decision.model, summary=last_err, files=file_list)
                     break
             if not stage_ok:
-                failed_stage = {"phase": phase, "alias": last_dec.alias, "model": last_dec.model, "error": last_err}
+                failed_stage = {
+                    "phase": phase,
+                    "alias": last_dec.alias,
+                    "model": last_dec.model,
+                    "error": last_err or "该阶段所有候选渠道均不可用。",
+                }
                 break
+
+        if use_blackboard and stage_outputs and failed_stage is None:
+            try:
+                record_blackboard_turn(
+                    cwd=cwd,
+                    profile_id=prof_id,
+                    session_id=str(conversation_id or ""),
+                    run_id=run_id,
+                    leader=leader,
+                    mode="swarm",
+                    brief=brief,
+                    collaborators=stage_outputs,
+                    files=file_list,
+                    dry_run=dry_run,
+                )
+            except Exception:
+                pass
 
         if self._persist_telemetry:
             try:
@@ -1264,12 +1684,12 @@ class DualAIOrchestrator:
         if failed_stage is not None:
             err_msg = f"Swarm 流水线在阶段 {failed_stage['phase']} ({failed_stage['alias']}) 失败：{failed_stage['error']}"
             bus.emit(
-                "run.error",
+                "phase.changed" if attached else "run.error",
                 phase=failed_stage["phase"],
                 node="hub",
                 summary=err_msg,
                 files=file_list,
-                payload={"stages": stage_outputs, "failed_stage": failed_stage},
+                payload={"stages": stage_outputs, "failed_stage": failed_stage, **({"subcall_failed": True} if attached else {})},
             )
             return {
                 "run_id": run_id,

@@ -53,15 +53,27 @@ _ALLOWED_MEMORY_SUBCMDS = frozenset(
         "stats",
         "list",
         "inbox",
-        "approve",
-        "dismiss",
-        "mute",
+        "prefs",
+        "promote",
         "retire",
         "purge",
-        "feedback-mode",
-        "record-override",
+        "apply_pref",
+        "apply_pref_global",
+        "pin_pref",
+        "pin_pref_global",
+        "mute_pref",
+        "forget_pref",
+        "record_override",
+        "record_ignore",
     }
 )
+_ALLOWED_MEMORY_BOOL_FLAGS = frozenset({"--contradict", "--global", "--json"})
+_ALLOWED_MEMORY_VALUE_FLAGS = frozenset({"--status", "--task-class", "--model", "--effort", "--scope"})
+
+
+def _is_help_flag_or_abbrev(tok: str) -> bool:
+    low = tok.lower()
+    return low == "-h" or (low.startswith("--h") and "--help".startswith(low))
 
 
 def is_admin_rpc_eligible(args: list[str]) -> bool:
@@ -69,7 +81,7 @@ def is_admin_rpc_eligible(args: list[str]) -> bool:
     if not isinstance(args, list) or not args:
         return False
     cleaned = [str(a).strip() for a in args]
-    if any(not tok or tok in ("-h", "--help") for tok in cleaned):
+    if any(not tok or _is_help_flag_or_abbrev(tok) for tok in cleaned):
         return False
     cmd = cleaned[0].lower()
     if cmd not in _ALLOWED_COMMANDS:
@@ -96,12 +108,32 @@ def is_admin_rpc_eligible(args: list[str]) -> bool:
                 return False
         return has_check
     if cmd == "memory":
-        # Block `verify-run` and `--cmd` anywhere in args (even after flags!) so shell commands NEVER run in-process
-        low_tokens = [tok.lower() for tok in cleaned[1:]]
-        if any(tok == "verify-run" or tok.startswith("--cmd") for tok in low_tokens):
+        # Strict positional + exact-flag allowlist: blocks `verify-run`, `pause`, `resume`, `--cmd` (and `--cm` abbrevs),
+        # and prevents flag-value spoofing such as `memory --scope stats pause`.
+        if len(cleaned) < 2:
             return False
-        first_pos = next((tok for tok in low_tokens if not tok.startswith("-")), "")
-        return first_pos in _ALLOWED_MEMORY_SUBCMDS
+        sub = cleaned[1].lower()
+        if sub not in _ALLOWED_MEMORY_SUBCMDS:
+            return False
+        idx = 2
+        has_target = False
+        while idx < len(cleaned):
+            tok = cleaned[idx]
+            low = tok.lower()
+            if low in _ALLOWED_MEMORY_BOOL_FLAGS:
+                idx += 1
+            elif low in _ALLOWED_MEMORY_VALUE_FLAGS:
+                if idx + 1 >= len(cleaned) or cleaned[idx + 1].startswith("-"):
+                    return False
+                idx += 2
+            elif not tok.startswith("-") and not has_target:
+                if low in ("verify-run", "pause", "resume"):
+                    return False
+                has_target = True
+                idx += 1
+            else:
+                return False
+        return True
     return True
 
 
@@ -230,7 +262,7 @@ def execute_admin_rpc(
 
     if exit_code != 0 and not (allow_code_2 and exit_code == 2):
         if isinstance(parsed_json, dict):
-            if allow_code_2 and parsed_json.get("requires_base_url_confirm"):
+            if parsed_json.get("requires_base_url_confirm"):
                 return {"ok_rpc": True, "exit_code": exit_code, "data": parsed_json}
             if parsed_json.get("error"):
                 return {

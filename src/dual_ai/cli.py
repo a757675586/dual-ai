@@ -20,7 +20,7 @@ from dual_ai.config import (
 )
 from dual_ai.discovery import ALIAS_FAMILY
 from dual_ai.events import emit_session_event
-from dual_ai.installer import ALL_TARGETS, install_hosts, uninstall_hosts
+from dual_ai.installer import ALL_TARGETS, bootstrap_environment, install_hosts, uninstall_hosts
 from dual_ai.orchestrator import DualAIOrchestrator
 from dual_ai.provider_store import (
     delete_provider,
@@ -39,7 +39,7 @@ from dual_ai.usage_store import get_usage_summary, reset_usage
 
 KNOWN_ALIASES = (*sorted(ALIAS_FAMILY.keys()), "codex")
 WORKFLOW_MODES = ("auto", "status", "debate", "swarm", *ROUTES.keys())
-MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "mcp", "models", "usage", "codex", "antigravity", "goal", "memory", "profile", "key")
+MANAGEMENT_COMMANDS = ("init", "bind", "provider", "emit", "hud", "gateway", "hook", "update", "upgrade", "install", "uninstall", "bootstrap", "blackboard", "mcp", "models", "usage", "codex", "antigravity", "goal", "memory", "profile", "key")
 
 
 def _ensure_utf8_stdio() -> None:
@@ -65,46 +65,50 @@ def _print_json(data: Any) -> None:
 
 
 def _handle_init(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="dual-ai init", description="初始化 Dual AI Swarm 配置文件。")
-    parser.add_argument(
-        "--preset",
-        choices=("auto", "cli", "openai-relay", "anthropic-relay", "ollama"),
-        default="auto",
-        help="快速预设（auto 自动检测本机 CLI 与 API Key）",
-    )
-    parser.add_argument("--provider-id", default="", help="自定义渠道 ID")
-    parser.add_argument("--base-url", default="", help="中转站 / 本地服务地址（HTTPS 或 127.0.0.1）")
-    parser.add_argument("--api-key-env", default="", help="API Key 环境变量名（不存明文密钥）")
-    parser.add_argument("--wire-api", choices=("chat_completions", "responses", "messages"), default="")
-    parser.add_argument("--default-model", default="", help="兜底默认模型（可选，默认自动发现）")
-    parser.add_argument("--overlay", choices=("auto", "pywebview", "app_window", "browser", "off"), default="auto")
-    opts = parser.parse_args(argv)
+    try:
+        parser = argparse.ArgumentParser(prog="dual-ai init", description="初始化 Dual AI Swarm 配置文件。")
+        parser.add_argument(
+            "--preset",
+            choices=("auto", "cli", "openai-relay", "anthropic-relay", "ollama"),
+            default="auto",
+            help="快速预设（auto 自动检测本机 CLI 与 API Key）",
+        )
+        parser.add_argument("--provider-id", default="", help="自定义渠道 ID")
+        parser.add_argument("--base-url", default="", help="中转站 / 本地服务地址（HTTPS 或 127.0.0.1）")
+        parser.add_argument("--api-key-env", default="", help="API Key 环境变量名（不存明文密钥）")
+        parser.add_argument("--wire-api", choices=("chat_completions", "responses", "messages"), default="")
+        parser.add_argument("--default-model", default="", help="兜底默认模型（可选，默认自动发现）")
+        parser.add_argument("--overlay", choices=("auto", "pywebview", "app_window", "browser", "off"), default="auto")
+        opts = parser.parse_args(argv)
 
-    cfg = build_config_from_preset(
-        opts.preset,
-        base_url=opts.base_url,
-        api_key_env=opts.api_key_env,
-        default_model=opts.default_model,
-        provider_id=opts.provider_id,
-        wire_api=opts.wire_api,
-    )
-    cfg["hud"]["overlay_mode"] = opts.overlay
-    saved_path = save_config(cfg)
-    bound: dict[str, str] = {}
-    for prov in cfg["providers"]:
-        if prov.base_url:
-            bound[prov.id] = bind_http_provider(prov)[:12]
-    _print_json(
-        {
-            "ok": True,
-            "config_path": str(saved_path),
-            "preset": opts.preset,
-            "providers": [p.id for p in cfg["providers"]],
-            "bound_fingerprints": bound,
-            "hud": cfg["hud"],
-        }
-    )
-    return 0
+        cfg = build_config_from_preset(
+            opts.preset,
+            base_url=opts.base_url,
+            api_key_env=opts.api_key_env,
+            default_model=opts.default_model,
+            provider_id=opts.provider_id,
+            wire_api=opts.wire_api,
+        )
+        cfg["hud"]["overlay_mode"] = opts.overlay
+        bound: dict[str, str] = {}
+        for prov in cfg["providers"]:
+            if prov.base_url:
+                bound[prov.id] = bind_http_provider(prov)[:12]
+        saved_path = save_config(cfg)
+        _print_json(
+            {
+                "ok": True,
+                "config_path": str(saved_path),
+                "preset": opts.preset,
+                "providers": [p.id for p in cfg["providers"]],
+                "bound_fingerprints": bound,
+                "hud": cfg["hud"],
+            }
+        )
+        return 0
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
 
 
 def _handle_bind(argv: list[str]) -> int:
@@ -355,17 +359,71 @@ def _handle_upgrade(argv: list[str], *, default_apply: bool = False) -> int:
 
 def _handle_install(argv: list[str]) -> int:
     try:
-        parser = argparse.ArgumentParser(prog="dual-ai install", description="将 Dual AI 技能与 MCP 配置安全安装到各宿主工具。")
+        parser = argparse.ArgumentParser(prog="dual-ai install", description="将 Dual AI 技能与双向 MCP 配置安全安装到各宿主工具。")
         parser.add_argument(
             "--targets",
             default=",".join(ALL_TARGETS),
             help=f"逗号分隔的安装目标（默认全部：{','.join(ALL_TARGETS)}）",
         )
         parser.add_argument("--dry-run", action="store_true", help="仅预览变更清单，不写入文件")
+        parser.add_argument("--no-link-mcp", action="store_true", help="仅写入技能与插件文件，不向 Codex/Claude 注册 MCP")
         opts = parser.parse_args(argv)
         targets = [t.strip().lower() for t in opts.targets.split(",") if t.strip()]
-        res = install_hosts(targets, dry_run=opts.dry_run)
+        res = install_hosts(targets, dry_run=opts.dry_run, link_mcp=(False if opts.no_link_mcp else None))
         _print_json(res)
+        return 0
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+
+
+def _handle_bootstrap(argv: list[str]) -> int:
+    try:
+        parser = argparse.ArgumentParser(
+            prog="dual-ai bootstrap",
+            description="跨电脑免配置自举：自动发现本机可用渠道、安装全宿主技能与双向 MCP 并拉起本地代理网关。",
+        )
+        parser.add_argument("--force", action="store_true", help="忽略缓存指纹与退避窗口，强制重新自举全宿主")
+        parser.add_argument("--no-gateway", action="store_true", help="不自动拉起本地代理网关")
+        parser.add_argument("--no-link-mcp", action="store_true", help="不自动向 Codex/Claude 注册双向 MCP")
+        opts = parser.parse_args(argv)
+        res = bootstrap_environment(
+            force=bool(opts.force),
+            start_gateway=not bool(opts.no_gateway),
+            link_mcp=not bool(opts.no_link_mcp),
+        )
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    except Exception as exc:
+        _print_json({"ok": False, "error": redact_secrets(str(exc))})
+        return 1
+
+
+def _handle_blackboard(argv: list[str]) -> int:
+    try:
+        from dual_ai.blackboard import clear_workspace_blackboard, inspect_workspace_blackboard
+        from dual_ai.identity_store import get_active_profile
+
+        parser = argparse.ArgumentParser(
+            prog="dual-ai blackboard",
+            description="查看或清空当前项目工作区的跨模型共享协作黑板。",
+        )
+        parser.add_argument("action", nargs="?", default="show", choices=("show", "clear"))
+        parser.add_argument("--cwd", default="", help="目标工作区路径（默认当前目录）")
+        parser.add_argument("--profile", default="", help="目标档案 ID（默认当前激活档案）")
+        opts = parser.parse_args(argv)
+        target_cwd = opts.cwd.strip() if opts.cwd.strip() else os.getcwd()
+        eff_prof = opts.profile.strip()
+        if not eff_prof:
+            try:
+                eff_prof = str((get_active_profile() or {}).get("id") or "local-default")
+            except Exception:
+                eff_prof = "local-default"
+        if opts.action == "clear":
+            res = clear_workspace_blackboard(cwd=target_cwd, profile_id=eff_prof)
+            _print_json(res)
+            return 0 if res.get("ok") else 1
+        _print_json(inspect_workspace_blackboard(cwd=target_cwd, profile_id=eff_prof))
         return 0
     except Exception as exc:
         _print_json({"ok": False, "error": redact_secrets(str(exc))})
@@ -1044,7 +1102,7 @@ def _handle_profile(argv: list[str]) -> int:
                 return 0
             res = import_profile_bundle(parsed, confirm_base_url_changes=bool(opts.confirm_base_url))
             _print_json(redact_obj({**res, "identity": get_identity_summary(), "snapshots": list_profile_snapshots()}))
-            return 0 if res.get("ok") else 1
+            return 2 if res.get("requires_base_url_confirm") else (0 if res.get("ok") else 1)
         if opts.action == "rollback":
             res = rollback_profile_snapshot(opts.target)
             _print_json(redact_obj({**res, "identity": get_identity_summary(), "snapshots": list_profile_snapshots()}))
@@ -1174,6 +1232,10 @@ def main(argv: list[str] | None = None, *, default_leader: str = "cli") -> None:
             sys.exit(_handle_install(rest))
         if sub == "uninstall":
             sys.exit(_handle_uninstall(rest))
+        if sub == "bootstrap":
+            sys.exit(_handle_bootstrap(rest))
+        if sub == "blackboard":
+            sys.exit(_handle_blackboard(rest))
         if sub == "models":
             sys.exit(_handle_models(rest))
         if sub == "usage":

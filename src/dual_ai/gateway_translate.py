@@ -790,6 +790,7 @@ def _decode_gemini_request(body: dict[str, Any], *, model: str = "", stream: boo
                 req.system_blocks.append(CanonicalBlock(kind="text", text=p["text"]))
 
     call_seq = 0
+    pending_calls: list[tuple[str, str]] = []
     for c in (body.get("contents") or []):
         if not isinstance(c, dict):
             continue
@@ -815,12 +816,14 @@ def _decode_gemini_request(body: dict[str, Any], *, model: str = "", stream: boo
                 fc = p["functionCall"]
                 call_seq += 1
                 cid = str(fc.get("id") or f"call_gem_{call_seq}")
+                fn_name = str(fc.get("name") or "")
+                pending_calls.append((cid, fn_name))
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
                 blocks.append(
                     CanonicalBlock(
                         kind="tool_use",
                         tool_call_id=cid,
-                        tool_name=str(fc.get("name") or ""),
+                        tool_name=fn_name,
                         tool_input=args,
                         tool_input_json=_safe_json_dumps(args),
                         signature=sig,
@@ -828,13 +831,18 @@ def _decode_gemini_request(body: dict[str, Any], *, model: str = "", stream: boo
                 )
             elif isinstance(p.get("functionResponse"), dict):
                 fr = p["functionResponse"]
+                fr_name = str(fr.get("name") or "")
+                fr_id = str(fr.get("id") or "").strip()
+                if not fr_id and pending_calls:
+                    match_idx = next((i for i, (_, n) in enumerate(pending_calls) if fr_name and n == fr_name), 0)
+                    fr_id = pending_calls.pop(match_idx)[0]
                 resp_obj = fr.get("response")
                 txt = resp_obj.get("result") if isinstance(resp_obj, dict) and "result" in resp_obj and isinstance(resp_obj["result"], str) else _safe_json_dumps(resp_obj)
                 blocks.append(
                     CanonicalBlock(
                         kind="tool_result",
-                        tool_call_id=str(fr.get("id") or ""),
-                        tool_name=str(fr.get("name") or ""),
+                        tool_call_id=fr_id,
+                        tool_name=fr_name,
                         text=txt,
                     )
                 )
@@ -981,6 +989,23 @@ def _encode_openai_chat_request(req: CanonicalRequest, model: str, stream: bool)
 def _encode_openai_responses_request(req: CanonicalRequest, model: str, stream: bool) -> dict[str, Any]:
     input_items: list[dict[str, Any]] = []
     for m in req.messages:
+        non_tools = [b for b in m.blocks if b.kind in ("text", "image")]
+
+        def _append_msg_parts() -> None:
+            if not non_tools:
+                return
+            parts: list[dict[str, Any]] = []
+            for b in non_tools:
+                if b.kind == "text":
+                    parts.append({"type": "output_text" if m.role == "assistant" else "input_text", "text": b.text})
+                elif b.kind == "image":
+                    url = f"data:{b.media_type or 'image/png'};base64,{b.data_b64}" if b.data_b64 else b.image_url
+                    parts.append({"type": "input_image", "image_url": url})
+            input_items.append({"role": "assistant" if m.role == "assistant" else "user", "content": parts})
+
+        # For assistant turns, emit output_text BEFORE function_call so function_call stays adjacent to following function_call_output!
+        if m.role == "assistant":
+            _append_msg_parts()
         for b in m.blocks:
             if b.kind == "tool_use":
                 input_items.append(
@@ -999,16 +1024,8 @@ def _encode_openai_responses_request(req: CanonicalRequest, model: str, stream: 
                         "output": b.text,
                     }
                 )
-        non_tools = [b for b in m.blocks if b.kind in ("text", "image")]
-        if non_tools:
-            parts: list[dict[str, Any]] = []
-            for b in non_tools:
-                if b.kind == "text":
-                    parts.append({"type": "output_text" if m.role == "assistant" else "input_text", "text": b.text})
-                elif b.kind == "image":
-                    url = f"data:{b.media_type or 'image/png'};base64,{b.data_b64}" if b.data_b64 else b.image_url
-                    parts.append({"type": "input_image", "image_url": url})
-            input_items.append({"role": "assistant" if m.role == "assistant" else "user", "content": parts})
+        if m.role != "assistant":
+            _append_msg_parts()
 
     payload: dict[str, Any] = {"model": model, "input": input_items or [{"role": "user", "content": ""}], "stream": stream}
     if req.system_blocks:
@@ -1031,6 +1048,8 @@ def _encode_openai_responses_request(req: CanonicalRequest, model: str, stream: 
             }
             for t in req.tools
         ]
+        if req.tool_choice is not None:
+            payload["tool_choice"] = _translate_tool_choice(req.tool_choice, PROTO_OPENAI_RESPONSES)
     return payload
 
 
@@ -1794,18 +1813,34 @@ class CrossProtocolStreamTranslator:
                 key = f"resp_{oidx}_{cid}"
                 self._resp_out_idx_to_key[oidx] = key
                 out.extend(self._emit_tool_start(key, cid, str(item.get("name") or "")))
+                init_args = str(item.get("arguments") or "")
+                if init_args:
+                    out.extend(self._emit_tool_args_delta(key, init_args))
         elif etype == "response.function_call_arguments.delta":
             oidx = int(obj.get("output_index") or 0)
             key = self._resp_out_idx_to_key.get(oidx)
             delta = str(obj.get("delta") or "")
             if key and delta:
                 out.extend(self._emit_tool_args_delta(key, delta))
+        elif etype in ("response.function_call_arguments.done", "response.output_item.done"):
+            oidx = int(obj.get("output_index") or 0)
+            key = self._resp_out_idx_to_key.get(oidx)
+            item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+            full_args = str(obj.get("arguments") or item.get("arguments") or "")
+            if key and full_args and key in self._tools and not self._tools[key].args_buf:
+                out.extend(self._emit_tool_args_delta(key, full_args))
         elif etype == "response.completed":
             resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else {}
             u = resp_obj.get("usage") if isinstance(resp_obj.get("usage"), dict) else {}
             if u:
                 self._usage.input_tokens = int(u.get("input_tokens") or self._usage.input_tokens or 0)
                 self._usage.output_tokens = int(u.get("output_tokens") or self._usage.output_tokens or 0)
+                in_det = u.get("input_tokens_details") if isinstance(u.get("input_tokens_details"), dict) else {}
+                out_det = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
+                if in_det.get("cached_tokens") is not None:
+                    self._usage.cached_tokens = int(in_det.get("cached_tokens") or 0)
+                if out_det.get("reasoning_tokens") is not None:
+                    self._usage.reasoning_tokens = int(out_det.get("reasoning_tokens") or 0)
             if self._tools:
                 self._stop_reason = "tool_use"
             out.extend(self._emit_finish())

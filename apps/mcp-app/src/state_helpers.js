@@ -70,7 +70,7 @@ export function buildCommandPaletteItems(ctx = {}, { isZh = true, isDesktop = fa
     const aRun = a && a.status === "running" ? 0 : 1;
     const bRun = b && b.status === "running" ? 0 : 1;
     if (aRun !== bRun) return aRun - bRun;
-    return Number((b && b.updated_at) || 0) - Number((a && a.updated_at) || 0);
+    return Number((b && (b.updated_at ?? b.last_event_at ?? b.started_at)) || 0) - Number((a && (a.updated_at ?? a.last_event_at ?? a.started_at)) || 0);
   });
   sortedSessions.slice(0, 4).forEach((s) => {
     if (!s || !s.run_id) return;
@@ -205,4 +205,26 @@ export function filterCommandPaletteItems(frozenItems, query) {
 export function classifyDesktopUpgradeGuard(isRunning, downloadOk) {
   if (!downloadOk) return "failed";
   return isRunning ? "confirm_running" : "auto_silent";
+}
+
+/**
+ * Compute accurate badge & status labels for a Star-Map route card without falsely labeling
+ * non-rerouted timeouts or sub-call failures as "已改道 / Rerouted".
+ */
+export function classifyAccountErrorLabels(acct = {}, isZh = true) {
+  const L = (zh, en) => (isZh ? zh : en);
+  if (!acct || acct.state !== "error") {
+    return { statusText: "", errBadge: "" };
+  }
+  const isRerouted = Boolean(acct.rerouted);
+  const isTimeoutErr = /超时|timeout|timed?\s*out/i.test(String(acct.summary || ""));
+  const statusText = isRerouted
+    ? L("已改道", "Rerouted")
+    : isTimeoutErr
+      ? L("已超时", "Timed out")
+      : L("未完成", "Failed");
+  const errBadge =
+    String(acct.errorTag || "") ||
+    (isRerouted ? L("改道", "Reroute") : isTimeoutErr ? L("超时", "Timeout") : L("失败", "Error"));
+  return { statusText, errBadge };
 }

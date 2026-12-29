@@ -341,9 +341,24 @@ def _probe_local_http_service(base_url: str, timeout_sec: float = 0.5) -> bool:
         return False
 
 
-def discover_local_providers(*, import_missing: bool = False) -> dict[str, Any]:
-    """Read-only scan for local CLIs, subscriptions, Ollama/LM Studio, and env keys."""
-    detected: list[ProviderConfig] = list(auto_detect_providers())
+def discover_local_providers(*, import_missing: bool = False, safe_auto_bootstrap: bool = False) -> dict[str, Any]:
+    """Read-only scan for local CLIs, subscriptions, Ollama/LM Studio, and env keys.
+
+    When `safe_auto_bootstrap=True` (silent first-run bootstrap), paid API-key environment variables
+    are imported as `enabled=False, allow_paid_fallback=False` so silent startup never spends paid API
+    credits without explicit user opt-in.
+    """
+    detected: list[ProviderConfig] = []
+    for base_cand in auto_detect_providers():
+        if safe_auto_bootstrap and base_cand.auth_mode == "api_key":
+            base_cand = ProviderConfig(
+                **{
+                    **base_cand.__dict__,
+                    "enabled": False,
+                    "allow_paid_fallback": False,
+                }
+            )
+        detected.append(base_cand)
     if _probe_local_http_service("http://127.0.0.1:11434/v1", timeout_sec=0.5):
         detected.append(
             ProviderConfig(
@@ -387,6 +402,8 @@ def discover_local_providers(*, import_missing: bool = False) -> dict[str, Any]:
                     api_key_env=env_name,
                     wire_api="chat_completions",
                     priority=35,
+                    enabled=not safe_auto_bootstrap,
+                    allow_paid_fallback=False,
                 )
             )
 

@@ -204,8 +204,9 @@ def load_safe_materials(
     *,
     root: Path | None = None,
     max_bytes: int = MAX_MATERIAL_BYTES,
+    check_secrets: bool = True,
 ) -> dict[str, str]:
-    """Read explicitly authorized project-relative UTF-8 files with strict containment & secret scanning."""
+    """Read explicitly authorized project-relative UTF-8 files with strict containment."""
     workspace_root = (root or Path.cwd()).resolve()
     has_files = any(str(fn or "").strip() for fn in (file_names or ()))
     if has_files:
@@ -251,7 +252,7 @@ def load_safe_materials(
         except UnicodeDecodeError:
             raise SecurityError(f"文件 {name} 非有效 UTF-8 文本，请先转换编码。") from None
 
-    if any(contains_secret(text) for text in (brief, *content.keys(), *content.values())):
+    if check_secrets and any(contains_secret(text) for text in (brief, *content.keys(), *content.values())):
         raise SecurityError("检测到疑似密钥或凭据，已在本地拦截。请先脱敏后再发送。")
     return content
 
@@ -367,13 +368,20 @@ def write_provider_binding(binding_file: Path, provider_id: str, settings: dict[
 
 
 def _strip_proxy_credentials(val: str) -> str:
-    parsed = urlsplit(val)
+    raw = str(val or "").strip()
+    if not raw:
+        return raw
+    has_scheme = "://" in raw
+    probe = raw if has_scheme else f"http://{raw}"
+    parsed = urlsplit(probe)
     if parsed.username is None and parsed.password is None:
-        return val
+        return raw
     host = parsed.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     netloc = f"{host}:{parsed.port}" if parsed.port else host
+    if not has_scheme:
+        return f"{netloc}{parsed.path}"
     return f"{parsed.scheme}://{netloc}{parsed.path}"
 
 
